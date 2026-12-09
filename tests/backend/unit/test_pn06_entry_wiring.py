@@ -856,7 +856,7 @@ def _history_args(tmp_path, monkeypatch):
 def test_pn06_entry_history_backfill(tmp_path, monkeypatch):
     module = _probe('tb140_history_backfill'); args, argv = _history_args(tmp_path, monkeypatch)
     with pytest.raises(module.Halt, match="counter_missing_fail_closed"):
-        module.run_batch(**args)
+        module.run_batch(**args, connection_factory=lambda: pytest.fail("unexpected transport"))
     assert module.main(argv) == 1
 
 @pytest.mark.xfail(os.name == 'nt', strict=True, reason="T-B168: Windows history probe 权限负控仍失败")
@@ -872,7 +872,8 @@ def test_pn06_entry_history_selfcheck():
 def test_pn06_entry_history_supervisor(tmp_path, monkeypatch):
     module = _probe('tb140_history_supervisor'); args, argv = _history_args(tmp_path, monkeypatch)
     with pytest.raises(module.Halt, match="counter_missing_fail_closed"):
-        module.run_supervised(**args)
+        module.run_supervised(**args, connection_factory=lambda: pytest.fail("unexpected transport"),
+                              db_connect=lambda _dsn: pytest.fail("unexpected database"))
     assert module.main(argv) == 1
 
 @pytest.mark.parametrize("before", [None, str(D2)], ids=["default", "explicit"])

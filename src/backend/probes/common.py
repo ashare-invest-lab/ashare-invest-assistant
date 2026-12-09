@@ -1,14 +1,4 @@
-"""麦蕊（Mairui）API 探测公共模块：单长连接会话、串行调用、脱敏、计时、熔断、结果落盘。
-
-安全规则：
-- 证书只从环境变量 MAIRUI_LICENCE 读取，绝不打印/写入文件；dry-run 模式使用假证书，真实证书不会被读取发送。
-- 所有对外输出（控制台、日志、样例、结果）中的 URL 与响应文本都会把证书替换为 ***；写盘前断言不含证书。
-- 一个进程只建一个 requests.Session，连接池每个主机最多 1 条连接（pool_maxsize=1, pool_block=True），
-  严格串行（in-flight 计数断言），调用间隔与冷却全部用 time.sleep 实现。
-- 遇到 HTTP 429、非数据类 503、响应体/错误码 101/103 立即写 STOP 并抛 LimitHit；STOP 存在时拒绝任何调用。
-- 每次运行写入 results/run-<时间戳>/ 与 samples/run-<时间戳>/（dry-run 在 results/dryrun/ 下），文件以独占方式创建，绝不覆盖旧结果。
-跨平台：只用标准库 + requests；路径全部基于本文件所在目录（pathlib）；文件读写显式 utf-8；不使用 fork/signal/POSIX 专有模块。
-"""
+"""离线探针公共模块。HTTP 仅用于明确指定的回环模拟服务。"""
 from __future__ import annotations
 
 import json
@@ -25,16 +15,18 @@ from urllib.parse import urlencode, urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
+from requests.utils import get_environ_proxies, select_proxy
 
-REAL_BASE = "https://api.mairuiapi.com"
-REAL_PRO_BASE = "https://pro.mairuiapi.com"
+if __package__:
+    from ._offline import ProbeOffline
+else:
+    from _offline import ProbeOffline
+
 HERE = Path(__file__).resolve().parent
 RESULTS_ROOT = HERE / "results"
 SAMPLES_ROOT = HERE / "samples"
 STOP_FILE = RESULTS_ROOT / "STOP"          # 真实运行的全局熔断文件（跨运行保留，需人工删除）
-LEGACY_CALL_LOG = RESULTS_ROOT / "calls.jsonl"
 DRYRUN_ROOT = RESULTS_ROOT / "dryrun"
-COOLDOWN_SECONDS = 60                       # 麦蕊：同一证书 60 秒内最多 2 个 IP
 TIMEOUT = 20
 # dry-run 专用的虚构证书（不是真实值）。分段拼接，避免误中 gitleaks S1-mairui-licence-assign；
 # CI 用 --ignore-gitleaks-allow，行内 allow 不生效，而允许清单在 probes/ 之外。值不变。
@@ -104,15 +96,39 @@ _ctx: Optional[RunCtx] = None
 PROXY_ENV_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy")
 
 
-def make_session(no_env_proxy: bool = True) -> requests.Session:
-    """no_env_proxy=True（默认）：trust_env=False 且 proxies 显式为空 → 不读 HTTP(S)_PROXY/ALL_PROXY（含小写）、
-    不读 Windows 注册表系统代理、不读 .netrc、不读 REQUESTS_CA_BUNDLE/CURL_CA_BUNDLE（改用 certifi 自带 CA）。"""
-    s = requests.Session()
-    if no_env_proxy:
-        s.trust_env = False
-        s.proxies.clear()
-    else:
-        s.trust_env = True
+def _mock_url(url: str | None) -> str:
+    if not url:
+        raise ProbeOffline()
+    try:
+        parts = urlsplit(url)
+        local = parts.scheme in ("http", "https") and parts.hostname in ("127.0.0.1", "::1")
+        if local and parts.username is None:
+            return url
+    except ValueError:
+        pass
+    raise ProbeOffline()
+
+
+class _MockSession(requests.Session):
+    def __init__(self, use_proxy: bool) -> None:
+        super().__init__()
+        self.trust_env = False
+        self._use_proxy = use_proxy
+
+    def send(self, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
+        # Check the prepared target on every send, including requests' redirect path.
+        url = _mock_url(request.url)
+        if self._use_proxy:
+            kwargs["proxies"] = {**get_environ_proxies(url), **(kwargs.get("proxies") or {})}
+        if proxy := select_proxy(url, kwargs.get("proxies") or {}):
+            _mock_url(proxy)
+        return super().send(request, **kwargs)
+
+
+def make_session(no_env_proxy: bool = True, *, local_mock: bool = False) -> requests.Session:
+    if not local_mock:
+        raise ProbeOffline()
+    s = _MockSession(use_proxy=not no_env_proxy)
     s.headers["User-Agent"] = "ashare-invest-assistant-probe/0.2"
     s.headers["Connection"] = "keep-alive"
     # 每个主机最多 1 条连接；pool_connections=2 以同时容纳 api 与 pro 两个主机，避免池被逐出导致重连
@@ -140,25 +156,29 @@ def init_run(*, dry_run: bool = False, base: str | None = None, pro_base: str | 
              min_interval: float | None = None, skip_pro_host: bool = False, tag: str = "",
              no_env_proxy: bool = True, egress_url: str | None = None) -> RunCtx:
     global _ctx
-    if not dry_run and not os.environ.get("MAIRUI_LICENCE"):
-        raise SystemExit("MAIRUI_LICENCE 未设置（只允许通过环境变量提供证书）")
+    if not dry_run:
+        raise ProbeOffline()
+    base = _mock_url(base)
+    pro_base = _mock_url(pro_base)
+    if egress_url is not None:
+        _mock_url(egress_url)
     # dry-run 输出隔离在 results/dryrun/ 下，不触碰真实 STOP，也不计入冷却判断
-    run_id, run_dir = _new_run_dir(DRYRUN_ROOT if dry_run else RESULTS_ROOT, tag or ("dryrun" if dry_run else ""))
+    run_id, run_dir = _new_run_dir(DRYRUN_ROOT, tag or "dryrun")
     if min_interval is None:
         min_interval = float(os.environ.get("PROBE_MIN_INTERVAL", "0.25"))
     _ctx = RunCtx(
         dry_run=dry_run,
-        base=(base or REAL_BASE).rstrip("/"),
-        pro_base=(pro_base or REAL_PRO_BASE).rstrip("/"),
+        base=base.rstrip("/"),
+        pro_base=pro_base.rstrip("/"),
         run_id=run_id, run_dir=run_dir,
-        samples_dir=(run_dir / "samples") if dry_run else (SAMPLES_ROOT / run_id),
-        stop_file=(run_dir / "STOP") if dry_run else STOP_FILE,
+        samples_dir=run_dir / "samples",
+        stop_file=run_dir / "STOP",
         call_log=run_dir / "calls.jsonl",
         min_interval=min_interval, skip_pro_host=skip_pro_host,
         no_env_proxy=no_env_proxy,
         proxy_mode=proxy_mode_desc(no_env_proxy),
-        egress_url=egress_url or EGRESS_URL,
-        session=make_session(no_env_proxy=no_env_proxy),
+        egress_url=egress_url or "",
+        session=make_session(no_env_proxy=no_env_proxy, local_mock=True),
     )
     print(f"代理模式：{_ctx.proxy_mode}")
     if dry_run:
@@ -170,7 +190,7 @@ def init_run(*, dry_run: bool = False, base: str | None = None, pro_base: str | 
 
 def ctx() -> RunCtx:
     if _ctx is None:
-        raise RuntimeError("请先调用 common.init_run()（推荐通过 run_all.py 运行）")
+        raise ProbeOffline()
     return _ctx
 
 
@@ -188,13 +208,7 @@ def close_run() -> dict:
 
 # --------------------------------------------------------------------------- 证书与脱敏
 def _licence() -> str:
-    c = ctx()
-    if c.dry_run:
-        return DRY_RUN_LICENCE
-    lic = os.environ.get("MAIRUI_LICENCE", "")
-    if not lic:
-        raise SystemExit("MAIRUI_LICENCE 未设置")
-    return lic
+    return DRY_RUN_LICENCE
 
 
 def redact(text: Any) -> Any:
@@ -376,54 +390,15 @@ def write_raw(rel: str, text: str) -> Path:
     return write_new(ctx().run_dir / rel, text)
 
 
-# --------------------------------------------------------------------------- 冷却与出口自检
-def last_real_call_epoch() -> Optional[float]:
-    """扫描历史 calls.jsonl（排除 dry-run 目录），返回最后一次真实调用的 epoch 秒。"""
-    latest = None
-    logs = [LEGACY_CALL_LOG] + list(RESULTS_ROOT.glob("run-*/calls.jsonl"))
-    for p in logs:
-        if not p.exists():
-            continue
-        with p.open("r", encoding="utf-8") as f:
-            for line in f:
-                try:
-                    d = json.loads(line)
-                except ValueError:
-                    continue
-                ep = d.get("epoch")
-                if ep is None and d.get("ts"):
-                    try:
-                        ts = d["ts"]
-                        ep = (datetime.fromisoformat(ts) if "T" in ts
-                              else datetime.strptime(ts, "%Y-%m-%d %H:%M:%S%z")).timestamp()
-                    except ValueError:
-                        ep = None
-                if ep and (latest is None or ep > latest):
-                    latest = ep
-    return latest
-
-
-def cooldown_if_needed(seconds: int = COOLDOWN_SECONDS) -> float:
-    last = last_real_call_epoch()
-    if last is None:
-        return 0.0
-    remain = seconds + 1 - (time.time() - last)
-    if remain > 0:
-        print(f"距上次真实调用不足 {seconds} 秒，串行等待 {remain:.0f} 秒 ...")
-        time.sleep(remain)
-        return remain
-    return 0.0
-
-
-EGRESS_URL = "https://myip.ipip.net"   # 国内 IP 回显，返回如“当前 IP：1.2.3.4  来自于：中国 … 电信”
+# --------------------------------------------------------------------------- 回环模拟回显
 _IP_RE = re.compile(r"[0-9A-Fa-f:.]{7,45}")
 
 
 def proxy_mode_desc(no_env_proxy: bool) -> str:
     if no_env_proxy:
-        return "direct：忽略环境变量与系统代理（trust_env=False, proxies={}），从本机直连"
+        return "direct：只连接回环模拟服务"
     present = [n for n in PROXY_ENV_NAMES if os.environ.get(n)]
-    return "env：使用环境变量/系统代理（trust_env=True）" + (f"，检测到 {present}" if present else "，未检测到代理环境变量")
+    return "env：仅允许回环模拟代理" + (f"，检测到 {present}" if present else "，未检测到代理环境变量")
 
 
 def parse_ip(text: str) -> Optional[str]:
@@ -437,15 +412,14 @@ def parse_ip(text: str) -> Optional[str]:
 
 
 def check_egress_stable(rounds: int = 3) -> tuple:
-    """用与麦蕊调用相同的 Session（代理设置一致）访问 IP 回显服务 rounds 次。
-    每次带 Connection: close 强制新建 TCP 连接，以暴露“按连接轮换出口”的情况；不访问麦蕊。
-    返回 (是否唯一且全部成功, 观测到的 IP 列表)。"""
+    """Exercise connection rotation against the local echo fixture."""
     c = ctx()
+    url = _mock_url(c.egress_url)
     ips = []
     for i in range(rounds):
         ip = None
         try:
-            r = c.session.get(c.egress_url, timeout=TIMEOUT, headers={"Connection": "close"})
+            r = c.session.get(url, timeout=TIMEOUT, headers={"Connection": "close"})
             ip = parse_ip(r.text) if r.status_code == 200 else None
             print(f"出口自检 {i + 1}/{rounds}：status={r.status_code} ip={ip}")
         except requests.RequestException as e:

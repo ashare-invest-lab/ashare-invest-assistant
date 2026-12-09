@@ -1,33 +1,27 @@
 #!/usr/bin/env python3
 # ruff: noqa
-"""T-B140 麦蕊日线实调器（box 侧，串行单连接）。
-
-- 证书：从环境变量 MAIRUI_LICENCE 写 600 临时文件，finally 删除；不打印、不落盘到结果。
-- 不重试、不跟随重定向、无代理；STOP/103/429/业务限流 → 写 halted 并整批停。
-- 计数账本：/workspace/team/runtime/mairui-batch-T-B140.count（先记账后发请求）。
-- 原始数据：/workspace/team/runtime/T-B140-data/（不入仓库）。
-用法：tb140_daily_bars.py latest20 | ssjy_all | history --max N [--codes-file F]
-"""
+"""T-B140 的历史模拟入口。命令行已离线，假传输供回归使用。"""
 from __future__ import annotations
 
 import argparse, json, os, stat, sys, time
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 if __package__:
+    from ._offline import refuse
     from . import tb140_history_load as history_load
     from . import tb140_history_backfill as history_backfill
 else:
+    from _offline import refuse
     import tb140_history_load as history_load
     import tb140_history_backfill as history_backfill
 
 HOST = "https://api.mairuiapi.com"
 RUNTIME = Path("/workspace/team/runtime")
 COUNTER = RUNTIME / "mairui-batch-T-B140.count"
-TEMP_SECRET = RUNTIME / "mairui-T-B140.tmp"
 STOP = RUNTIME / "mairui-T-B140.STOP"
 DATA = RUNTIME / "T-B140-data"
 BATCH_CAP = 2000
@@ -61,28 +55,6 @@ def save_counter(st: dict[str, Any]) -> None:
         json.dump(st, f, ensure_ascii=False)
         f.flush(); os.fsync(f.fileno())
     os.replace(tmp, COUNTER)
-
-
-def write_secret() -> str:
-    val = os.environ.get("MAIRUI_LICENCE", "").strip()
-    if not val:
-        raise Halt("licence_env_missing")
-    old = os.umask(0o077)
-    try:
-        fd = os.open(TEMP_SECRET, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(val)
-    finally:
-        os.umask(old)
-    return TEMP_SECRET.read_text(encoding="utf-8").strip()
-
-
-def session():
-    import requests
-    from requests.adapters import HTTPAdapter
-    s = requests.Session(); s.trust_env = False; s.proxies = {}
-    s.mount("https://", HTTPAdapter(max_retries=0, pool_connections=1, pool_maxsize=1, pool_block=True))
-    return s
 
 
 def biz_limited(body: Any) -> bool:
@@ -119,7 +91,14 @@ def call(sess, st, secret, kind, path_tmpl, params=None) -> tuple[int, Any]:
     return status, body
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    session_factory: Callable[[], Any] | None = None,
+    fixture_token: Callable[[], str] | None = None,
+) -> int:
+    if session_factory is None or fixture_token is None:
+        return refuse()
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["latest20", "ssjy_all", "history"])
     ap.add_argument("--max", type=int, default=BATCH_CAP)
@@ -141,8 +120,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if st.get("halted"):
             raise Halt("halted_before_start")
-        secret = write_secret()
-        sess = session()
+        secret = fixture_token()
+        sess = session_factory()
         if a.mode == "latest20":
             out = DATA / "latest20.jsonl"
             with out.open("a", encoding="utf-8") as f:
@@ -178,11 +157,6 @@ def main(argv: list[str] | None = None) -> int:
         summ["halt"] = str(e)
         return 1
     finally:
-        try:
-            TEMP_SECRET.unlink(missing_ok=True)
-        except Exception:
-            pass
-        summ["licence_deleted"] = not TEMP_SECRET.exists()
         summ["total"] = st.get("total"); summ["halted"] = st.get("halted"); summ["finished_mst"] = now()
         txt = json.dumps(summ, ensure_ascii=False)
         txt = history_backfill.redact(txt, secret)

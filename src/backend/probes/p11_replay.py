@@ -169,7 +169,7 @@ def main(argv=None) -> int:
     try:
         rep = replay(run_dir)
     except NetworkBlocked as e:
-        print(f"FAIL 网络护栏触发：{e}")
+        print(f"探针已离线，回放网络护栏触发：{e}", file=sys.stderr)
         return 2
     dst = run_dir / f"p11_gaps.replay-{tag}.json"
     if dst.exists():

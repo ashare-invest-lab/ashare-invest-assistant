@@ -1,24 +1,4 @@
-"""串行依次运行全部探针：同一进程、同一 requests.Session、每个主机一条长连接、无并发、无子进程。
-
-用法（证书只通过环境变量 MAIRUI_LICENCE 提供，详见 README.md）：
-  python run_all.py --dry-run            # 离线自检：本地伪造服务端，不出网、不用真实证书
-  python run_all.py                      # 真实运行全部探针
-  python run_all.py p01 p02              # 只运行指定前缀的探针
-  python run_all.py --check-egress       # 运行前用同一 Session 访问 myip.ipip.net 自检出口 IP 是否固定（默认关闭）
-  python run_all.py --skip-pro-host      # 跳过 pro 主机的 2 次调用，全程只连主 API 主机
-  python run_all.py --use-env-proxy      # 改为使用 HTTP(S)_PROXY/系统代理（默认 --no-env-proxy：忽略代理、本机直连）
-
-T-B05 复测开关（缺省 = 原行为；调用次数见 README §6A）：
-  python run_all.py p11 --p11-only gap1 --gap1-codes 000001,600519,300750,688981,920000 \
-                    --ntp-file ntp_am_before.txt --ntp-file ntp_am_after.txt     # 复测 1：只跑 GAP1，5 只
-  python run_all.py p11 --p11-only gap6-history [--history-baseline <run_id 或样例目录>]   # 复测 3：2 次
-  python run_all.py p11 --p11-only gap6-nulls [--zt-codes 002001,603001]          # 复测 2：8 次
-  python run_all.py p12 --p12-only hslt                                           # 复测 4：1 次
-  python run_all.py p13 [--p13-restated 600525.SH]                                # T-R12/T-R12a ①–⑨：28 次（只点名运行）
-  python p13_analyze.py results/run-<ts>                                          # 离线重算 p13 分析（不联网）
-
-results/STOP 存在时拒绝真实调用；删除前请确认已等待 ≥60 秒且出口 IP 固定。
-"""
+"""串行运行探针的本机模拟服务。运行 python run_all.py --dry-run。"""
 from __future__ import annotations
 
 import argparse
@@ -59,47 +39,6 @@ def run_probes(mods: list) -> bool:
         if not c.run_probe(mod, importlib.import_module(mod).main):
             return False
     return True
-
-
-# --------------------------------------------------------------------------- 真实运行
-def real_run(args) -> int:
-    if not os.environ.get("MAIRUI_LICENCE"):
-        print("MAIRUI_LICENCE 未设置。请按 README 在当前会话中设置后再运行（不要写进脚本）。")
-        return 2
-    if c.STOP_FILE.exists():
-        print("results/STOP 存在，拒绝调用。内容：", c.STOP_FILE.read_text(encoding="utf-8")[:200])
-        print("确认已等待 ≥60 秒、出口 IP 固定、证书未在别处使用后，手动删除 results/STOP 再运行。")
-        return 2
-    c.cooldown_if_needed()
-    ctx = c.init_run(dry_run=False, min_interval=args.min_interval, skip_pro_host=args.skip_pro_host,
-                     no_env_proxy=args.no_env_proxy, egress_url=args.egress_url)
-    print(f"运行目录：{ctx.run_dir}")
-    if args.check_egress:
-        print(f"出口 IP 自检：{ctx.egress_url}（与麦蕊调用同一 Session、同一代理设置；不访问麦蕊）")
-        stable, ips = c.check_egress_stable(args.egress_rounds)
-        if not stable:
-            print(f"出口 IP 不固定或无法确认 {ips}，拒绝运行（同一证书 60 秒内 >2 个 IP 会触发 103）。")
-            c.close_run()
-            return 3
-        print(f"出口 IP 固定：{ips[0]}")
-    t0 = time.monotonic()
-    ok = run_probes(select(args.probes))
-    summary = c.close_run()
-    summary["elapsed_s"] = round(time.monotonic() - t0, 1)
-    print("===== 汇总 =====")
-    print(json.dumps(summary, ensure_ascii=False, indent=1))
-    multi = {h: n for h, n in summary["max_connections_seen"].items() if n > 1 and not _is_egress_host(h)}
-    if multi:
-        print(f"警告：以下主机建立了多条 TCP 连接（服务端可能关闭了空闲连接），出口 IP 可能变化：{multi}")
-    return 0 if ok else 1
-
-
-def _is_egress_host(pool_key: str) -> bool:
-    from urllib.parse import urlsplit
-    e = urlsplit(c.ctx().egress_url)
-    p = urlsplit(pool_key)
-    return (p.hostname, p.port or (443 if p.scheme == "https" else 80)) == \
-        (e.hostname, e.port or (443 if e.scheme == "https" else 80))
 
 
 # --------------------------------------------------------------------------- dry-run
@@ -561,6 +500,16 @@ def _p13_phase(check, args, st_api, st_pro, base_api, base_pro, echo_url):
         check("p13 纯函数单测：" + n_, ok_, d_)
 
 
+def _is_egress_host(pool_key: str) -> bool:
+    from urllib.parse import urlsplit
+    e = urlsplit(c.ctx().egress_url)
+    p = urlsplit(pool_key)
+    return (p.hostname, p.port or (443 if p.scheme == "https" else 80)) == (
+        e.hostname,
+        e.port or (443 if e.scheme == "https" else 80),
+    )
+
+
 def dry_run(args) -> int:
     import dryrun_mock as m
 
@@ -761,25 +710,25 @@ def dry_run(args) -> int:
 
 def cli(argv=None) -> int:
     c.setup_console()
-    ap = argparse.ArgumentParser(description="麦蕊 API 能力探测（串行、单长连接）")
+    ap = argparse.ArgumentParser(description="旧探针离线模拟（只使用回环服务器）")
     ap.add_argument("probes", nargs="*", help="探针前缀过滤，如 p01 p02；缺省为全部")
     ap.add_argument("--dry-run", action="store_true", help="离线自检：本地伪造服务端，不出网，不使用真实证书")
     ap.add_argument("--dry-interval", type=float, default=0.01, help="dry-run 调用间隔秒数（默认 0.01）")
-    ap.add_argument("--min-interval", type=float, default=None,
-                    help="真实运行调用间隔秒数（默认取 PROBE_MIN_INTERVAL 或 0.25）")
-    ap.add_argument("--check-egress", action="store_true",
-                    help="真实运行前自检出口 IP 是否固定（默认关闭；会访问公开 IP 回显服务）")
-    ap.add_argument("--egress-rounds", type=int, default=3)
-    ap.add_argument("--egress-url", default=c.EGRESS_URL, help="出口自检用的 IP 回显地址（默认 https://myip.ipip.net）")
+    ap.add_argument("--min-interval", type=float, help=argparse.SUPPRESS)
+    ap.add_argument("--check-egress", action="store_true", help="旧公共出口检查已停用")
+    ap.add_argument("--egress-rounds", type=int, help=argparse.SUPPRESS)
+    ap.add_argument("--egress-url", help=argparse.SUPPRESS)
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--no-env-proxy", dest="no_env_proxy", action="store_true", default=True,
-                   help="（默认）忽略 HTTP(S)_PROXY/ALL_PROXY 与系统代理，本机直连")
+                   help="（默认）仅连接回环模拟服务，忽略代理")
     g.add_argument("--use-env-proxy", dest="no_env_proxy", action="store_false",
-                   help="使用环境变量/系统代理（关闭 --no-env-proxy）")
+                   help="允许通过回环模拟代理运行")
     ap.add_argument("--skip-pro-host", action="store_true", help="跳过 pro 主机的调用（只用一个主机）")
     ap.add_argument("--skip-switch-matrix", action="store_true", help="dry-run 不跑 T-B05 开关矩阵（默认会跑）")
     add_switch_args(ap)
     args = ap.parse_args(argv)
+    if not args.dry_run or args.check_egress or args.egress_url is not None:
+        raise c.ProbeOffline()
     try:
         cfg = apply_switches(args)
     except ValueError as e:
@@ -787,7 +736,7 @@ def cli(argv=None) -> int:
         return 2
     if cfg:
         print("T-B05 开关：" + json.dumps(cfg, ensure_ascii=False))
-    return dry_run(args) if args.dry_run else real_run(args)
+    return dry_run(args)
 
 
 def add_switch_args(ap):

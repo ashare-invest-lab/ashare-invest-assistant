@@ -13,6 +13,7 @@ BACKEND = REPO / "src/backend"
 
 FROZEN_PROBES = (
     "_helpers.py",
+    "_offline.py",
     "common.py",
     "dryrun_mock.py",
     "p01_realtime.py",
@@ -59,9 +60,9 @@ S6_REGISTRY = frozenset(
     {
         ("probes/p10_stability.py", 4),
         ("probes/p11_replay.py", 49),
-        ("probes/run_all.py", 25),
-        ("probes/run_all.py", 59),
-        ("probes/run_all.py", 240),
+        ("probes/run_all.py", 5),
+        ("probes/run_all.py", 39),
+        ("probes/run_all.py", 179),
         ("selfchecks/tb49.py", 253),
         ("selfchecks/tb49.py", 255),
         ("selfchecks/tb49.py", 261),
@@ -517,5 +518,5 @@ def test_tb116d_daily_lists_process_rejects_extra_seam(tmp_path: Path, extra: st
 def test_tb116d_a1s_frozen_probe_count() -> None:
     names = sorted(p.name for p in (BACKEND / "probes").glob("*.py"))
     assert names == sorted(FROZEN_PROBES)
-    assert len(FROZEN_PROBES) == 29
+    assert len(FROZEN_PROBES) == 30
     assert len(HTTP_PROBES) == 6

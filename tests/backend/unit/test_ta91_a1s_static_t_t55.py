@@ -20,6 +20,7 @@ DOCKERIGNORE = ROOT / "deploy/docker/backend.Dockerfile.dockerignore"
 # 41e517a 冻结清单现为 29 个 probes/*.py（含子路径相对 probes/）；新增 5 个为 t1063u/t1165u 授权登记。
 PROBES_FROZEN = frozenset(
     {
+        "_offline.py",
         "_helpers.py",
         "common.py",
         "dryrun_mock.py",
@@ -79,9 +80,9 @@ S6_REGISTERED = frozenset(
     {
         "probes/p10_stability.py:4",
         "probes/p11_replay.py:49",
-        "probes/run_all.py:25",
-        "probes/run_all.py:59",
-        "probes/run_all.py:240",
+        "probes/run_all.py:5",
+        "probes/run_all.py:39",
+        "probes/run_all.py:179",
         "selfchecks/tb49.py",
         "selfchecks/tb49b.py",
         "selfchecks/tb49c.py",

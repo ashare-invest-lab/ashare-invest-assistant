@@ -1,23 +1,7 @@
 #!/usr/bin/env python3
-"""T-B140c 单进程单连接日线历史回填器（stdlib http.client）。
+"""T-B140 history backfill simulation. Explicit fake connection required.
 
-本模块默认不出网：只有在命令行显式给出 --licence-file 且账本未熔断时才会请求。
-离线自检请用 tb140_history_selfcheck.py，或注入 connection_factory。
-整批自续接与写库请用 tb140_history_supervisor.py。
-
-约束（与派单一致）：
-- 只读调用方指定的 0600 临时证书文件，读入内存后立即删除；不读环境变量、不读 .env。
-- 不打印证书，异常与 URL 日志一律脱敏。异常只记录类名与时间，不记消息文本。
-- 先记账后请求；原子更新计数；持久化断点。
-- 传输失败（断开/超时/连不上）：关连接、等 60 秒、重建连接续接同一只；进程累计最多续接 3 次，第 4 次 halted+STOP。每次重试也先记账。
-- HTTP 429 / 业务码 101、103、429 / STOP / HTTP 503 / 其他非 200 或业务限流：立即 halted+追加 STOP，不重试。
-- 非 200 时把响应体前 300 字节脱敏后记入 runs.jsonl。
-- 不清除旧 STOP（只追加原因，从不 unlink / 覆盖清空）。
-- 每批最多 2000；请求间隔默认 1 秒，下限 0.2 秒（t1153s3904；T003-mairui-capability）。
-- 麦蕊连接直接使用 http.client，不读取代理环境变量，不设置隧道。
-- 数据只写 --run-dir，不入仓库。
-- 容器无 requests/httpx；本文件只使用标准库 + 同目录 tb140_history_load。
-- 不提供清 STOP、复位 halted、从 0 建账本的开关。
+Use tb140_history_selfcheck.py to exercise response parsing and ledger behavior.
 """
 from __future__ import annotations
 
@@ -38,6 +22,7 @@ from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
 
 if __package__:
+    from ._offline import ProbeOffline, refuse
     from .tb140_history_load import (
         CodeReject,
         _bj_write_unconfirmed,
@@ -53,6 +38,7 @@ if __package__:
         write_normalized,
     )
 else:
+    from _offline import ProbeOffline, refuse
     from tb140_history_load import (
         CodeReject,
         _bj_write_unconfirmed,
@@ -282,12 +268,6 @@ def history_path_log(code: str, st: str | date | None = None, et: str | date | N
     return _history_route(code, "***", st, et)
 
 
-def open_connection(timeout: float = 40.0) -> http.client.HTTPSConnection:
-    """直连固定主机；http.client 不读取代理环境变量，也不设置隧道。"""
-    context = ssl.create_default_context()
-    return http.client.HTTPSConnection(HOST, timeout=timeout, context=context)
-
-
 def request_once(conn: Any, path: str) -> tuple[int, Any, bytes]:
     status: int | None = None
     try:
@@ -350,7 +330,7 @@ class Backfill:
         self.stop_path = stop_path
         self.run_dir = run_dir
         self.interval = interval
-        self.connection_factory = connection_factory or open_connection
+        self.connection_factory = connection_factory
         self.sleeper = sleeper
         self.clock = clock
         self.last_request_at: float | None = None
@@ -395,6 +375,8 @@ class Backfill:
         self.transport_events.append({"at": now_mst(), "exc_class": exc_class})
 
     def _open_conn(self) -> Any:
+        if self.connection_factory is None:
+            raise ProbeOffline()
         try:
             return self.connection_factory()
         except Halt:
@@ -407,6 +389,8 @@ class Backfill:
             raise Halt("transport_or_internal_failure_no_retry") from None
 
     def call_history(self, state: dict[str, Any], secret: str, code: str, st: str | date | None = None, et: str | date | None = None) -> tuple[int, Any]:
+        if self.connection_factory is None:
+            raise ProbeOffline()
         path = history_path(code, secret, st, et)  # 参数错误发生在记账、建连之前
         accepted, _ = requestable_history_codes([code])
         if not accepted:
@@ -505,6 +489,10 @@ def run_batch(
     close_engine: bool = True,
     persist_rows: Callable[[list[dict[str, Any]]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
+    if (engine is None and connection_factory is None) or (
+        engine is not None and engine.connection_factory is None
+    ):
+        raise ProbeOffline()
     try:
         start, end = parse_window(st, et)
     except RowReject as exc:
@@ -652,7 +640,7 @@ def run_batch(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="T-B140c history backfill (stdlib http.client)")
+    p = argparse.ArgumentParser(description="T-B140c history backfill simulation")
     p.add_argument("--codes-file", type=Path, required=True)
     p.add_argument("--licence-file", type=Path, required=True, help="调用方准备的 0600 临时证书；读入后立即删除")
     p.add_argument("--counter", type=Path, required=True, help="已有账本路径；缺失则 fail-closed，不从 0 新建")
@@ -671,7 +659,13 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(
+    argv: list[str] | None = None,
+    *,
+    connection_factory: Callable[[], Any] | None = None,
+) -> int:
+    if connection_factory is None:
+        return refuse()
     args = build_parser().parse_args(argv)
     try:
         summary = run_batch(
@@ -685,6 +679,7 @@ def main(argv: list[str] | None = None) -> int:
             st=args.st,
             et=args.et,
             licence_ids=list(args.licence_id),
+            connection_factory=connection_factory,
         )
         return 1 if summary.get("blocked_bj_unconfirmed") else 0
     except Halt:
