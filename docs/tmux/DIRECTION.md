@@ -676,3 +676,6 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
 
 ## 12-09 14:30 MST · BE-A19 新头复验
 - be/BE-A19@293c5529（修 U11 三例）。用同一 run-verify.sh（验收文件取 test/BE-A19-u10fix@c36da0e6）对新头全量 54 例复跑，回计数；全过就回 DONE，仍有失败原样回报。谁有空谁跑，不打断 Claude 的 G12-ALERT。
+
+## 12-09 14:35 MST · DS-CIGROUP 发现的 A 类错位
+- DS-CIGROUP-FIX-1209（DeepSeek 做，mcode 复核）：tests/ci-groups.yaml 里 test_tb213_realtime_read.py 由 parallel 改到它实际依赖真实 PG 的那一组（照同类 PG 用例的取值），只改这一行；推分支 tmux/DS-CIGROUP-FIX-1209，直发回执给编排者。C 类 171 行和 unverified 2 条不动，报告留档即可。
