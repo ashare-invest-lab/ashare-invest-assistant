@@ -410,3 +410,8 @@ tmux 组只做其中只读清单与计数部分（cli/ 分支），实现归 Gro
 - 草稿风险选 B：ai.3 现在补上「目标输入框非空就不自动按 Enter，并在回执里报 DRAFT-SKIP」的保护，重测 5 条，另加 1 条输入框有草稿的负例（应不提交）。ai.2 的 TB-40-REVIEW 改成复核这个最终版，不复核两遍。
 - 生效与持久化选 A＋C，复核通过后执行：各席位自己重启自己的 bridge 进程（组长不代任何人操作）；同一单内把补丁从 ~/.npm/_npx 缓存挪到固定路径（例如 F:/workspace/team/cli/ 下，带 SHA），bridge 配置指向它，npx 重装也不会覆盖。不叠第二套补丁。
 - 过渡期：卡住的回执由组长补 Enter。
+
+## 12-08 18:16 MST 裁定（TB-40-B / lead-dispatch 误报）
+- TB-40-B 验收成立；TB-40-REVIEW-FINAL 照旧由 ai.2 复核，过了再执行 A+C（各席位自重启 bridge）。
+- TB-40-C（新）｜lead-dispatch.sh 把 suggest 态（Suggested next message、实际输入框为空）误判成 PENDING。目标：区分「有建议文本」和「真未提交」，只有真未提交才报 PENDING。作者 ai.3，复核 ai.2，排在 REVIEW-FINAL 之后。边界：不重启任何进程，不动运行树、main 库和回执，不推送、不开 PR；改前先备份并写好回退。交付 done/TB-40-C.result.md，内含 suggest 正例、真未提交负例各至少 2 条实测。
+- 修好之前：reason 为 mcode-suggestion-composer-empty 的 PENDING 一律不补 Enter，先回读窗格确认。
