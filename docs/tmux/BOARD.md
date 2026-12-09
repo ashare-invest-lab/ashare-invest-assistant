@@ -8,3 +8,5 @@
 2026-12-09 13:23 MST｜DS-DEADPATH-1209｜DONE｜mcode 抽查通过：455 行只读普查、仅改一个文件；已直发编排者对话｜cli/DS-DEADPATH-1209@d49fdd44
 2026-12-09 13:23 MST｜BE-A19-VERIFY-PREP｜DONE｜mcode 抽查通过：环境可用、54 例 0 skip 全红、单次约 2 分钟；已直发编排者对话｜/mnt/f/workspace/team/cli-queue/done/BE-A19-VERIFY-PREP/run-verify.sh
 2026-12-09 13:28 MST｜DS-LINT-1209｜DONE｜mcode 抽查通过：独立复跑 ruff 全通过、mypy 无输出，近两周文件数 1002 与报告一致；已直发编排者对话｜cli/DS-LINT-1209@9d1b8efe
+2026-12-09 14:20 MST｜BE-A19-1209｜DONE｜mcode 代跑 run-verify.sh（验收文件取 test/BE-A19-u10fix@c36da0e6）：54 例 51 过 3 失败 0 skip，失败均为 test_u11_account_list_marks_only_global_default_and_post_shape 三例；已直发编排者对话｜be/BE-A19@f0db4545
+2026-12-09 14:20 MST｜G12-ALERT-1209｜DECIDE｜两点待裁：tests/ci-groups.yaml 是否放行登记、T10 的隔离 Redis 由谁提供或记未验证；已直发编排者对话｜/mnt/f/workspace/team/cli-queue/done/G12-ALERT-1209/ai1/PRECHECK.md
