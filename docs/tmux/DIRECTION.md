@@ -628,3 +628,4 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
 - 门禁同上节：预写用例＋CI＋PRECHECK；Claude 写的由另一窗格或 mcode 复核；只推分支不合入。
 - 其余 Claude 窗格和 DeepSeek 由 mcode 从 rules/TMUX-BACKLOG.md 取能独立验收的小单；G1BF、G12-RENEW、8080 部署回读照常。
 - 回报每单一行「单号｜DONE/BLOCKED/WIP｜一句结论｜路径」，只在 DECIDE、BLOCKED、方向完成时找编排者。
+- 补：BE-A19 契约全文在本分支 docs/tmux/contracts/BE-A19-1209.md（原写的 tasks/ 路径不在仓库，作废）。
