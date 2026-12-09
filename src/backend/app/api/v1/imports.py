@@ -36,14 +36,14 @@ from fastapi import (
     UploadFile,
 )
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
-from sqlalchemy import Connection, Engine, Row, and_, insert, or_, select, update
+from sqlalchemy import Connection, Engine, Row, and_, func, insert, or_, select, update
 
 from app.api.v1.accounts import owned_account
 from app.auth import service as auth_service
 from app.auth.abuse import RateLimiter, Window
 from app.auth.deps import AuthContext, AuthDep, EngineDep, RedisDep, SettingsDep, client_ip, ip_hash
 from app.common import idempotency
-from app.common.errors import AppError, ErrorCode
+from app.common.errors import AppError, ErrorCode, ErrorResponse
 from app.common.pagination import Page, PageParams, build_page, decode_cursor, page_params
 from app.config import Settings
 from app.db.tables.accounts import (
@@ -55,7 +55,7 @@ from app.db.tables.accounts import (
 from app.importing import findings as fnd
 from app.importing import pipeline, storage
 from app.importing.parsers import PARSERS, resolve_parser_id
-from app.importing.resolutions import Resolution, validate_resolution
+from app.importing.resolutions import IgnoreReason, Resolution, contains_nul, validate_resolution
 from app.schemas.enums import (
     DedupStatus,
     ImportRowStatus,
@@ -204,7 +204,7 @@ class ResolveIn(_Body):
 
 
 class IgnoreFindingIn(_Body):
-    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+    reason: IgnoreReason
 
 
 class ConfirmIn(_Body):
@@ -782,7 +782,11 @@ def resolve_finding(
     return again[1] if again is not None else f
 
 
-@router.post("/imports/{batch_id}/findings/{finding_id}/ignore", response_model=IgnoreFindingOut)
+@router.post(
+    "/imports/{batch_id}/findings/{finding_id}/ignore",
+    response_model=IgnoreFindingOut,
+    responses={503: {"model": ErrorResponse, "description": "CLOCK_SKEW"}},
+)
 def ignore_finding(
     batch_id: uuid.UUID,
     finding_id: Annotated[str, StringConstraints(max_length=128)],
@@ -795,7 +799,7 @@ def ignore_finding(
 ) -> IgnoreFindingOut:
     from app.aggregates.reconciliation import read
 
-    if "\x00" in body.reason:
+    if contains_nul(body.reason):
         raise _field_error("reason", "invalid")
     _limit(rds, auth, "imports:write", WRITES_PER_HOUR)
     with engine.begin() as conn:
@@ -834,7 +838,8 @@ def ignore_finding(
         saved = fnd.cash_chain_ignore_resolution(finding)
         if saved is not None:
             if snapshot_id is not None:
-                latest = read(conn, account_id, now)
+                read_at = conn.execute(select(func.clock_timestamp())).scalar_one()
+                latest = read(conn, account_id, read_at)
                 summary = ReconSummary(status=latest["status"], diff_count=latest["diff_count"])
             return IgnoreFindingOut(finding_id=finding_id, resolution=saved, reconciliation=summary)
 
@@ -873,6 +878,7 @@ def ignore_finding(
     responses={
         409: {"description": "INVALID_STATE_TRANSITION / IDEMPOTENCY_CONFLICT"},
         422: {"description": "IMPORT_FILE_ERRORS / IMPORT_ROW_ERRORS / ..."},
+        503: {"model": ErrorResponse, "description": "CLOCK_SKEW"},
     },
 )
 def confirm_import(

@@ -307,6 +307,9 @@ def test_daily_report_preserves_confirmed_suspension_as_its_own_reason(
                 "as_of": None,
                 "diff_count": 0,
                 "important_count": 0,
+                "account_snapshot_as_of": None,
+                "account_snapshot_stale": False,
+                "items": [],
             }
         ),
     )
@@ -332,6 +335,8 @@ def test_daily_report_preserves_confirmed_suspension_as_its_own_reason(
         for call in conn.execute.call_args_list
         if (statement := call.args[0]).is_insert and statement.table is daily_reports
     )
+    assert body["reconciliation"]["account_snapshot_as_of"] is None
+    assert body["reconciliation"]["account_snapshot_stale"] is False
     bar_gaps = [gap for gap in body["gaps"] if gap["key"] == f"stocks.{CODE}.bars"]
     assert bar_gaps == [
         {"key": f"stocks.{CODE}.bars", "reason": "suspended", "message": "当日停牌"}

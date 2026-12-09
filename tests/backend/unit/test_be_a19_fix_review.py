@@ -284,9 +284,7 @@ def test_malformed_ignore_counts_as_open_and_can_be_replaced(import_case, monkey
 def test_first_account_created_during_list_is_default_after_reading_rows(monkeypatch):
     user_id = uuid4()
     row = SimpleNamespace(id=uuid4(), broker_label="虚构券商", name="虚构账户", created_at=AT)
-    engine = MagicMock(spec=Engine)
     conn = Mock(spec=Connection)
-    engine.connect.return_value.__enter__.return_value = conn
     list_result = result(all=[row])
     selector = Mock(wraps=service.select_account)
     order = Mock()
@@ -306,9 +304,10 @@ def test_first_account_created_during_list_is_default_after_reading_rows(monkeyp
     monkeypatch.setattr(accounts, "_masked_codes", Mock(return_value={}))
     output = accounts.list_accounts(
         SimpleNamespace(user_id=user_id),
-        engine,
         Settings.model_construct(app_env="test"),
+        None,
         PageParams(limit=2, cursor=None),
+        conn,
     )
     selector.assert_called_once_with(conn, user_id, None, at=AT)
     assert order.mock_calls == [call.read_rows(), call.select_account(conn, user_id, None, at=AT)]
@@ -464,21 +463,5 @@ def test_ignore_nul_reason_returns_400_without_starting_transaction(import_case)
     case.conn.execute.assert_not_called()
 
 
-@pytest.mark.parametrize("has_ledger", [False, True], ids=["without-ledger", "with-ledger"])
-def test_reconciliation_run_uses_transaction_timestamp_default(monkeypatch, has_ledger):
-    conn = Mock(spec=Connection)
-    conn.execute.side_effect = [result(one=SimpleNamespace(cash_balance=None))] + (
-        [result(mappings=[]), None] if has_ledger else [None]
-    )
-    monkeypatch.setattr(
-        pipeline, "ledger_entries", Mock(return_value=[object()] if has_ledger else [])
-    )
-    monkeypatch.setattr(pipeline.pf, "replay", Mock(return_value={}))
-    monkeypatch.setattr(pipeline, "_chain_breaks", Mock(return_value=0))
-    monkeypatch.setattr(pipeline, "last_cash_balance", Mock(return_value=None))
-    output = pipeline.run_reconciliation(conn, uuid4(), uuid4(), trigger="import")
-    assert output["status"] == ("matched" if has_ledger else "not_imported")
-    insert = sql(conn.execute.call_args.args[0])
-    assert insert.startswith("INSERT INTO app.reconciliation_runs")
-    assert "created_at" not in insert
+def test_reconciliation_run_keeps_default_for_legacy_inserts():
     assert str(reconciliation_runs.c.created_at.server_default.arg) == "now()"

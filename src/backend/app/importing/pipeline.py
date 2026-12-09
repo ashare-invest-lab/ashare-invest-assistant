@@ -32,6 +32,7 @@ from sqlalchemy import (
     delete,
     func,
     insert,
+    literal_column,
     select,
     update,
 )
@@ -78,6 +79,7 @@ log = logging.getLogger(__name__)
 
 BEIJING: Final = ZoneInfo("Asia/Shanghai")
 LIVE_BATCH_STATES: Final = ("uploaded", "parsing", "previewed", "committed")
+MAX_RUN_CLOCK_SKEW: Final = dt.timedelta(minutes=5)  # 团队自定阈值，未验证
 MANUAL_VOID_PREFIX: Final = "replaced_by_import:"
 #: 账户事件里改变数量的类型（与 portfolio 同口径）
 _HOLDER_MARKET: Final = {"A": "SH", "0": "SZ"}
@@ -979,12 +981,31 @@ def run_reconciliation(
     snap = conn.execute(
         select(broker_position_snapshots).where(broker_position_snapshots.c.id == snapshot_id)
     ).one()
+    # 账户锁串行化同户写入，锁后用同一份数据库时钟样本判断偏移并分配写入时点。
+    sample = select(func.clock_timestamp().label("c")).cte("sample").prefix_with("MATERIALIZED")
+    next_after_last = (
+        select(
+            func.max(reconciliation_runs.c.created_at) + literal_column("interval '1 microsecond'")
+        )
+        .where(reconciliation_runs.c.account_id == account_id)
+        .scalar_subquery()
+    )
+    sampled_at, created_at = conn.execute(
+        select(sample.c.c, func.greatest(sample.c.c, next_after_last))
+    ).one()
+    ahead = created_at.astimezone(dt.UTC) - sampled_at.astimezone(dt.UTC)
+    if ahead > MAX_RUN_CLOCK_SKEW:
+        log.warning(
+            "对账时钟偏移 account_id=%s ahead_seconds=%s", account_id, ahead.total_seconds()
+        )
+        raise AppError(ErrorCode.CLOCK_SKEW)
     run_id = uuid.uuid4()
     create_run = insert(reconciliation_runs).values(
         id=run_id,
         account_id=account_id,
         snapshot_id=snapshot_id,
         trigger=trigger,
+        created_at=created_at,
     )
     if not has_ledger:
         conn.execute(create_run.values(status="not_imported"))

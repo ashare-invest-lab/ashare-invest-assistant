@@ -56,6 +56,7 @@ describe('M2：错误码类型与全局处理', () => {
     const rows = [...sec.matchAll(/^\| (\d{3}) \| `([A-Z][A-Z0-9_]*)` \|/gm)].map((m) => [m[2], Number(m[1])]);
     expect(rows.length).toBeGreaterThan(50);
     expect(Object.entries(ERROR_CODES)).toEqual(rows);
+    expect(ERROR_CODES.CLOCK_SKEW).toBe(503);
     expect(isErrorCode('CONSENT_REQUIRED')).toBe(false); // v0.2.5 删除
     expect(isErrorCode('STRATEGY_FIT_ACK_REQUIRED')).toBe(false);
     expect(isErrorCode('IMPORT_ROW_COLUMN_MISMATCH')).toBe(false); // §4.1 提示码不在 error_codes

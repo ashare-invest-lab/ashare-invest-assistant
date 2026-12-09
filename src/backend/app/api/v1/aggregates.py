@@ -6,7 +6,6 @@ import datetime as dt
 import hashlib
 import json
 import uuid
-from collections.abc import Iterator
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Header, Response
@@ -15,8 +14,8 @@ from sqlalchemy import Connection
 from app.aggregates import models, service
 from app.aggregates.calendar import market_clock, next_market_session_check
 from app.aggregates.market_overview import MarketOverview
+from app.api.connections import terminal_connection
 from app.auth.deps import AuthDep, EngineDep, SettingsDep
-from app.db.read_snapshot import repeatable_read
 
 router = APIRouter(tags=["aggregates"])
 
@@ -41,11 +40,6 @@ def response(
     return Response(
         json.dumps(content, ensure_ascii=False), media_type="application/json", headers=headers
     )
-
-
-def terminal_connection(engine: EngineDep) -> Iterator[Connection]:
-    with repeatable_read(engine) as conn:
-        yield conn
 
 
 @router.get("/terminal", response_model=models.Terminal)
