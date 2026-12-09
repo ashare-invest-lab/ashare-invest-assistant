@@ -691,3 +691,4 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
 - 再补跑：驱动修好后，C25 的 141 只沪市码拆小批补采（本节解除对这 141 只的补采禁令，仅限这 141 只；沿用现有限额、共用出口、补丁，不清闩、不改库结构），逐批读回，回执给 pages/done 计数。补采授权依据：用户 12-01 t1120「全市场麦蕊数据补全全程授权」。
 - 北交所那 1 只：按 sh_sz_only 口径不在本次范围，记「范围外」，不补。
 - G12-RENEW、DS-MIGRATION 收档。
+- G1BF-K-1209（架构师裁定）：K（688981）「未补，原因 prior_reservation」——本轮可不补；依据：结果报告 cli/G1BF-1209-result@50a1db0c docs/reviews/G1BF-1209-result.md §3 A2（P2 两日无 none 行，P3 两日各一次 daily_bars.history done/HTTP 200，即「发了无行」）、§5（A2 与 K 是否同码未比对；执行卡 §5.1 A2 点名 688981.SH）；DIRECTION「12-09 10:30 G1BF-1209 裁定：选 A」（跳过 K、不 apply、不重试、不清保留）；src/backend/app/ingest/daily_bars_multiday.py:267–301（受保护格不入队，cells>0 且 pages=0 时 issue=daily_bars_prior_reservation）、src/backend/app/marketdata/daily_bars_recovery.py:150–232；ROOT.md「DU-1 根因判定」（跳过 K 是保留机制的直接结果，但「保留页＝那两次 done/200 页」待定）。绕过保留再补即对已出站 done/200 的同码同日重复发送，也解决不了未落库（未验证）。前提：两日仍缺行，K 可不补不代表 A1 通过；待 §5.3 四计数读回及补采后复跑 B0-6、B0-7 查明未落库原因，是否另开补采单待编排者定。Cx L2 ro。
