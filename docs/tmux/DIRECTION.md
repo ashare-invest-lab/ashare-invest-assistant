@@ -593,3 +593,10 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
 - 主清单 C00–C25 照原门禁逐批预批：上一批 R1–R3 全过且无卡 §4 停止条件才续；北京 22:45 后不 apply，未完的批写 BLOCKED 留下一窗。
 - K 转 Grok 组（架构师四计数 SQL＋DU-1 根因）裁定，你不再处理。
 - 交付不变：每批一行 BOARD；完成写 docs/reviews/G1BF-1209-result.md，结果里单列 K「未补，原因 prior_reservation，待裁」。
+
+## 12-09 10:40 MST｜ai.5（mcode）G1BF-1209 完成后接：G12-RENEW-1209 回执续签（编排者已批）
+- 服务主线：F4 自选收盘分时、F7 六指数的回执 12-15 北京 17:58 到期，到期后静默不采；续到 2027-09-11（套餐内，不花钱）。批文依据：tasks/ROOT-r2-RULING-1209 10:35 裁定。
+- 卡与脚本：docs/tmux/ops/G12-RENEW-1209/（CARD.md、renew-g12.sh、renew_g12.py），先核 sha256 前 12 位＝卡 §6（daaf098b8fcf / 66269fdd072c）。
+- 照卡 §3：f4、f7 各先 dry-run，输出合卡再 --apply，再 --verify；任一断言不过或 rc≠0 即停写 DECIDE，回退按 §4。只改 expires_at，不动其他回执、不清 HALT。
+- 期限：北京 12-15 17:10 前装好核验；G1BF 若拖过北京 12-10 12:00，可在两批之间插做本单（约 10 分钟）。
+- 交付：BOARD 一行「G12-RENEW-1209｜f4/f7 apply rc｜verify 通过否」，回一行 DONE。
