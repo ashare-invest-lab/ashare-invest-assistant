@@ -778,6 +778,8 @@ GROUP BY v.trade_date;
 
   若发布触发器把完成行查找的 `WHERE c.outbox_id = NEW.outbox_id AND c.completion_xid = NEW.publish_xid` 写成 `WHERE c.completion_xid = NEW.publish_xid`，B 的完成行会以当前 `X2` 命中，A 成员的发布 INSERT 通过，`pytest.raises` 失败。
 
+  - 一次性 PG 实跑（12-08 22:43 MST，PG 16.15 Timescale 2.31.0 镜像，本地一次性实例，已删；脚本与输出见 `reports/M1208-MR01-IMPL2.md` r4 节）。正确 DDL 下，T2 在同一事务用当前 `X2` 发布 A 的成员时被拒，`SQLSTATE=P0001`，message 为 `traceability: inconsistent publication identity`，回滚后 `delta(publish_A)=0`。错误实现漏掉发布触发器完成行查找的 `outbox_id` 过滤，同一用例 COMMIT 成功，`delta(publish_A)=1`，用例能区分两种实现。
+
 #### `test_replacement_file_audit` 的零差异断言
 
 用虚构 999992 经唯一写入口做同值替换，旧新值逐字段相同，`source` 从 `tdx_local` 换为 `mairui`。`jsonl_records(replacement_id)` 读取该 ID 下所有替换审计记录，保留以下五个字段，另行登记的 `replace_result` 不计入。按本次替换的自然键、版本和受控文件分别取得 `anchor`、原始 `jsonl` 记录与 `file_event`，再比较各自的 ID。
@@ -820,6 +822,8 @@ assert delta(revision_rows, segment_head_rows) == (0, 0)
   ```
 
   若同步触发器 `market.trace_sync_segment_head` 把 `daterange(NEW.valid_from, NEW.valid_to, '[)')` 写成 `daterange(NEW.valid_from, COALESCE(NEW.valid_to, NEW.valid_from), '[)')`，开放段头会变成空区间，与后续段失去冲突，COMMIT 成功，`pytest.raises` 失败。
+
+  - 一次性 PG 实跑（12-08 22:43 MST，PG 16.15 Timescale 2.31.0 镜像，本地一次性实例，已删；脚本与输出见 `reports/M1208-MR01-IMPL2.md` r4 节）。正确 DDL 下，主数据（约束 `security_master_no_cross_segment_overlap`）与板块（约束 `security_board_no_cross_segment_overlap`）均为两个 INSERT 成功，COMMIT 时 `SQLSTATE=23P01`，回滚后 `delta(revision,segment_head)=(0,0)`。错误实现让同步触发器用 `COALESCE(valid_to, valid_from)` 把开放上界写成空区间，两表均 COMMIT 成功，`delta(revision,segment_head)=(2,2)`，段头投影含 `'empty'`，用例能区分两种实现。
 
 #### `test_migration_refuses_retained_audit` 的投影守卫断言
 
