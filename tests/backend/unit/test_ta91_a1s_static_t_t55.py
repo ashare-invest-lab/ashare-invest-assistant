@@ -584,7 +584,7 @@ def test_a1s_s3_tree_and_registered_exceptions() -> None:
     assert not offenders, "A1s S3 tree:\n" + "\n".join(offenders)
 
 
-def test_a1s_s3_positive_forbidden_imports_flagged() -> None:
+def test_a1s_s3_positive_forbidden_imports_flagged() -> None:  # gate11: allow 理由=静态扫描正例，断言扫描器把禁用 import 判红，用例本身无任何运行时调用
     """正例：egress 外 http.client / from http import client / urllib.request / urllib3 / requests / httpx / aiohttp / socket / ssl 即红。"""
     snippets = [
         "import http.client",
