@@ -819,11 +819,19 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: ${{ env.UV_VERSION }}
       - name: check_fixtures.py
         run: uv run --no-project --with "pyyaml==${PYYAML_VERSION}" python scripts/ci/check_fixtures.py
+      # GATE-11（错题本 #11）：新增/改动的禁止类测试用例（名字含 forbid/not_call/禁止/no_http 等）必须有零调用断言。
+      # 只扫 PR 的 base...HEAD 改动；误报用 def 行 `# gate11: allow 理由=…` 豁免。正反例在 scripts/ci/tests/test_check_forbid_zero_call.py。
+      - name: check_forbid_zero_call.py（PR 改动的禁止类用例须有零调用断言）
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: python3 scripts/ci/check_forbid_zero_call.py --base "$BASE_SHA" --head HEAD
 
   # 网关上限一致性（T-O03）：nginx client_max_body_size = config/imports.yaml max_request_bytes
   # > max_file_bytes × max_files_per_upload，且 = 413 信封 max_bytes。imports.yaml 不存在时明确失败。
