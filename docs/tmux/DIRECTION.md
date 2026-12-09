@@ -445,3 +445,6 @@ tmux 组只做其中只读清单与计数部分（cli/ 分支），实现归 Gro
 - 作者 ai.3，复核 ai.2（等 TB-30-B-REVIEW 交了再接）。timebox 35 分钟。
 - 边界：只读，不改 PR 文件，不执行补采，不改库，不动运行树，不推送。查询只输出计数，不得 select pool 或 active_ids。
 - 交付：done/TB-42-PR907-REVIEW.result.md，只列问题，每条带出处；负例按 18:25 门禁写。
+
+## 12-08 19:14 MST 裁定
+- TB-41-B 选 A：等 ai.3 交完 TB-42（约 19:48）再派。三处表述（START 行号、BJ markets 写法、TB-30 状态）这几处及全文同口径处一并改，核心结论不动。
