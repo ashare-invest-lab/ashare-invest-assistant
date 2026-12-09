@@ -29,10 +29,10 @@ def baseline(repo: Path) -> None:
     write(repo, cmd.DEV_COMPOSE.as_posix(), """services:
   api:
     environment:
-      MAIRUI_MODE: replay
+      MAIRUI_MODE: ${MAIRUI_MODE:-replay}
   ingest:
     environment:
-      MAIRUI_MODE: replay
+      MAIRUI_MODE: ${MAIRUI_MODE:-replay}
 """)
     write(repo, "deploy/env/.env.example", "MAIRUI_MODE=replay\nDAILY_BARS_SOURCE=off\n")
     write(
@@ -84,15 +84,22 @@ def test_list_live_interpolation_is_rejected(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("service", ["api", "ingest"])
-@pytest.mark.parametrize("mode", [None, "live", "${MAIRUI_MODE:-replay}"])
-def test_dev_mode_requires_literal_replay(tmp_path: Path, service: str, mode: str | None) -> None:
+@pytest.mark.parametrize("mode", [None, "live", "replay"])
+def test_dev_mode_requires_interpolated_replay_default(tmp_path: Path, service: str, mode: str | None) -> None:
     baseline(tmp_path)
-    # Looking only at ingest, accepting a missing setting or allowing a replay fallback would let dev api use live mode.
+    # #901 D2: the dev layer must not hard-code MAIRUI_MODE (a literal "replay" overrides .env); it must be ${MAIRUI_MODE:-replay}.
+    # Wrong implementations caught: requiring the literal "replay" in dev, or accepting a missing setting.
     path = tmp_path / cmd.DEV_COMPOSE
-    original = f"  {service}:\n    environment:\n      MAIRUI_MODE: replay\n"
-    replacement = "" if mode is None else original.replace("replay\n", f"{mode}\n")
+    original = f"  {service}:\n    environment:\n      MAIRUI_MODE: ${{MAIRUI_MODE:-replay}}\n"
+    replacement = "" if mode is None else original.replace("${MAIRUI_MODE:-replay}\n", f"{mode}\n")
     path.write_text(path.read_text(encoding="utf-8").replace(original, replacement), encoding="utf-8")
     assert any(f"docker-compose.dev.yml:{service}/MAIRUI_MODE" in error for error in cmd.check(tmp_path))
+
+
+@pytest.mark.parametrize("service", ["api", "ingest"])
+def test_dev_mode_accepts_interpolated_replay_default(tmp_path: Path, service: str) -> None:
+    baseline(tmp_path)
+    assert not any(f"docker-compose.dev.yml:{service}/MAIRUI_MODE" in error for error in cmd.check(tmp_path))
 
 
 @pytest.mark.parametrize("service", ["api", "ingest"])

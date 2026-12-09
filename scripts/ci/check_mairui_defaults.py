@@ -316,7 +316,7 @@ def check(repo: Path) -> list[str]:
             documents[path.relative_to(repo)] = _check_compose_file(path, repo, errs)
     for rel, expected in (
         (BASE_COMPOSE, {MODE: "${MAIRUI_MODE:-replay}", "REALTIME_QUOTES_SOURCE": "${REALTIME_QUOTES_SOURCE:-off}"}),
-        (DEV_COMPOSE, {MODE: "replay"}),
+        (DEV_COMPOSE, {MODE: "${MAIRUI_MODE:-replay}"}),
     ):
         if rel not in documents:
             errs.append(f"{rel.as_posix()}:services/{MODE}: 缺少 compose 文件")

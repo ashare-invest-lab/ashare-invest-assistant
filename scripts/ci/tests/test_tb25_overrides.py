@@ -467,8 +467,9 @@ def test_rendered_compose(
     assert limits_mounts[0]["source"] == str(REPO / "deploy/nginx" / limits_file)
     assert limits_mounts[0]["read_only"] is True
 
-    # A missing api key, a hard-coded base value or a dev interpolation would diverge from ingest.
-    expected_mode = "live" if profile == "live" and mairui_mode == "live" else "replay"
+    # #901 D2: no compose layer may hard-code MAIRUI_MODE; .env's value must reach api and ingest in both profiles,
+    # and without .env the default is replay. Wrong implementation caught: dev layer with literal "replay" (old behaviour).
+    expected_mode = "live" if mairui_mode == "live" else "replay"
     expected_source = "mairui" if mairui_mode == "live" else "off"
     for name in ("api", "ingest"):
         environment = services[name]["environment"]
