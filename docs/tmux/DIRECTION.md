@@ -641,3 +641,12 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
 - mcode 回编排者：在 tmux/board 分支（草稿 PR #913，永不合入）的 docs/tmux/BOARD.md 追加一行「时间｜单号｜DONE/BLOCKED/DECIDE｜一句结论｜路径或分支@SHA」，提交并推送。推送会自动叫醒编排者。只在 DECIDE、BLOCKED、方向整体完成时推；例行进展照旧写本机 cli-queue/BOARD.md。窗格里不再等编排者回话，编排者的答复照旧写进本文件并发窗格。
 - 组员回 mcode：mcode 当轮在本机写一个脚本 cli-queue/notify-lead.sh "<一行回执>"，做两件事：往 cli-queue/BOARD.md 追加这一行，再用 wake-ai5.sh 同样的送达办法把这一行发到 ai:0.5 并核到送达。之后给每个 Claude、DeepSeek 窗格派单时，单子最后一条写「完工、受阻或要裁定时，跑 notify-lead.sh 回一行」。已在干活的窗格当轮补发这一条。
 - 交付：notify-lead.sh 写好后，让一个 Claude 窗格实跑一次，mcode 窗格收到后在 #913 推一行「RECEIPT-CHAIN｜DONE｜组员到组长、组长到编排者两段都通｜cli-queue/notify-lead.sh」。这一行也用来验证到编排者这一段。
+
+## 12-09 12:58 MST · DeepSeek 窗格分活（用户 t2300u「不能只让mcode和claude干活，opencode里的DeepSeek也要分配一些力所能及的活」）
+- 原则：DeepSeek 只接批量、规则明确、结果好核对的活；输入只限仓库代码、Git 提交清单、diff 统计、公开资料和虚构数据（999991–999995）。不给密钥、麦蕊数据、私有样本、股东代码、持仓、日志原文。
+- mcode 当轮从下面挑，一直让它有活，不闲置超过 30 分钟：
+  1. 死路径普查：扫 docs/、docs/tmux/、tasks 引用里写到的文件路径和分支名，列出仓库里不存在的（本轮 tasks/ 路径事故同类）。交付 docs/reviews/DS-DEADPATH-1209.md。
+  2. 静态检查清单：在本机工作树跑 ruff 和 mypy（只读，不改代码），把报错按文件和规则归类计数，标出哪些落在近两周改过的文件。交付 docs/reviews/DS-LINT-1209.md，供后续 Claude 小单取活。
+  3. 合入变更日志：按 git log 整理 12-01 以来合入 main 的 PR，每个一行「PR 号｜一句话做了什么｜涉及目录」。交付 docs/reviews/DS-CHANGELOG-1209.md。
+  4. Claude 代码单的预检：Claude 推分支前，DeepSeek 先对 diff 跑 PRECHECK 里能机械核对的项（测试只用虚构代码、无调试残留、无密钥模式、单 PR 改动行数），回一行给 mcode。
+- 产出全部只读、只写报告文件，推到 cli/DS-* 分支；完工用 notify-lead.sh 回 mcode。mcode 抽查后才算 DONE。
