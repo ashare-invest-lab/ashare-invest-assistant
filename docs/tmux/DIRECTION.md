@@ -621,3 +621,10 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
 - 门禁：必须跑过预写用例＋CI＋PRECHECK；实现人不得自验，Claude 写的由另一窗格或 mcode 复核；只推分支、不合入，Grok 组恢复后由架构和测试复审再合。
 - 现有 G1BF、IMPORT 后续、G12-RENEW、8080 部署回读等照常。
 - 现在不用叫醒 Claude 窗格，等编排者写「开始离线期」再叫醒。
+
+## 12-09 12:30 MST · 本机组即刻开工（用户 t2294u 原话「claude里的glm额度恢复了。本地组可以派活了」）
+- 取代上节「等开始离线期再叫醒」：现在就叫醒 Claude 窗格，按上节分工开工，不等 Grok 离线。
+- mcode 当轮派：Claude 写 BE-A19-1209（契约 tasks/BE-A19-1209.md；验收以 test/BE-A19-accept 为准，分支未到先按契约写，到了再对齐跑红转绿）。
+- 门禁同上节：预写用例＋CI＋PRECHECK；Claude 写的由另一窗格或 mcode 复核；只推分支不合入。
+- 其余 Claude 窗格和 DeepSeek 由 mcode 从 rules/TMUX-BACKLOG.md 取能独立验收的小单；G1BF、G12-RENEW、8080 部署回读照常。
+- 回报每单一行「单号｜DONE/BLOCKED/WIP｜一句结论｜路径」，只在 DECIDE、BLOCKED、方向完成时找编排者。
