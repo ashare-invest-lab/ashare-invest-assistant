@@ -635,3 +635,9 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
 - 改派：Claude 做 BE-A19 独立复核。后端推出分支后（编排者把分支名写在本节下方），在用户电脑上另起一个只监听回环的临时 PG（避开 55431、55432 和 8080，库名带 test），拿 test/BE-A19-accept 的用例跑这条分支，要求 skip=0、全部转绿；回报一行，报告写进 reports/BE-A19-verify.md 推到 tmux 分支。不改实现代码。
 - 等分支期间，Claude 照常从 BACKLOG 取活；下一张代码卡由编排者另写在本文件。
 - 12:46 补裁：复核报告推到新分支 verify/BE-A19-1209（只含 reports/BE-A19-verify.md，不含实现代码）。后端分支名到了编排者再补在这一行下面。
+
+## 12-09 12:55 MST · 回执通道（用户 t2298u「你们打算这样让我复制粘贴吗？完成了不给你回执？」、t2299u「claude完工后mcode也收不到回执」）
+- 用户不再转发任何截图或回执。两条线都改成机械通道，不靠记性。
+- mcode 回编排者：在 tmux/board 分支（草稿 PR #913，永不合入）的 docs/tmux/BOARD.md 追加一行「时间｜单号｜DONE/BLOCKED/DECIDE｜一句结论｜路径或分支@SHA」，提交并推送。推送会自动叫醒编排者。只在 DECIDE、BLOCKED、方向整体完成时推；例行进展照旧写本机 cli-queue/BOARD.md。窗格里不再等编排者回话，编排者的答复照旧写进本文件并发窗格。
+- 组员回 mcode：mcode 当轮在本机写一个脚本 cli-queue/notify-lead.sh "<一行回执>"，做两件事：往 cli-queue/BOARD.md 追加这一行，再用 wake-ai5.sh 同样的送达办法把这一行发到 ai:0.5 并核到送达。之后给每个 Claude、DeepSeek 窗格派单时，单子最后一条写「完工、受阻或要裁定时，跑 notify-lead.sh 回一行」。已在干活的窗格当轮补发这一条。
+- 交付：notify-lead.sh 写好后，让一个 Claude 窗格实跑一次，mcode 窗格收到后在 #913 推一行「RECEIPT-CHAIN｜DONE｜组员到组长、组长到编排者两段都通｜cli-queue/notify-lead.sh」。这一行也用来验证到编排者这一段。
