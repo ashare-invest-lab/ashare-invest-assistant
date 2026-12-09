@@ -44,15 +44,29 @@ if split_batch "$LIST" 30 C25; then
   total_ok=0; bj_ok=0
   [[ "$SPLIT_TOTAL" == "141" && "$SPLIT_COUNT" == "5" ]] && total_ok=1
   for ((i=0;i<SPLIT_COUNT;i++)); do
-    f="$D/${SPLIT_FILES[$i]}"
+    f="$D/batches/${SPLIT_FILES[$i]}"
     grep -q '\.BJ$' "$f" && bj_ok=1
     case "${SPLIT_TAGS[$i]}" in C25[A-E]) ;; *) bj_ok=1;; esac
   done
-  sizes=$(for f in "${SPLIT_FILES[@]}"; do wc -l < "$D/$f"; done | tr '\n' ' ' | sed 's/ $//')
+  sizes=$(for f in "${SPLIT_FILES[@]}"; do wc -l < "$D/batches/$f"; done | tr '\n' ' ' | sed 's/ $//')
   if [[ $total_ok -eq 1 && $bj_ok -eq 0 && "$sizes" == "30 30 30 30 21" ]]; then
     ok "⑤ 拆小批 total=141 chunks=5 tags=C25A-E sizes=$sizes 无 BJ"
   else bad "⑤ 拆小批异常 total=$SPLIT_TOTAL chunks=$SPLIT_COUNT tags=${SPLIT_TAGS[*]} sizes=$sizes bj=$bj_ok"; fi
 else bad "⑤ 拆小批返回非零"; fi
+
+# ⑨ 落点断言：切分后每个文件必须存在、行数与分批一致、且位于容器可见的 $D/batches/
+LAND_OK=1; LAND_SIZES=""
+for ((i=0;i<SPLIT_COUNT;i++)); do
+  f="$D/batches/${SPLIT_FILES[$i]}"
+  [ -f "$f" ] || { LAND_OK=0; continue; }
+  n=$(wc -l < "$f")
+  LAND_SIZES="$LAND_SIZES$n "
+  case "$f" in "$D/batches/"*) ;; *) LAND_OK=0;; esac
+done
+LAND_SIZES=$(printf '%s' "$LAND_SIZES" | sed 's/ $//')
+if [[ $LAND_OK -eq 1 && "$LAND_SIZES" == "30 30 30 30 21" ]]; then
+  ok "⑨ 落点断言 total=$SPLIT_TOTAL 文件均在 \$D/batches/ 且行数=$LAND_SIZES"
+else bad "⑨ 落点异常 ok=$LAND_OK sizes=$LAND_SIZES"; fi
 
 # ⑥ tag 大小写
 if valid_tag 'G1BF-1209-C25A'; then ok "⑥ 大写 tag 合法"; else bad "⑥ 大写 tag 被拒"; fi

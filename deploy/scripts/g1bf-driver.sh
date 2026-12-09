@@ -4,6 +4,8 @@
 #   - CLI 输出必须是正常 plan 字段集；任何非正常输出（整批拒绝、空响应、超时、缺字段）一律 FAILED，非零退出。
 #   - NOOP 只允许「成功解析且 estimated_pages=0」。
 #   - 拆小批：--batch-size N（默认 30）；.BJ 码在切分前排除；tag 全大写并带小批序号。
+#   - 清单落点：源是 $D/<批>.txt 或 $D/batches/<批>.txt；小批文件一律写 $D/batches/<批><序号>.txt。
+#     容器内 /tmp/g1bf/ 与宿主 $D/batches/ 是同一目录（实测 C00.txt mtime 一致），因此 cli() 的 /tmp/g1bf/<file> 能读到切分结果。
 #   - 门禁原样保留并补强：停止信号、22:45 截止、apply 后 90 分钟终态、R1/R2/R3 读回存在性、空响应/错误码、429/103。
 # 只读/只预览由调用方决定；本脚本不跑补采、不清闩、不改库结构。
 set -u
@@ -73,6 +75,7 @@ split_batch(){
   [ "$SPLIT_TOTAL" -gt 0 ] || return 1
   SPLIT_COUNT=$(( (SPLIT_TOTAL + n - 1) / n ))
   local i j tag up lo fbase fname
+  mkdir -p "$D/batches"
   for ((i=0;i<SPLIT_COUNT;i++)); do
     tag="$prefix"; fbase="$prefix"
     if [ "$SPLIT_COUNT" -gt 1 ]; then
@@ -82,8 +85,8 @@ split_batch(){
     valid_tag "$tag" || return 1
     fname="${fbase}.txt"
     SPLIT_TAGS+=("$tag"); SPLIT_FILES+=("$fname")
-    : > "$D/$fname"
-    for ((j=i*n; j<SPLIT_TOTAL && j<(i+1)*n; j++)); do printf '%s\n' "${all[j]}" >> "$D/$fname"; done
+    : > "$D/batches/$fname"
+    for ((j=i*n; j<SPLIT_TOTAL && j<(i+1)*n; j++)); do printf '%s\n' "${all[j]}" >> "$D/batches/$fname"; done
   done
   return 0
 }

@@ -6,7 +6,7 @@
 
 ## 结论
 
-**DONE。** 预览/apply 解析已改为「必须同时有正常 plan 字段集」：缺 `missing=`/`estimated_pages=`/`enqueued=` 或出现 `daily_bars_multiday_*` 拒绝标识即 FAILED（非零退出）；NOOP 只在成功解析且 `estimated_pages=0` 时出现。拆小批支持 `--batch-size`（默认 30），.BJ 码在切分前排除，tag 全大写（如 `G1BF-1209-C25A`）。自测 14 项全过（0 失败）。
+**DONE。** 预览/apply 解析已改为「必须同时有正常 plan 字段集」：缺 `missing=`/`estimated_pages=`/`enqueued=` 或出现 `daily_bars_multiday_*` 拒绝标识即 FAILED（非零退出）；NOOP 只在成功解析且 `estimated_pages=0` 时出现。拆小批支持 `--batch-size`（默认 30），.BJ 码在切分前排除，tag 全大写（如 `G1BF-1209-C25A`）；小批落点已按 FIX2 改为 `$D/batches/`（容器内 `/tmp/g1bf/` 同目录）。自测 15 项全过（0 失败）。
 
 ## 根因与修复
 
@@ -15,12 +15,12 @@
 - 其他同类拒绝标识（`tag_invalid`/`cap_invalid`/`history_page_size_unverified`/`empty_list`/`list_unreadable`）不再白名单：任何非正常 plan 输出都判 FAILED 并写「CLI 整批拒绝：<标识>」或「输出不可解析」。
 - 同类「静默当成功」路径一并修：apply 输出必须解析到 `enqueued=`（不再默认 0）；读回必须实际存在 R1/R2/R3 段（缺段 STOP）；码清单不可读/空（list_unreadable/empty_list）在切分阶段 FAILED；`OWNER` 读不到时显式 `G1BF_OWNER_UNREADABLE` FAILED。
 - 原有门禁保留：停止信号、北京 22:45 截止、apply 后 90 分钟未终态、R1–R3（failed_non-data_missing、R2 429/103、R3 两日异常、uncertain_network_result、reserved==预览pages）、空响应 data_missing 计数；未修改其语义。
-- 拆小批：`--batch-size N`（默认 30，执行时传 30）；每批沿用 `--max-calls 200`、`--page-days 2`、同一 owner/出口；tag 沿用 `G1BF-1209-<批>` 并带大写小批序号；.BJ 排除。C25 的 141 只沪市按 30/30/30/30/21 切成 C25A–C25E。
+- 拆小批：`--batch-size N`（默认 30，执行时传 30）；每批沿用 `--max-calls 200`、`--page-days 2`、同一 owner/出口；tag 沿用 `G1BF-1209-<批>` 并带大写小批序号；.BJ 排除。C25 的 141 只沪市按 30/30/30/30/21 切成 C25A–C25E。小批清单落点固定为 `$D/batches/<批><序号>.txt`：源是 `$D/<批>.txt` 或 `$D/batches/<批>.txt`；容器内 `/tmp/g1bf/` 与宿主 `$D/batches/` 同目录，`cli()` 的 `/tmp/g1bf/<file>` 可直接读到。
 
 ## 自测（实际跑过）
 
-命令：`bash deploy/scripts/g1bf-driver-selftest.sh` → **14 passed, 0 failed**，退出 0。覆盖：
-① 单行 `sh_sz_only`、rc=0 → FAILED 且非零；② 正常预览字段集 → APPLY 且 missing/pages 解析正确；③ `estimated_pages=0` → NOOP；④ 空响应/不可解析/超时 → FAILED；⑤ 141 沪市＋1 BJ、N=30 → 5 批 30/30/30/30/21、无 BJ、tag C25A–E；⑥ 大写 tag 合法、小写被拒；⑦ 5 个其他拒绝标识均 FAILED；⑧ apply 缺 `enqueued=` → FAILED。自测全部用桩输出/虚构码（999991–999995）与临时目录，不连库/容器/CLI。
+命令：`bash deploy/scripts/g1bf-driver-selftest.sh` → **15 passed, 0 failed**，退出 0。覆盖：
+① 单行 `sh_sz_only`、rc=0 → FAILED 且非零；② 正常预览字段集 → APPLY 且 missing/pages 解析正确；③ `estimated_pages=0` → NOOP；④ 空响应/不可解析/超时 → FAILED；⑤ 141 沪市＋1 BJ、N=30 → 5 批 30/30/30/30/21、无 BJ、tag C25A–E；⑥ 大写 tag 合法、小写被拒；⑦ 5 个其他拒绝标识均 FAILED；⑧ apply 缺 `enqueued=` → FAILED；⑨ 切分落点断言：每个文件在 `$D/batches/`、行数 30/30/30/30/21、与分批一致。自测全部用桩输出/虚构码（999991–999995）与临时目录，不连库/容器/CLI。
 
 ## 未验证与边界
 
@@ -36,3 +36,10 @@
 ## 门禁自检
 
 - UTF-8 无 BOM；抬头完整日期时间带时区；结论/修复/自测/未验证/越界/门禁齐全；自测 14/0 实际输出；无敏感明文。
+
+## FIX2 补丁（2026-12-09 15:23 MST）
+
+- 问题：FIX1 的 `split_batch()` 把切分文件写到 `$D/<file>`，而 `cli()` 读容器内 `/tmp/g1bf/<file>`；宿主 `$D/batches/` 才是容器 `/tmp/g1bf/` 的同目录，故新切文件在容器侧不可见，下一跑会 `daily_bars_multiday_list_unreadable`。
+- 修复：`split_batch()` 改为 `mkdir -p "$D/batches"` 并把所有小批文件写到 `$D/batches/<file>`；`cli()` 的 `/tmp/g1bf/<file>` 与落点同目录。脚本头与拆小批注释已写明「源 `$D/<批>.txt` 或 `$D/batches/<批>.txt` → 落点 `$D/batches/`（容器 `/tmp/g1bf/` 可见）」。
+- 自测：新增 ⑨ 落点断言（文件存在、行数与该批码数一致、路径位于 `$D/batches/`）；原 14 项继续全过，合计 **15 passed / 0 failed**。
+- 边界：未运行真实补跑、未触碰正在跑的 `/tmp/g1bf-st/` 旧副本或其文件；仅改驱动/自测/本报告并在同一分支追加提交（未 force）。
