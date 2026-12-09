@@ -8,7 +8,7 @@ import { IntradayChart } from '../../components/charts/IntradayChart';
 import { KlineChart } from '../../components/charts/KlineChart';
 import { KlineWindowInfo } from '../../components/charts/KlineWindowInfo';
 import type { ChartMarker } from '../../components/charts/chartBase';
-import { GAP_REASON } from '../../i18n/labels';
+import { barsEmptyReason } from '../../lib/barsEmptyReason';
 import { dayMinutes } from '../../lib/market';
 
 const NO_MARKERS: ChartMarker[] = [];
@@ -16,14 +16,24 @@ const NO_MARKERS: ChartMarker[] = [];
 const LIMIT: Record<BarFreq, number> = { '1m': 240, d: 250, w: 120 };
 const VIEW_TEXT: Record<BarFreq, string> = { '1m': '分时', d: '日K', w: '周K' };
 /** 空态文案按周期区分（评审 T-F22a m11） */
-const EMPTY_TEXT: Record<BarFreq, string> = { '1m': '无分时数据（停牌或尚未开盘）', d: '无日 K 数据', w: '无周 K 数据' };
+const EMPTY_TEXT: Record<BarFreq, string> = { '1m': '无分时数据', d: '无日 K 数据', w: '无周 K 数据' };
 type KlFreq = Exclude<BarFreq, '1m'>;
 
+interface PriceChartPanelProps {
+  code: string;
+  initial?: BarFreq;
+  followInitial?: boolean;
+  height?: number;
+  testId?: string;
+}
+
 /** 深色分时 / 日 K / 周 K（契约 §7.3 /securities/{code}/bars）；个股与指数共用 */
-export function PriceChartPanel({ code, initial = 'd', height = 400, testId }: { code: string; initial?: BarFreq; height?: number; testId?: string }) {
-  const [freq, setFreq] = useState<BarFreq>(initial);
+export function PriceChartPanel({ code, initial = 'd', followInitial = false, height = 400, testId }: PriceChartPanelProps) {
+  const [initialFreq] = useState(initial);
+  const [selectedFreq, setSelectedFreq] = useState<BarFreq>();
+  const freq = selectedFreq ?? (followInitial ? initial : initialFreq);
   // K 线 hook 记住最近一个日/周周期：切到分时时 K 线的 key 不变（缓存仍在，只是不请求）
-  const [klFreq, setKlFreq] = useState<KlFreq>(initial === 'w' ? 'w' : 'd');
+  const [klFreq, setKlFreq] = useState<KlFreq>(freq === 'w' ? 'w' : 'd');
   if (freq !== '1m' && freq !== klFreq) setKlFreq(freq);
   const minute = useBarsOf(code, '1m', LIMIT['1m'], { enabled: freq === '1m' });
   // T-F21 窗口加载；评审 m17：切换日/周时保留上一个周期的图，新数据到达再替换
@@ -40,13 +50,7 @@ export function PriceChartPanel({ code, initial = 'd', height = 400, testId }: {
   const minuteStamp = minute.data ? (minute.data.items[0]?.t ?? minute.data.data_as_of) : null;
   const tradeDate = minute.data && shownFreq === '1m' && minuteStamp ? minuteStamp.slice(0, 10) : null;
   const minutes = useMemo(() => (tradeDate ? dayMinutes(tradeDate) : []), [tradeDate]);
-  // 评审 M2：空图时说明原因（gaps 的原因码 + message）
-  const empty = shownRes ? (
-    <span>
-      {(labelOf(EMPTY_TEXT, shownFreq) ?? '未知')}
-      {shownRes.gaps.length ? `：${shownRes.gaps.map((g) => (labelOf(GAP_REASON, g.reason) ?? '未知')).join('、')}` : ''}
-    </span>
-  ) : (labelOf(EMPTY_TEXT, shownFreq) ?? '未知');
+  const empty = `${EMPTY_TEXT[shownFreq]}：${barsEmptyReason(shownRes?.gaps, shownFreq)}`;
   const showWindow = shownFreq !== '1m' && freq !== '1m' && curReady;
   return (
     <section className="panel price-chart" data-testid={testId ?? 'price-chart'}>
@@ -54,7 +58,7 @@ export function PriceChartPanel({ code, initial = 'd', height = 400, testId }: {
         <Segmented
           size="small"
           value={freq}
-          onChange={(v) => setFreq(v as BarFreq)}
+          onChange={(v) => setSelectedFreq(v as BarFreq)}
           options={(['1m', 'd', 'w'] as BarFreq[]).map((f) => ({ value: f, label: (labelOf(VIEW_TEXT, f) ?? '未知') }))}
           aria-label="图表周期"
         />

@@ -263,16 +263,17 @@ function useAdjustedBarsWindow(code: string | undefined, freq: Exclude<BarFreq, 
   return { ...query, first: good[0], bars, loadOlder, loadOlderAuto, reachedStart: !!pages && !hasNextPage };
 }
 
-/** 仅明确的日K qfq 无来源空响应允许回落；HTTP错误、pending与正常空窗均保持原结果。 */
+/** 仅明确的日K或周K qfq 无来源空响应允许回落；HTTP错误、pending与正常空窗均保持原结果。 */
 export function dailyQfqUnavailable(res: BarsResponse | undefined): boolean {
-  return !!res && res.freq === 'd' && res.adjust === 'qfq' && res.items.length === 0
+  return !!res && (res.freq === 'd' || res.freq === 'w') && res.adjust === 'qfq' && res.items.length === 0
     && res.data_status === 'unavailable' && res.gaps.some((gap) => gap.key === 'bars' && gap.reason === 'no_source');
 }
 
 /** qfq 与 none 使用独立缓存及游标；回落后只消费 none 窗口，不拼接两个价格口径。 */
 export function useBarsWindow(code: string | undefined, freq: Exclude<BarFreq, '1m'>, pageSize: number, opts: { keepPrevious?: boolean; enabled?: boolean } = {}) {
   const qfq = useAdjustedBarsWindow(code, freq, 'qfq', pageSize, opts);
-  const fallbackToNone = freq === 'd' && !qfq.isPlaceholderData && !qfq.isError && dailyQfqUnavailable(qfq.first);
+  const fallbackToNone = (freq === 'd' || freq === 'w') && !qfq.isPlaceholderData && !qfq.isError
+    && qfq.first?.freq === freq && dailyQfqUnavailable(qfq.first);
   const none = useAdjustedBarsWindow(code, freq, 'none', pageSize, {
     enabled: (opts.enabled ?? true) && fallbackToNone,
   });

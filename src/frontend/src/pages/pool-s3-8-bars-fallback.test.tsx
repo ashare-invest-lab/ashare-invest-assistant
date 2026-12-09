@@ -24,6 +24,7 @@ function openPage() {
   return client;
 }
 
+// 会让它失败的错误实现：扩展周K回落时漏掉日K，或在回落后沿用 qfq 窗口及游标。
 it('无qfq时读取none并明确标注；更早页沿none游标，两个缓存各保原响应', async () => {
   const calls: string[] = [];
   server.use(http.get('/api/v1/securities/:code/bars', ({ request }) => {

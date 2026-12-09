@@ -24,8 +24,8 @@ import { WatchlistToggle } from '../../features/watchlist/WatchlistToggle';
 const TABS = ['financials', 'fund-flow', 'factors', 'announcements'] as const;
 type TabKey = (typeof TABS)[number];
 
-export function defaultStockFreq(profile: Partial<Pick<SecurityProfile, 'suspended'>>): 'd' | '1m' {
-  return profile.suspended === true ? 'd' : '1m';
+export function isQuoteSuspended(quote: QuoteItem | null | undefined): boolean {
+  return quote?.gaps?.some((gap) => gap.reason === 'suspended') ?? false;
 }
 
 /** /stocks/:code 个股档案（plan §2.4）：行情头 + 深色分时/日K/周K + 周期分类 + 财务/资金/因子/公告外链 */
@@ -86,13 +86,14 @@ function StockPageContent() {
 
 function StockBody({ profile }: { profile: SecurityProfile }) {
   const code = profile.security_code;
+  const quote = useQuote(code);
   const [sp, setSp] = useSearchParams();
   const tab: TabKey = (TABS as readonly string[]).includes(sp.get('tab') ?? '') ? (sp.get('tab') as TabKey) : 'financials';
   return (
     <div className="page-scroll stock-page" data-testid="stock-page">
       <StockHeader profile={profile} />
       <div className="stock-top">
-        <PriceChartPanel code={code} initial={defaultStockFreq(profile)} height={392} />
+        <PriceChartPanel code={code} initial={isQuoteSuspended(quote.data) ? 'd' : '1m'} followInitial height={392} />
         <div className="stock-side">
           <ProfilePanel profile={profile} />
           <HorizonPanel code={code} />
@@ -153,8 +154,7 @@ function StockHeader({ profile }: { profile: SecurityProfile }) {
     && displayQuote.closing_snapshot_at !== displayQuote.t;
   const closeTag = canLabelClose ? quoteCloseTag(displayQuote.data_status, displayQuote.t, displayQuote.data_as_of) : null;
   const tb = todayBar(daily.first ? daily.bars : undefined, displayQuote);
-  // v0.2.7：停牌不是上市状态，用 suspended 表示
-  const suspended = profile.suspended === true;
+  const suspended = isQuoteSuspended(q);
   const preClose = tb?.pre_close ?? intradayPreClose(intraday.data, displayQuote) ?? (suspended && displayQuote ? displayQuote.price : null);
   const float = profile.float_shares ? Number(profile.float_shares) : null;
   // v0.2.8：ETF 涨跌额按 3 位

@@ -9,8 +9,8 @@ import { routes } from '../app/routes';
 import { preloadRoutes } from '../test/preloadRoutes';
 import { server } from '../mocks/server';
 import { mockLoginAs } from '../mocks/session';
-import { dailyBars, HORIZON_ASSESSMENTS } from '../mocks/fixtures';
-import { INDEX_SPECS, MARKET_OVERVIEW } from '../mocks/marketFixtures';
+import { dailyBars, HORIZON_ASSESSMENTS, QUOTES } from '../mocks/fixtures';
+import { INDEX_SPECS, MARKET_OVERVIEW, securityProfile } from '../mocks/marketFixtures';
 import { safeExternalUrl } from '../lib/url';
 import { ANNOUNCEMENT_DISCLAIMER } from './stock/StockTabs';
 
@@ -144,10 +144,21 @@ describe('个股档案 /stocks/:code', () => {
     expect(safeExternalUrl('https://example.com/a.pdf')).toBe('https://example.com/a.pdf');
   });
 
+  // 会让它失败的错误实现：仍用档案的停牌字段决定页头标记或默认周期。
   it('停牌证券显示停牌标记并默认日K', async () => {
-    renderAt('/stocks/601001.SH');
+    const code = '601001.SH';
+    const quote = QUOTES.find((item) => item.security_code === code)!;
+    server.use(
+      http.get(`/api/v1/securities/${code}`, () => HttpResponse.json({ ...securityProfile(code), suspended: null })),
+      http.get('/api/v1/quotes', () => HttpResponse.json({
+        items: [{ ...quote, gaps: [{ key: 'quotes', reason: 'suspended', message: '当日无成交（示例）' }] }],
+      })),
+    );
+    renderAt(`/stocks/${code}`);
     expect(await screen.findByTestId('suspended-tag')).toBeInTheDocument();
-    expect(await screen.findByTestId('kline')).toBeInTheDocument();
+    const chart = within(screen.getByTestId('price-chart'));
+    expect(await chart.findByTestId('kline')).toBeInTheDocument();
+    expect(chart.getByRole('radio', { name: '日K' })).toBeChecked();
   });
 
   it('代码格式错误 / 不存在', async () => {

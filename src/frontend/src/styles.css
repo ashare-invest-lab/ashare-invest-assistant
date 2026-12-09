@@ -91,8 +91,8 @@ a { color: #58a6ff; cursor: pointer; }
 .legend i { display: inline-block; width: 10px; height: 2px; margin: 0 3px 3px 8px; }
 .chart-title { padding: 3px 10px; font-size: 11px; color: #9aa4b0; flex: none; }
 .chart-wrap { position: relative; margin: 0 6px; border: 1px solid #18202c; }
-.center-body .chart-wrap.kline { flex: 1 1 0; min-height: 120px; }
-.center-body .chart-wrap.intraday { height: 170px; flex: none; display: grid; place-items: center; }
+.chart-wrap.kline { flex: 1; min-height: 240px; }
+.chart-wrap.intraday { height: 170px; flex: none; display: grid; place-items: center; }
 .chart-box { position: absolute; inset: 0; }
 .center .panel-head { margin-top: 6px; border-top: 1px solid var(--line); }
 .event-stream { height: 132px; flex: none; overflow: auto; }
@@ -258,7 +258,6 @@ ul.plain { margin: 4px 0 0; padding-left: 18px; }
 .watch-quote-stale { color: var(--warn); font-weight: 600; }
 .chart-empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); }
 .center-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.terminal .panel.center-body { overflow-y: auto; }
 .bottom-tabs { height: 100%; display: flex; flex-direction: column; }
 .bottom-tabs .ant-tabs { height: 100%; }
 .bottom-tabs .ant-tabs-content, .bottom-tabs .ant-tabs-tabpane { height: 100%; }

@@ -105,7 +105,7 @@ describe('M2 缺数 / 过期原因：可见、可键盘查看、证书不可用�
     const chart = within(screen.getByTestId('price-chart'));
     expect(chart.getByRole('radio', { name: '分时' })).toBeChecked();
     expect(await chart.findByTestId('chart-gap-note')).toHaveAttribute('data-status', 'unavailable');
-    expect(await chart.findByTestId('chart-empty')).toHaveTextContent(`无分时数据（停牌或尚未开盘）：${LICENCE_GAP}`);
+    expect(await chart.findByTestId('chart-empty')).toHaveTextContent('无分时数据：你的数据证书不可用');
     fireEvent.click(chart.getByText('日K'));
     expect(await chart.findByTestId('kline')).toBeInTheDocument();
     const cn = chart.getByTestId('chart-gap-note');
@@ -305,16 +305,20 @@ describe('m10–m19 个股档案、持仓、其他', () => {
     expect(await screen.findByRole('tooltip')).toHaveTextContent('封顶');
   });
 
+  // 会让它失败的错误实现：沿用带停牌和开盘推断的分时前缀，或对所有周期显示同一空态。
   it('m11：周线说明不再写“待契约确认”；空图文案按周期区分', async () => {
     server.use(http.get('/api/v1/securities/:code/bars', ({ request }) => {
       const freq = new URL(request.url).searchParams.get('freq');
-      return HttpResponse.json({ security_code: '600000.SH', name: '示例银行', freq, adjust: 'qfq', pre_close: null, items: [], next_before: null, data_status: 'fresh', data_as_of: '2026-11-02T15:00:00+08:00', gaps: [] });
+      return HttpResponse.json({ security_code: '600000.SH', name: '示例银行', freq, adjust: freq === '1m' ? 'none' : 'qfq', pre_close: null, items: [], next_before: null, data_status: 'fresh', data_as_of: '2026-11-02T15:00:00+08:00', gaps: [] });
     }));
-    renderAt('/stocks/601001.SH');
-    expect(await screen.findByTestId('chart-empty')).toHaveTextContent('无日 K 数据');
-    fireEvent.click(screen.getByText('周K'));
-    await waitFor(() => expect(screen.getByTestId('chart-empty')).toHaveTextContent('无周 K 数据'));
-    expect(screen.getByText('周线日期取该周最后交易日')).toBeInTheDocument();
+    renderAt('/stocks/600000.SH');
+    const chart = within(await screen.findByTestId('price-chart'));
+    expect(await chart.findByText('无分时数据：暂无分时数据（未采集）')).toBeInTheDocument();
+    fireEvent.click(chart.getByText('日K'));
+    expect(await chart.findByText('无日 K 数据：暂无日 K 数据（未采集）')).toBeInTheDocument();
+    fireEvent.click(chart.getByText('周K'));
+    expect(await chart.findByText('无周 K 数据：暂无周 K 数据（未采集）')).toBeInTheDocument();
+    expect(chart.getByText('周线日期取该周最后交易日')).toBeInTheDocument();
     expect(document.body.textContent).not.toContain('口径待契约确认');
   });
 
@@ -375,8 +379,10 @@ describe('m10–m19 个股档案、持仓、其他', () => {
     expect(all.next_before).toBeNull();
   });
 
+  // 会让它失败的错误实现：切换日K到周K时立即清除旧图。
   it('m17：切换周期时保留旧图，不闪“加载中”', async () => {
     renderAt('/stocks/601001.SH');
+    fireEvent.click(within(await screen.findByTestId('price-chart')).getByText('日K'));
     expect(await screen.findByTestId('kline')).toBeInTheDocument();
     fireEvent.click(screen.getByText('周K'));
     expect(screen.getByTestId('kline')).toBeInTheDocument();
