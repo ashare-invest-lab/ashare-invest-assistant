@@ -38,20 +38,16 @@ CODES = ["999991.SH", "999992.SH", "999993.SH", "999994.SH", "999995.SH"]
 OWNER, LICENCE, RID = (uuid.UUID(int=i) for i in (8001, 8002, 8003))
 
 
-@pytest.fixture
-def pg_world(request, monkeypatch, tmp_path, repo_root):
+def _make_pg_world(request, monkeypatch, tmp_path, repo_root):
     from sqlalchemy.engine import make_url
 
     dsn = os.environ.get("AIA_TEST_DATABASE_URL")
     if not dsn:
         pytest.skip("未提供 AIA_TEST_DATABASE_URL")
     url = make_url(dsn)
-    if (
-        url.query
-        or url.host not in {"127.0.0.1", "localhost", "::1"}
-        or url.database in {"aia", "aia_0057"}
-    ):
-        pytest.skip("联动夹具需要独立的回环测试库")
+    # 不按 DSN 库名 aia/aia_0057 跳过：isolated_pg 只把该 DSN 当管理连接，另建一次性临时库。
+    if url.query or url.host not in {"127.0.0.1", "localhost", "::1"}:
+        pytest.skip("联动夹具需要无查询参数的回环测试库")
     try:
         with psycopg.connect(url.set(drivername="postgresql").render_as_string(hide_password=False),
                              connect_timeout=2):
@@ -61,6 +57,7 @@ def pg_world(request, monkeypatch, tmp_path, repo_root):
     # Register only these fictional symbols with the exchange classifier for this test.
     fictional_sh = tuple(code.removesuffix(".SH") for code in CODES)
     monkeypatch.setattr(bj_offline_volume, "_SH", bj_offline_volume._SH + fictional_sh)
+    # Resolve this only after checking the DSN, since it creates a database.
     engine = request.getfixturevalue("isolated_pg")
     with engine.begin() as conn:
         conn.execute(
@@ -158,8 +155,13 @@ def pg_world(request, monkeypatch, tmp_path, repo_root):
 
 
 @pytest.fixture
-def world(pg_world, redis_url):
-    w = pg_world
+def pg_world(request, monkeypatch, tmp_path, repo_root):
+    return _make_pg_world(request, monkeypatch, tmp_path, repo_root)
+
+
+@pytest.fixture
+def world(request, redis_url, monkeypatch, tmp_path, repo_root):
+    w = _make_pg_world(request, monkeypatch, tmp_path, repo_root)
     w.client = redis.Redis.from_url(redis_url)
     try:
         yield w
