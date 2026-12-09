@@ -4,11 +4,9 @@
 import datetime as dt
 import json
 import os
-import socket
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from ipaddress import ip_address
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import DEFAULT, Mock, create_autospec
@@ -16,11 +14,13 @@ from uuid import UUID, uuid4
 
 import psycopg
 import pytest
+import sqlalchemy
 from sqlalchemy import Connection, Engine, insert, text, update
-from sqlalchemy.engine import make_url
+from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError, DBAPIError, OperationalError
 
 from app.cli import mairui_close_compare as cli
+from app.db import engine as db_engine
 from app.db.engine import engine_for
 from app.db.tables.daily_bars import outbox
 from app.db.tables.market import (
@@ -39,8 +39,9 @@ from tests.backend.unit.test_mairui_close_compare import (
     HISTORY,
     LICENCE,
     STAMP,
+    EgressAudit,
     ReceiptSpies,
-    SocketConnectSpy,
+    SocketEgressGuard,
     assert_limitation_outputs,
     cli_args,
     envelope,
@@ -54,15 +55,8 @@ from tests.backend.unit.test_mairui_close_compare import (
 from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
 
 
-def is_loopback(host: str) -> bool:
-    try:
-        return ip_address(host).is_loopback
-    except ValueError:
-        return False
-
-
-def is_loopback_db_host(host: str | None) -> bool:
-    return host is not None and (host.lower() == "localhost" or is_loopback(host))
+# Restrict the fixture's initial probe as well as the CLI calls below.
+LOCAL_PG_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 @pytest.fixture
@@ -74,7 +68,7 @@ def database(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) ->
         configured = make_url(url)
     except ArgumentError:
         pytest.fail("临时 PostgreSQL 地址无效", pytrace=False)
-    if configured.query or not is_loopback_db_host(configured.host):
+    if configured.query or configured.host not in LOCAL_PG_HOSTS:
         pytest.fail("临时 PostgreSQL 必须使用无查询参数的回环地址", pytrace=False)
     try:
         with engine_for(url).connect() as conn:
@@ -86,36 +80,75 @@ def database(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) ->
     return engine
 
 
+@contextmanager
+def isolated_cli_io(url: URL) -> Iterator[None]:
+    host, port, database_name = url.host, url.port or 5432, url.database
+    assert host in LOCAL_PG_HOSTS and host is not None and database_name
+    # isolated_pg resolves localhost to 127.0.0.1 through its explicit hostaddr.
+    address = "127.0.0.1" if host == "localhost" else host
+    hosts = frozenset({host, address})
+
+    def isolated_engine(url: str | URL, *_: object, **__: object) -> bool:
+        try:
+            candidate = make_url(url)
+        except ArgumentError:
+            return False
+        return (
+            candidate.host in hosts
+            and (candidate.port or 5432) == port
+            and candidate.database == database_name
+            and candidate.query.keys() <= {"hostaddr", "connect_timeout"}
+            and candidate.query.get("hostaddr", address) == address
+        )
+
+    def isolated_psycopg(conninfo: str = "", **kwargs: Any) -> bool:
+        # These are Python connection options, so libpq's conninfo parser never sees them.
+        options = {"autocommit", "prepare_threshold", "context", "row_factory", "cursor_factory"}
+        try:
+            params = psycopg.conninfo.conninfo_to_dict(
+                conninfo, **{key: value for key, value in kwargs.items() if key not in options}
+            )
+        except (psycopg.Error, TypeError, ValueError):
+            return False
+        requested_host = params.get("host")
+        requested_address = params.get("hostaddr")
+        return (
+            (requested_host is not None or requested_address is not None)
+            and (requested_host is None or requested_host in hosts)
+            and (requested_address is None or requested_address == address)
+            and params.get("port") in (port, str(port))
+            and params.get("dbname") == database_name
+            and "service" not in params
+        )
+
+    with pytest.MonkeyPatch.context() as scoped, forbid_http():
+        sockets = SocketEgressGuard(scoped, (host, port), hosts)
+        database = EgressAudit()
+        # 会让它失败的错误实现：绕过 cli.engine_for，经 sqlalchemy 给回环他口建引擎。
+        database.watch(scoped, sqlalchemy, "create_engine", isolated_engine)
+        # 会让它失败的错误实现：用 app.db.engine 的 create_engine 别名给其他库建引擎。
+        database.watch(scoped, db_engine, "create_engine", isolated_engine)
+        # 会让它失败的错误实现：绕过 SQLAlchemy，直接用 psycopg 连回环他口。
+        database.watch(scoped, psycopg, "connect", isolated_psycopg)
+        try:
+            yield
+        finally:
+            try:
+                sockets.assert_clean()
+            finally:
+                database.assert_clean()
+
+
 @pytest.fixture(autouse=True)
 def run_cli(
     database: Engine, monkeypatch: pytest.MonkeyPatch, receipt_guard: "ReceiptAudit"
 ) -> Iterator[Callable[[list[str], int], int]]:
-    connect = socket.socket.connect
-    non_loopback_calls: list[object] = []
-
-    def loopback_connect(
-        sock: socket.socket, address: str | bytes | tuple[str, int] | tuple[str, int, int, int]
-    ) -> None:
-        local_ip = isinstance(address, tuple) and is_loopback(address[0])
-        unix_path = sock.family == socket.AF_UNIX and isinstance(address, (str, bytes))
-        if unix_path or local_ip:
-            connect(sock, address)
-            return
-        non_loopback_calls.append(address)
-        raise AssertionError("unexpected non-loopback socket connection")
-
-    # 会让它失败的错误实现：真实离线路径吞错尝试连接非回环地址。
-    socket_spy = SocketConnectSpy(spec_set=connect, side_effect=loopback_connect)
-
     isolated_url = database.url.render_as_string(hide_password=False)
 
-    def is_isolated_url(url: str) -> bool:
-        return url == isolated_url and is_loopback_db_host(make_url(url).host)
-
     def isolated_engine_only(url: str, profile: str = "default") -> object:
-        if not is_isolated_url(url):
+        if url != isolated_url:
             raise AssertionError("unexpected database URL outside the isolated fixture")
-        return DEFAULT  # Delegate to the wrapped engine_for.
+        return DEFAULT
 
     # 会让它失败的错误实现：真实离线路径吞错调用 engine_for 连接非测试库。
     engine_spy = create_autospec(
@@ -132,24 +165,25 @@ def run_cli(
         receipt_guard.cli_calls += 1
         expected_calls += db_calls
         before = engine_spy.call_count
-        status = cli.main(args)
-        # 会让它失败的错误实现：fetch-once 拒绝前连隔离库，或一次预检重复取引擎。
+        # Fixtures may create engines while preparing data, outside the CLI boundary.
+        with (
+            isolated_cli_io(database.url),
+            forbid_guard_calls() if db_calls == 0 else nullcontext(),
+        ):
+            status = cli.main(args)
+        # 会让它失败的错误实现：守卫拒绝前连隔离库，或一次预检重复取引擎。
         assert engine_spy.call_count - before == db_calls
         return status
 
-    # 会让它失败的错误实现：真实离线路径吞错调用 urllib.request.urlopen。
-    # 会让它失败的错误实现：真实离线路径吞错尝试连接非回环地址 192.0.2.1。
-    with forbid_http(), pytest.MonkeyPatch.context() as scoped:
-        scoped.setattr(socket.socket, "connect", socket_spy)
+    try:
         yield invoke
-    # 会让它失败的错误实现：离线路径吞掉非回环连接异常后继续执行。
-    assert not non_loopback_calls
-    for call in engine_spy.call_args_list:
-        url = call.args[0] if call.args else call.kwargs["url"]
-        if not is_isolated_url(url):
-            pytest.fail("CLI database URL did not match the isolated fixture", pytrace=False)
-    # 会让它失败的错误实现：未经过 invoke 的路径额外调用 engine_for。
-    assert engine_spy.call_count == expected_calls
+    finally:
+        for call in engine_spy.call_args_list:
+            url = call.args[0] if call.args else call.kwargs["url"]
+            if url != isolated_url:
+                pytest.fail("CLI database URL did not match the isolated fixture", pytrace=False)
+        # 会让它失败的错误实现：未经过 invoke 的路径额外调用 engine_for。
+        assert engine_spy.call_count == expected_calls
 
 
 def assert_receipt_calls(spy: Mock, *, expected: bool) -> None:
@@ -166,7 +200,7 @@ class ReceiptAudit:
     spies: ReceiptSpies
     cli_calls: int = 0
     checked_calls: int = 0
-    last_counts: tuple[int, int, int] = (0, 0, 0)
+    last_counts: tuple[int, ...] = (0,) * len(ReceiptSpies._fields)
     checked_comparison: bool = False
 
     def assert_accounted(self) -> None:
@@ -194,11 +228,9 @@ class ReceiptAudit:
         assert_receipt_calls(self.spies.first_receipt, expected=sought_snapshot)
         # 会让它失败的错误实现：receipt_missing 后仍吞错读历史，或有快照却跳过历史读取。
         assert_receipt_calls(self.spies.history_volumes, expected=compared)
-        self.last_counts = (
-            self.spies.receipts.call_count,
-            self.spies.first_receipt.call_count,
-            self.spies.history_volumes.call_count,
-        )
+        # 会让它失败的错误实现：提前返回前直接 read_json，或快照对账跳过底层读文件。
+        assert_receipt_calls(self.spies.read_json, expected=sought_snapshot)
+        self.last_counts = tuple(spy.call_count for spy in self.spies)
         self.checked_calls += 1
         self.checked_comparison |= compared
 
@@ -206,13 +238,15 @@ class ReceiptAudit:
 @pytest.fixture(autouse=True)
 def receipt_guard(monkeypatch: pytest.MonkeyPatch) -> Iterator[ReceiptAudit]:
     audit = ReceiptAudit(spy_on_receipts(monkeypatch))
-    yield audit
-    if audit.checked_calls:
-        # 会让它失败的错误实现：混合用例的某次 CLI 执行漏对账，即使该次零读取。
-        assert audit.checked_calls == audit.cli_calls
-        audit.assert_accounted()
-    else:
-        audit.spies.assert_no_reads()
+    try:
+        yield audit
+    finally:
+        if audit.checked_calls:
+            # 会让它失败的错误实现：混合用例的某次 CLI 执行漏对账，即使该次零读取。
+            assert audit.checked_calls == audit.cli_calls
+            audit.assert_accounted()
+        else:
+            audit.spies.assert_no_reads()
 
 
 @pytest.fixture
@@ -337,7 +371,7 @@ def test_known_limitation(
     card = registered_card(tmp_path / "cards")
     args = [*cli_args(tmp_path), "--card-dir", str(card.parent), "--card-id", "fixture"]
     # 会让它失败的错误实现：fetch-once 拒绝前先发 HTTP 请求、连库或评估。
-    with allow_receipt_reads.check("compare", "fetch_once_disabled"), forbid_guard_calls():
+    with allow_receipt_reads.check("compare", "fetch_once_disabled"):
         assert run_cli(["compare", *args, "--mode", "fetch-once"], 0) == 20
     with database.begin() as conn:
         intent = seed(conn)
@@ -416,6 +450,12 @@ def test_native_cli(
             # 会让它失败的错误实现：非交易日或请求日志不足时仍读取证券名册。
             read_members.assert_not_called()
         return result
+
+    # 会让它失败的错误实现：缺 card_id 时绕过高层回执函数，直接读取 JSON。
+    output = tmp_path_factory.mktemp("missing-card")
+    with receipt_guard.check("compare", "card_unmatched"):
+        assert run_cli(["compare", *cli_args(output), "--card-dir", str(card.parent)], 0) == 20
+    assert "reason=card_unmatched" in capsys.readouterr().out
 
     # 会让它失败的错误实现：非交易日拒绝前尝试发 HTTP 请求或读取名册和回执。
     check("precheck", 20, "not_trading_day")

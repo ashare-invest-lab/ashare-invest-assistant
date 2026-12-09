@@ -11,16 +11,21 @@ import urllib.request
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Literal, NamedTuple, NoReturn
-from unittest.mock import Mock, create_autospec, patch
+from unittest.mock import DEFAULT, Mock, create_autospec
 from uuid import UUID
 
+import psycopg
 import pytest
+import sqlalchemy
 from sqlalchemy import Connection
 
 from app.cli import mairui_close_compare as cli
 from app.cli.__main__ import main as dispatch
+from app.db import engine as db_engine
 from app.db.engine import engine_for as original_engine_for
 from app.marketdata import close_comparison as logic
 from app.marketdata.daily_finality import BEIJING
@@ -31,70 +36,184 @@ STAMP = dt.datetime.combine(DAY, dt.time(17, 10), BEIJING)
 CODES = ("999991.SH", "999992.SZ", "999993.SZ", "999994.SH", "999995.BJ")
 
 
-@contextmanager
-def forbid_http() -> Iterator[None]:
-    # 会让它失败的错误实现：离线路径调用 HTTPConnection.connect 建连。
-    http_connect = patch.object(
-        http.client.HTTPConnection,
-        "connect",
-        autospec=True,
-        side_effect=AssertionError("unexpected HTTP connection"),
-    )
-    # 会让它失败的错误实现：离线路径调用 urllib.request.urlopen 并吞掉异常。
-    urlopen = create_autospec(
-        urllib.request.urlopen, spec_set=True, side_effect=AssertionError("unexpected URL request")
-    )
-    with http_connect as connect, patch.object(urllib.request, "urlopen", urlopen):
-        try:
-            yield
-        finally:
-            # 会让它失败的错误实现：吞掉 HTTPConnection.connect 的异常后继续离线执行。
-            connect.assert_not_called()
-            # 会让它失败的错误实现：吞掉 urlopen 的异常后继续离线执行。
-            urlopen.assert_not_called()
-
-
 class SocketConnectSpy(Mock):
-    # socket.socket.connect 是 C 方法，用描述符保留绑定实例和地址。
+    # socket 的 C 方法经描述符绑定，连同实例一起记录。
     def __get__(self, obj: object, owner: type | None = None) -> object:
         if obj is None:
             return self
-        return lambda address: self(obj, address)
+        return partial(self, obj)
+
+
+class EgressAudit:
+    def __init__(self) -> None:
+        self.violations: list[str] = []
+        self.spies: dict[str, Mock] = {}
+        self.allowed_calls: dict[str, int] = {}
+
+    def watch(
+        self,
+        scoped: pytest.MonkeyPatch,
+        owner: ModuleType | type,
+        name: str,
+        allowed: Callable[..., bool] | None = None,
+        *,
+        bound: bool = False,
+    ) -> None:
+        label = f"{owner.__name__}.{name}"
+        original = getattr(owner, name)
+        self.allowed_calls[label] = 0
+
+        def check(*args: Any, **kwargs: Any) -> Any:
+            try:
+                permitted = allowed is not None and allowed(*args, **kwargs)
+            except TypeError:
+                permitted = False
+            if permitted:
+                self.allowed_calls[label] += 1
+                return DEFAULT
+            self.violations.append(label)
+            raise AssertionError(f"unexpected call to {label}")
+
+        spy_type = SocketConnectSpy if bound else Mock
+        spy = spy_type(spec_set=original, wraps=original, side_effect=check)
+        self.spies[label] = spy
+        scoped.setattr(owner, name, spy)
+
+    def assert_clean(self) -> None:
+        unexpected = {
+            name: spy.call_count - self.allowed_calls[name] for name, spy in self.spies.items()
+        }
+        unexpected = {name: count for name, count in unexpected.items() if count}
+        assert (self.violations, unexpected) == ([], {}), (
+            f"egress violations={self.violations!r}; unexpected call counts={unexpected!r}"
+        )
+
+
+class SocketEgressGuard(EgressAudit):
+    def __init__(
+        self,
+        scoped: pytest.MonkeyPatch,
+        endpoint: tuple[str, int] | None = None,
+        host_aliases: frozenset[str] = frozenset(),
+    ) -> None:
+        super().__init__()
+        hosts = host_aliases | {endpoint[0]} if endpoint else frozenset()
+        port = endpoint[1] if endpoint else None
+
+        def matches_host(host: object, *_: object, **__: object) -> bool:
+            return isinstance(host, str) and host in hosts
+
+        def matches_address(address: object) -> bool:
+            return (
+                isinstance(address, tuple)
+                and len(address) in (2, 4)
+                and matches_host(address[0])
+                and address[1] == port
+                and address[2:] in ((), (0, 0))
+            )
+
+        def matches_socket(sock: socket.socket, address: object) -> bool:
+            return sock.family in (socket.AF_INET, socket.AF_INET6) and matches_address(address)
+
+        def sendto(sock: socket.socket, *args: object) -> bool:
+            # Both sendto(data, address) and sendto(data, flags, address).
+            return bool(args) and matches_socket(sock, args[-1])
+
+        def sendmsg(
+            sock: socket.socket,
+            buffers: object,
+            ancdata: object = (),
+            flags: int = 0,
+            address: object = None,
+        ) -> bool:
+            return matches_socket(sock, address)
+
+        def getnameinfo(sockaddr: tuple[object, ...], flags: int) -> bool:
+            return bool(sockaddr) and matches_host(sockaddr[0])
+
+        def create_connection(address: object, *_: object, **__: object) -> bool:
+            return matches_address(address)
+
+        # 会让它失败的错误实现：用原生 connect 连回环他口或 AF_UNIX。
+        self.watch(scoped, socket.socket, "connect", matches_socket, bound=True)
+        # 会让它失败的错误实现：绕过 connect，改用 connect_ex 连外网或回环他口。
+        self.watch(scoped, socket.socket, "connect_ex", matches_socket, bound=True)
+        # 会让它失败的错误实现：不建连接，直接用 sendto 发送 UDP。
+        self.watch(scoped, socket.socket, "sendto", sendto, bound=True)
+        # 会让它失败的错误实现：绕过 sendto，用 sendmsg 发送 UDP。
+        if hasattr(socket.socket, "sendmsg"):
+            self.watch(scoped, socket.socket, "sendmsg", sendmsg, bound=True)
+        # 会让它失败的错误实现：不建连接，直接把域名交给 getaddrinfo。
+        self.watch(scoped, socket, "getaddrinfo", matches_host)
+        # 会让它失败的错误实现：绕过 getaddrinfo，改用 gethostbyname。
+        self.watch(scoped, socket, "gethostbyname", matches_host)
+        # 会让它失败的错误实现：改用 gethostbyname_ex 查询域名的别名和地址。
+        self.watch(scoped, socket, "gethostbyname_ex", matches_host)
+        # 会让它失败的错误实现：改用 gethostbyaddr 反向解析外部地址。
+        self.watch(scoped, socket, "gethostbyaddr", matches_host)
+        # 会让它失败的错误实现：用 getnameinfo 反查外部 socket 地址。
+        self.watch(scoped, socket, "getnameinfo", getnameinfo)
+        # 会让它失败的错误实现：用 create_connection 绕过原生 connect 的调用对账。
+        self.watch(scoped, socket, "create_connection", create_connection)
+
+
+@contextmanager
+def forbid_http() -> Iterator[None]:
+    with pytest.MonkeyPatch.context() as scoped:
+        audit = EgressAudit()
+        # 会让它失败的错误实现：离线路径用 HTTPConnection.request 触发连接。
+        audit.watch(scoped, http.client.HTTPConnection, "connect", bound=True)
+        # 会让它失败的错误实现：改走子类 HTTPSConnection.request 绕开 HTTP 的 spy。
+        audit.watch(scoped, http.client.HTTPSConnection, "connect", bound=True)
+        # 会让它失败的错误实现：离线路径调用 urllib.request.urlopen 并吞掉异常。
+        audit.watch(scoped, urllib.request, "urlopen")
+        # 会让它失败的错误实现：绕过 urlopen，直接调用 build_opener().open。
+        audit.watch(scoped, urllib.request.OpenerDirector, "open", bound=True)
+        try:
+            yield
+        finally:
+            audit.assert_clean()
 
 
 @pytest.fixture(autouse=True)
 def no_external_io(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setenv("DATABASE_URL", "fixture")
-    # 会让它失败的错误实现：守卫返回前吞错尝试连接任意套接字，包括回环地址。
-    socket_connect = SocketConnectSpy(
-        spec_set=socket.socket.connect, side_effect=AssertionError("unexpected socket connection")
-    )
-    monkeypatch.setattr(socket.socket, "connect", socket_connect)
+    sockets = SocketEgressGuard(monkeypatch)
+    database = EgressAudit()
     # 会让它失败的错误实现：守卫返回前吞错调用 engine_for 试连库。
-    engine_for = create_autospec(original_engine_for, spec_set=True, side_effect=AssertionError)
-    monkeypatch.setattr(cli, "engine_for", engine_for)
+    database.watch(monkeypatch, cli, "engine_for")
+    # 会让它失败的错误实现：绕过 engine_for，从 sqlalchemy 直接创建引擎。
+    database.watch(monkeypatch, sqlalchemy, "create_engine")
+    # 会让它失败的错误实现：改用 app.db.engine 的 create_engine 别名。
+    database.watch(monkeypatch, db_engine, "create_engine")
+    # 会让它失败的错误实现：绕过 SQLAlchemy，直接用 psycopg.connect 连库。
+    database.watch(monkeypatch, psycopg, "connect")
     with forbid_http():
-        yield
-    # 会让它失败的错误实现：参数或卡守卫拒绝前吞掉原始套接字的连接异常。
-    socket_connect.assert_not_called()
-    # 会让它失败的错误实现：缺历史回执目录时吞错调用 engine_for 再返回 11。
-    engine_for.assert_not_called()
+        try:
+            yield
+        finally:
+            try:
+                sockets.assert_clean()
+            finally:
+                database.assert_clean()
 
 
 @contextmanager
 def forbid_guard_calls() -> Iterator[None]:
     with pytest.MonkeyPatch.context() as scoped:
+        audit = EgressAudit()
         # 会让它失败的错误实现：守卫拒绝前调用 _evaluate 再丢弃结果。
-        evaluate = create_autospec(cli._evaluate, spec_set=True, side_effect=AssertionError)
+        audit.watch(scoped, cli, "_evaluate")
         # 会让它失败的错误实现：守卫拒绝前调用 run 再丢弃结果。
-        run = create_autospec(cli.run, spec_set=True, side_effect=AssertionError)
-        scoped.setattr(cli, "_evaluate", evaluate)
-        scoped.setattr(cli, "run", run)
-        yield
-        # 会让它失败的错误实现：坏卡返回 20 前吞错调用 _evaluate。
-        evaluate.assert_not_called()
-        # 会让它失败的错误实现：发现报告已存在后仍吞错调用 run。
-        run.assert_not_called()
+        audit.watch(scoped, cli, "run")
+        # 会让它失败的错误实现：守卫拒绝前绕过 _evaluate，直接打开只读事务。
+        audit.watch(scoped, cli, "read_only")
+        # 会让它失败的错误实现：守卫拒绝前绕过 _evaluate，直接查询证券名册。
+        audit.watch(scoped, cli, "read_members")
+        try:
+            yield
+        finally:
+            audit.assert_clean()
 
 
 @pytest.fixture
@@ -106,6 +225,7 @@ class ReceiptSpies(NamedTuple):
     receipts: Mock
     first_receipt: Mock
     history_volumes: Mock
+    read_json: Mock
 
     def assert_no_reads(self) -> None:
         # 会让它失败的错误实现：坏卡返回 20 前直接调用 receipts 扫目录。
@@ -114,6 +234,8 @@ class ReceiptSpies(NamedTuple):
         self.first_receipt.assert_not_called()
         # 会让它失败的错误实现：缺历史目录返回 11 前吞错调用 history_volumes。
         self.history_volumes.assert_not_called()
+        # 会让它失败的错误实现：提前返回前绕过所有回执入口，直接读取 JSON。
+        self.read_json.assert_not_called()
 
 
 def spy_on_receipts(monkeypatch: pytest.MonkeyPatch) -> ReceiptSpies:
@@ -126,7 +248,33 @@ def spy_on_receipts(monkeypatch: pytest.MonkeyPatch) -> ReceiptSpies:
     monkeypatch.setattr(cli, "receipts", receipts)
     monkeypatch.setattr(cli, "first_receipt", first_receipt)
     monkeypatch.setattr(cli, "history_volumes", history_volumes)
-    return ReceiptSpies(receipts, first_receipt, history_volumes)
+    original_read_json = cli.read_json
+    original_check_card = cli.check_card
+    card_path: Path | None = None
+
+    # 会让它失败的错误实现：非交易日、日志不足或坏卡返回前直接调用 read_json。
+    read_json = Mock(name="read_json", spec_set=original_read_json, wraps=original_read_json)
+
+    def read_card_or_receipt(path: Path) -> object:
+        nonlocal card_path
+        if card_path is not None and path == card_path:
+            card_path = None
+            return original_read_json(path)
+        return read_json(path)
+
+    def check_card(args: argparse.Namespace) -> cli.ExecutionCard | cli.Report:
+        nonlocal card_path
+        # check_card 与回执共用 read_json，单独放行本次执行卡文件的一次读取。
+        if args.card_dir is not None and args.card_id and cli.CARD_ID.fullmatch(args.card_id):
+            card_path = args.card_dir / f"{args.card_id}.json"
+        try:
+            return original_check_card(args)
+        finally:
+            card_path = None
+
+    monkeypatch.setattr(cli, "read_json", read_card_or_receipt)
+    monkeypatch.setattr(cli, "check_card", check_card)
+    return ReceiptSpies(receipts, first_receipt, history_volumes, read_json)
 
 
 @pytest.fixture(autouse=True)
@@ -134,9 +282,11 @@ def receipt_guard(
     request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[ReceiptSpies]:
     spies = spy_on_receipts(monkeypatch)
-    yield spies
-    if "allow_receipt_reads" not in request.fixturenames:
-        spies.assert_no_reads()
+    try:
+        yield spies
+    finally:
+        if "allow_receipt_reads" not in request.fixturenames:
+            spies.assert_no_reads()
 
 
 @pytest.fixture
@@ -149,6 +299,8 @@ def allow_receipt_reads(
     assert getattr(receipt_guard, reader).call_count >= 1
     # 会让它失败的错误实现：读取函数直接返回伪结果，绕过 receipts。
     assert receipt_guard.receipts.call_count >= 1
+    # 会让它失败的错误实现：发现回执文件后跳过底层 JSON 读取。
+    assert receipt_guard.read_json.call_count >= 1
     other = (
         receipt_guard.history_volumes if reader == "first_receipt" else receipt_guard.first_receipt
     )
@@ -447,7 +599,7 @@ def assert_limitation_outputs(
         ("compare", 11, "history_evidence_missing"),
         # 会让它失败的错误实现：守卫 20 也被改判或附加限制清单（M10）。
         ("precheck", 20, "not_trading_day"),
-        # 会让它失败的错误实现：内部异常也被改判或附加限制清单。
+        # 会让它失败的错误实现：run 将评估器返回的内部错误 30 也改判（R13）。
         ("compare", 30, "internal_error"),
     ],
 )
@@ -463,8 +615,6 @@ def test_cli_limitation_outputs(
     args = [command, *cli_args(tmp_path), "--card-id", "fixture", "--card-dir", str(card.parent)]
 
     def evaluate_report(_: argparse.Namespace, __: cli.ExecutionCard) -> cli.Report:
-        if original_code == 30:
-            raise RuntimeError("synthetic evaluation error")
         return cli.Report(original_code, reason)
 
     # 会让它失败的错误实现：合法执行卡绕过 _evaluate，直接生成限制报告。
@@ -509,6 +659,8 @@ def assert_evaluate_early_return(
     card = registered_card(tmp_path / "cards")
     snapshot_dir = tmp_path / "snapshots"
     snapshot_dir.mkdir()
+    if case.reason == "receipt_missing":
+        (snapshot_dir / "invalid.json").write_text("{}", encoding="utf-8")
     args = [
         case.command,
         *cli_args(tmp_path),
@@ -556,6 +708,12 @@ def assert_evaluate_early_return(
     assert engine_for.call_count == 1
     # 会让它失败的错误实现：非交易日吞错多查一次日志，仍返回 20。
     assert conn.scalar.call_count == len(case.scalar_results)
+    # 会让它失败的错误实现：非交易日提前返回前改用 execute 发送额外 SQL。
+    conn.execute.assert_not_called()
+    # 会让它失败的错误实现：绕过 execute，改用 exec_driver_sql 发送额外 SQL。
+    conn.exec_driver_sql.assert_not_called()
+    # 会让它失败的错误实现：提前返回前调用 execution_options 修改连接选项。
+    conn.execution_options.assert_not_called()
     # 会让它失败的错误实现：非交易日仍读成员后返回 20（R16），或跳过本应读成员的预检。
     assert read_members.call_count == case.member_reads
     # 会让它失败的错误实现：日志不足时仍计算预检覆盖率。
@@ -825,11 +983,16 @@ def test_database_error_is_redacted(
         # 用合成诊断替换 engine_for 验证脱敏，HTTP 和 socket 仍由 autouse 拦截。
         scoped.setattr(cli, "engine_for", unavailable)
         assert cli.main(args) == 30
-    assert "9999" not in capsys.readouterr().out
+    stdout = capsys.readouterr().out
+    assert "9999" not in stdout
     folder = tmp_path / "precheck-fixture-2026-12-08-20261208T091000000000Z"
     first = {p.name: p.read_bytes() for p in folder.iterdir()}
     assert first.keys() == {"precheck.md", "precheck.json"}
     assert all(b"9999" not in content for content in first.values())
+    # 会让它失败的错误实现：异常从 CLI 边界转为内部错误后仍被附加限制清单。
+    report = json.loads(first["precheck.json"])
+    assert (report["exit_code"], report["reason"]) == (30, "internal_error")
+    assert_limitation_outputs(stdout, report, first["precheck.md"].decode(), original=None)
     # 会让它失败的错误实现：发现输出已存在后仍调用 run 或 _evaluate 再返回 20。
     with forbidden_calls():
         assert cli.main(args) == 20
