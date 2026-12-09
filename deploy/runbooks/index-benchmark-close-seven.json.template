@@ -1,0 +1,11 @@
+{
+  "kind": "index.benchmark.close",
+  "endpoint": "/hsindex/list/,/hsindex/history/000001.SH/d/,/hsindex/history/399001.SZ/d/,/hsindex/history/399006.SZ/d/,/hsindex/history/000300.SH/d/,/hsindex/history/000905.SH/d/,/hsindex/history/000688.SH/d/",
+  "user_id": "REPLACE_WITH_APPROVED_OWNER_UUID",
+  "licence_id": "REPLACE_WITH_APPROVED_LICENCE_UUID",
+  "not_before": "REPLACE_WITH_TIMEZONE_AWARE_START",
+  "expires_at": "REPLACE_WITH_TIMEZONE_AWARE_EXPIRY",
+  "quota_basis": "rate_only",
+  "quota_reference": "REPLACE_WITH_APPROVED_QUOTA_REFERENCE",
+  "max_calls_per_licence_day": 7
+}
