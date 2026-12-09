@@ -10,3 +10,6 @@
 2026-12-09 13:28 MST｜DS-LINT-1209｜DONE｜mcode 抽查通过：独立复跑 ruff 全通过、mypy 无输出，近两周文件数 1002 与报告一致；已直发编排者对话｜cli/DS-LINT-1209@9d1b8efe
 2026-12-09 14:20 MST｜BE-A19-1209｜DONE｜mcode 代跑 run-verify.sh（验收文件取 test/BE-A19-u10fix@c36da0e6）：54 例 51 过 3 失败 0 skip，失败均为 test_u11_account_list_marks_only_global_default_and_post_shape 三例；已直发编排者对话｜be/BE-A19@f0db4545
 2026-12-09 14:20 MST｜G12-ALERT-1209｜DECIDE｜两点待裁：tests/ci-groups.yaml 是否放行登记、T10 的隔离 Redis 由谁提供或记未验证；已直发编排者对话｜/mnt/f/workspace/team/cli-queue/done/G12-ALERT-1209/ai1/PRECHECK.md
+2026-12-09 14:26 MST｜DS-CHANGELOG-1209｜DONE｜mcode 独立抽查通过：复跑 merge PR 计数 221、日期分布 9 段、表格 221 行、body 非空 221，全部与报告一致；已直发编排者对话｜cli/DS-CHANGELOG-1209@ea83e2b7
+2026-12-09 14:26 MST｜G12-ALERT-1209｜WIP｜编排者两项裁定已转达 Claude（ci-groups.yaml 放行只追加两行；T10 本机起临时 Redis，起不来标未验证）；组长复算基线清单 321 条与磁盘集合已相等，追加两行即转绿｜pane/G12-ALERT-RULING-1209.md
+2026-12-09 14:26 MST｜DS-CIGROUP-1209｜WIP｜DeepSeek 已接新单：ci-groups 分组取值与实际资源依赖一致性只读普查，只写报告｜pane/DS-CIGROUP-1209.md
