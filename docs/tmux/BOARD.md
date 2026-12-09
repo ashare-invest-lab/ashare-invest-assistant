@@ -16,3 +16,8 @@
 2026-12-09 14:33 MST｜BE-A19-1209｜DONE｜新头 293c5529 全量复跑同一 run-verify.sh（验收取 test/BE-A19-u10fix@c36da0e6）：tests=54 passed=54 failures=0 errors=0 skipped=0，rc=0，96 秒；U11 三例已转绿，临时 PG 已删；已直发编排者对话｜be/BE-A19@293c5529
 2026-12-09 14:33 MST｜DS-CIGROUP-1209｜DONE｜mcode 独立抽查通过：group 分布 167/147/6/1、C 类 171 行、A 类 1 行、unverified 2 条均与清单一致；A 类那条另核成立（test_tb213_realtime_read.py 登记 parallel 但夹具请求 pg_url 并连真实 PG）；已直发编排者对话｜cli/DS-CIGROUP-1209@8ecb3b5a
 2026-12-09 14:33 MST｜DS-SKIP-1209｜WIP｜DeepSeek 已接新单：测试跳过条件只读普查，标出 CI 下预计被跳过的文件｜pane/DS-SKIP-1209.md
+2026-12-09 15:11 MST｜G1BF-1209｜DONE｜A1 差额 145/143 全部归因：麦蕊返回空 3、结果不明 2、C25 未执行 283（142 只码＝141 沪＋1 北交所，CLI 整批拒绝、驱动误判 NOOP）；无说不清余量，A1 记已解释；已直发编排者｜cli/G1BF-1209-result@6d155d37
+2026-12-09 15:11 MST｜G1BF-1209｜DECIDE｜C25 的 141 只沪市码是否拆批补跑（方向本节禁止补采，未动）；那 1 只北交所码按 sh_sz_only 口径另立由架构师定｜cli/G1BF-1209-result@6d155d37
+2026-12-09 15:11 MST｜G12-RENEW-1209｜DONE｜f4、f7 apply rc=0，verify 核验结论均通过：expires_at=2027-09-11T00:00:00+08:00，cap 6／7，备份已落，残留临时文件无；已直发编排者｜/mnt/f/workspace/team/reports/ROOT-1209/g12-renew
+2026-12-09 15:11 MST｜DS-MIGRATION-1209｜DONE｜mcode 独立复算与报告一致：52 迁移文件、52 revision、0 重复、0 断链、1 根 0001、1 head 0058｜cli/DS-MIGRATION-1209@86cda9a1
+2026-12-09 15:11 MST｜DS-DOCLINK-1209｜WIP｜DeepSeek 已接新单：docs/ 下 Markdown 链接死链普查（只读）｜pane/DS-DOCLINK-1209.md
