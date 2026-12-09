@@ -7,6 +7,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -77,40 +78,127 @@ def test_range_scan_catches_added_then_deleted(tmp_repo: Path) -> None:
     assert r.returncode == 0, r.stdout
 
 
-@pytest.mark.parametrize("event,has_before", [("pull_request", False), ("merge_group", False),
-    ("push", True), ("push", False), ("schedule", False), ("workflow_dispatch", False)])
-def test_workflow_scan_range(tmp_repo: Path, tmp_path: Path, event: str, has_before: bool) -> None:
+@pytest.fixture
+def workflow_scan_steps() -> list[dict]:
     workflow = yaml.safe_load((REPO / ".github/workflows/secret-scan.yml").read_text(encoding="utf-8"))
-    steps = workflow["jobs"]["scan"]["steps"]
+    return workflow["jobs"]["scan"]["steps"]
+
+
+def _workflow_range(repo: Path, steps: list[dict], **inputs: str) -> tuple[subprocess.CompletedProcess[str], str]:
     step = next(s for s in steps if s.get("id") == "range")
+    output = repo.parent / "range-output"
+    env = {**os.environ, **dict.fromkeys(step["env"], ""), **inputs, "GITHUB_OUTPUT": str(output)}
+    result = subprocess.run(["bash", "-c", step["run"]], cwd=repo, env=env,
+                            capture_output=True, text=True, timeout=10)
+    return result, output.read_text() if output.exists() else ""
+
+
+@pytest.mark.parametrize("event,before", [
+    ("pull_request", ""), ("merge_group", ""), ("push", "valid"), ("push", "missing"),
+    ("schedule", ""), ("workflow_dispatch", ""),
+])
+def test_workflow_scan_range(tmp_repo: Path, workflow_scan_steps: list[dict], event: str, before: str) -> None:
+    step = next(s for s in workflow_scan_steps if s.get("id") == "range")
     assert step["env"]["MERGE_GROUP_BASE"] == "${{ github.event.merge_group.base_sha }}"
     assert step["env"]["MERGE_GROUP_HEAD"] == "${{ github.event.merge_group.head_sha }}"
+    assert step["env"]["DEFAULT_BRANCH"] == "${{ github.event.repository.default_branch }}"
     write(tmp_repo, "README", "base\n")
     base = commit_all(tmp_repo)
     write(tmp_repo, "added", "temporary\n")
     commit_all(tmp_repo)
     git(tmp_repo, "rm", "-q", "added")
     head = commit_all(tmp_repo)
-    output = tmp_path / "range-output"
-    env = {**os.environ, **{key: "" for key in step["env"]},
-           "EVENT": event, "GITHUB_OUTPUT": str(output), "PUSH_AFTER": head,
-           "PUSH_BEFORE": base if has_before else "0" * 40}
+    env = {"EVENT": event, "PUSH_AFTER": head, "PUSH_BEFORE": base, "DEFAULT_BRANCH": "trunk"}
     if event == "pull_request":
         env.update(PR_BASE=base, PR_HEAD=head)
     elif event == "merge_group":
         env.update(MERGE_GROUP_BASE=base, MERGE_GROUP_HEAD=head)
-    result = subprocess.run(["bash", "-c", step["run"]], cwd=tmp_repo, env=env,
-                            capture_output=True, text=True, timeout=10)
+    if before == "missing":
+        git(tmp_repo, "update-ref", "refs/remotes/origin/trunk", base)
+        env["PUSH_BEFORE"] = "f" * 40
+    result, output = _workflow_range(tmp_repo, workflow_scan_steps, **env)
     assert result.returncode == 0, result.stdout + result.stderr
-    if event in {"pull_request", "merge_group"} or has_before:
-        assert output.read_text() == f"mode=range\nrange={base}..{head}\n"
+    if event in {"pull_request", "merge_group", "push"}:
+        assert output == f"mode=range\nrange={base}..{head}\n"
         assert "2 个提交" in result.stdout
     else:
-        assert output.read_text() == "mode=history\n"
+        assert output == "mode=history\n"
     for name in ("gitleaks（.gitleaks.toml）", "secret_scan.py（同一套 S1–S9，含告警级规则）"):
-        consumer = next(s for s in steps if s.get("name") == name)
+        consumer = next(s for s in workflow_scan_steps if s.get("name") == name)
         assert consumer["env"]["RANGE"] == "${{ steps.range.outputs.range }}"
         assert 'range "$RANGE"' in consumer["run"]
+
+
+@pytest.mark.parametrize("scenario", ["clean", "added-then-deleted", "from-backup", "empty"])
+def test_workflow_new_branch_scans(tmp_repo: Path, workflow_scan_steps: list[dict], scenario: str) -> None:
+    gl = gitleaks_bin()
+    if not gl:
+        pytest.skip("未安装 gitleaks（CI 中由 GITLEAKS_BIN 提供）")
+
+    # 在隔离的临时仓库里复现 generic-api-key 对字段名的误报，并用虚构值覆盖 S2。
+    sample = "key: '" + "market.indices." + "000300.SH" + "', reason: 'x', message: 'x'\n"
+    sample += "k = '" + "s" + "k-" + fake_token(24) + "'\n"
+    write(tmp_repo, "README", "base\n")
+    base = commit_all(tmp_repo)
+    git(tmp_repo, "update-ref", "refs/remotes/origin/main", base)
+    git(tmp_repo, "switch", "-q", "-c", "backup")
+    write(tmp_repo, "backup.py", sample)
+    backup = commit_all(tmp_repo)
+    git(tmp_repo, "switch", "-q", "-c", "new", backup if scenario == "from-backup" else base)
+    write(tmp_repo, "README", "new branch\n")
+    head = commit_all(tmp_repo)
+    if scenario == "added-then-deleted":
+        write(tmp_repo, "new.py", sample)
+        commit_all(tmp_repo)
+        git(tmp_repo, "rm", "-q", "new.py")
+        head = commit_all(tmp_repo)
+    if scenario == "empty":
+        head = base
+
+    result, output = _workflow_range(tmp_repo, workflow_scan_steps, EVENT="push", PUSH_BEFORE="0" * 40,
+                                     PUSH_AFTER=head, DEFAULT_BRANCH="main")
+    assert result.returncode == 0, result.stdout + result.stderr
+    options = dict(line.split("=", 1) for line in output.splitlines())
+    assert options == {"mode": "range", "range": f"{base}..{head}"}
+    expected = {"from-backup": "backup.py", "added-then-deleted": "new.py"}.get(scenario)
+    scans = [([options["mode"], options["range"]], expected)]
+    if scenario == "clean":
+        scans.append((["history"], "backup.py"))
+
+    for args, filename in scans:
+        report = tmp_repo.parent / f"gitleaks-{args[0]}.json"
+        subprocess.run(["bash", str(CI_DIR / "gitleaks_run.sh"), *args, str(report)], cwd=tmp_repo,
+                       env={**os.environ, "GITLEAKS_BIN": gl}, check=True, capture_output=True, timeout=10)
+        gl_result = subprocess.run([sys.executable, str(CI_DIR / "gitleaks_report.py"), str(report)],
+                                   capture_output=True, text=True, timeout=10)
+        py_result = _ss(tmp_repo, *args)
+        assert gl_result.returncode == py_result.returncode == int(filename is not None)
+        if filename:
+            assert f"{filename}:1:generic-api-key" in gl_result.stdout
+            assert f"{filename}:2:S2" in py_result.stdout
+
+
+@pytest.mark.parametrize("problem,message", [
+    ("missing-default", "默认分支引用"),
+    ("invalid-after", "PUSH_AFTER 未指向有效提交"),
+    ("unrelated", "git merge-base"),
+])
+def test_workflow_new_branch_fails_closed(tmp_repo: Path, workflow_scan_steps: list[dict],
+                                         problem: str, message: str) -> None:
+    write(tmp_repo, "README", "base\n")
+    base = commit_all(tmp_repo)
+    head = base
+    if problem != "missing-default":
+        git(tmp_repo, "update-ref", "refs/remotes/origin/main", base)
+    if problem == "invalid-after":
+        head = git(tmp_repo, "rev-parse", "HEAD:README").strip()
+    elif problem == "unrelated":
+        head = git(tmp_repo, "commit-tree", "HEAD^{tree}", "-m", "unrelated root").strip()
+    result, output = _workflow_range(tmp_repo, workflow_scan_steps, EVENT="push", PUSH_BEFORE="0" * 40,
+                                     PUSH_AFTER=head, DEFAULT_BRANCH="main")
+    assert result.returncode != 0
+    assert message in result.stdout
+    assert output == ""
 
 
 # ------------------------------------------------------------------ 构建产物 dist/（T-O03）
@@ -590,13 +678,20 @@ def _py_history(repo: Path) -> subprocess.CompletedProcess[str]:
                           capture_output=True, text=True)
 
 
-def _gl_history(repo: Path) -> set[tuple[str, str, str, int]]:
+def _gl_history(repo: Path, *, rule: str | None = None) -> set[tuple[str, str, str, int]]:
     bin_ = gitleaks_bin()
     assert bin_
     rpt = repo.parent / "gl.json"
-    subprocess.run([bin_, "git", str(repo), "--no-banner", "-c", str(repo / ".gitleaks.toml"), "--ignore-gitleaks-allow",
-                    "--log-opts=--all", "-f", "json", "-r", str(rpt), "--exit-code", "0"], check=True, capture_output=True)
-    return {(f["Commit"], f["File"], f["RuleID"], f["StartLine"]) for f in json.loads(rpt.read_text())}
+    cmd = [bin_, "git", str(repo), "--no-banner", "-c", str(repo / ".gitleaks.toml"), "--ignore-gitleaks-allow",
+           "--log-opts=--all", "--redact=100", "-f", "json", "-r", str(rpt)]
+    if rule:
+        cmd.extend(["--enable-rule", rule])
+    rpt.unlink(missing_ok=True)
+    result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    assert rpt.is_file(), result.stderr
+    hits = {(f["Commit"], f["File"], f["RuleID"], f["StartLine"]) for f in json.loads(rpt.read_text())}
+    assert result.returncode == int(bool(hits)), result.stderr
+    return hits
 
 
 def _fingerprint_repo(repo: Path) -> str:
@@ -661,6 +756,65 @@ def test_gitleaksignore_malformed_is_error(tmp_repo: Path, bad: str) -> None:
     write(tmp_repo, ".gitleaksignore", bad.format(sha=sha) + "\n")
     r = _py_history(tmp_repo)
     assert r.returncode == 1 and "gitleaksignore" in r.stdout
+
+
+EBDAB403 = "ebdab403cc06ae3fb2c39457553d678c24251793"
+CROSS_REVIEW_PATH = "/".join(("docs", "reviews", "cross-review-R1-R19.md"))  # 临时仓库夹具路径
+CROSS_REVIEW_LINE = 385
+GENERIC_GL = "generic-api-key"
+S2_ASSIGN_GL = "S2-secret-assign"
+
+
+def _cross_review_hit(repo: Path, suffix: str) -> str:
+    value = "".join(("Az7qM2kG", "5hN9xL3c", suffix))
+    sample = "api_" + "key: '" + value + "'\n"
+    write(repo, CROSS_REVIEW_PATH, "\n" * (CROSS_REVIEW_LINE - 1) + sample)
+    return commit_all(repo, "synthetic cross-review fixture")
+
+
+def _assert_cross_review_hits(repo: Path, rule: str, commits: set[str]) -> None:
+    if rule == GENERIC_GL:
+        assert _gl_history(repo, rule=rule) == {
+            (sha, CROSS_REVIEW_PATH, rule, CROSS_REVIEW_LINE) for sha in commits
+        }
+    else:
+        result = _py_history(repo)
+        assert result.returncode == 1, result.stdout + result.stderr
+        hits = {line.split()[0] for line in result.stdout.splitlines() if re.match(r"^[0-9a-f]{10}:", line)}
+        assert hits == {f"{sha[:10]}:{CROSS_REVIEW_PATH}:{CROSS_REVIEW_LINE}:S2" for sha in commits}
+
+
+def test_gitleaksignore_ebdab403_entry() -> None:
+    entries = (REPO / ".gitleaksignore").read_text(encoding="utf-8").splitlines()
+    assert [line.strip() for line in entries if line.strip().startswith("ebdab403")] == [
+        f"{EBDAB403}:{CROSS_REVIEW_PATH}:{GENERIC_GL}:{CROSS_REVIEW_LINE}"
+    ]
+
+
+@pytest.mark.parametrize("rule", [GENERIC_GL, S2_ASSIGN_GL])
+def test_gitleaksignore_ebdab403_still_blocks_replacement(tmp_repo: Path, rule: str) -> None:
+    if rule == GENERIC_GL and not gitleaks_bin():
+        pytest.skip("未安装 gitleaks（CI 中由 GITLEAKS_BIN 提供）")
+    # 改动值会改变提交 SHA，在隔离仓库中用同文件、同行号的虚构值验证。
+    sha = _cross_review_hit(tmp_repo, "4sR8fP6u")
+    assert sha != EBDAB403
+    _assert_cross_review_hits(tmp_repo, rule, {sha})
+
+    shutil.copyfile(REPO / ".gitleaksignore", tmp_repo / ".gitleaksignore")
+    _assert_cross_review_hits(tmp_repo, rule, {sha})
+
+
+@pytest.mark.parametrize("rule", [GENERIC_GL, S2_ASSIGN_GL])
+def test_gitleaksignore_allows_only_one_cross_review_hit(tmp_repo: Path, rule: str) -> None:
+    if rule == GENERIC_GL and not gitleaks_bin():
+        pytest.skip("未安装 gitleaks（CI 中由 GITLEAKS_BIN 提供）")
+    # 同一条赋值同时覆盖 Gitleaks 默认规则和 Python 扫描器的 S2，指纹各用所属规则 ID。
+    a = _cross_review_hit(tmp_repo, "4sR8fP6u")
+    b = _cross_review_hit(tmp_repo, "3tV8bD7w")
+    _assert_cross_review_hits(tmp_repo, rule, {a, b})
+
+    write(tmp_repo, ".gitleaksignore", f"{a}:{CROSS_REVIEW_PATH}:{rule}:{CROSS_REVIEW_LINE}\n")
+    _assert_cross_review_hits(tmp_repo, rule, {b})
 
 
 # useDefault=true 时，只放行这里显式登记过的默认规则 ID（精确到提交/文件/规则/行号的指纹仍须完整 4 段）。

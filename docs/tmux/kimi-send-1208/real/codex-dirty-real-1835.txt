@@ -1,0 +1,21 @@
+  ai.2 暂无可接续单，等 TB-01 返修补丁或 1207D 段二执行回执。待命原因已记入看板。 看板                                                      
+                                                                                                                                            
+                                                                                                                                            
+› 【闲置报警 18:29】ai.3 已闲置 26 分钟。请 ai.0 查 cli-queue 未结单并按单内「下一步」派活；无可派则在 BOARD.md 写明原因。                  
+                                                                                                                                            
+                                                                                                                                            
+▸ Worked for 1m 27s • 18:30                                                                                                                 
+                                                                                                                                            
+• 18:30 MST 首次只读回读已落盘。ai.3 暂无其他可接续单，1207D 段二仍须等 18:40 MST 回执实收，并在 18:45 MST 后开始。已记入看板。 看板        
+                                                                         ⚠ weekly limit: only 3% left · resets at 02:53 on 10 Dec · /status 
+                                                                                                                                            
+› [tmux-bridge from:%4 pane:%4 id:49254c4b] TB-06-COMPOSE-LABELS 已落盘：done/TB-06-COMPOSE-LABELS.result.md。7/8 working_dir/config_files  
+  指向 main-live；redis 唯一已确认漂移（main-465e020，沿用 ai.5 结论，不重建）。api/worker/ingest 带 d1/amount 外部叠加，段二必须保留，否则 
+  live/金额证据环境会被默认 compose 覆盖。未重建/重启/读密钥/动 R2。当前等 18:40 检查及 18:45 段二。[tmux-bridge from:%4 pane:%4            
+  id:3760af56] SYNC-MAIN-1207D 段二已完成并追加到 done/SYNC-MAIN-1207D.result.md。18:30/18:39:59 检查已实收；18:45 后重启 ingest/worker/    
+  beat/signal-rt，四容器 healthy；五后端 ingest.py=0654a9e4，API/ingest quotes_read=d6ec549c；8 healthy、health 四项 ok、/ /login /ready    
+  200、库 0058。HALT 12 项（新增 live daily-bars HALTED，未清）；PID 64486 自然于 18:40 退出。唯一缺项：/quotes 无授权会话仍 401，未取得计  
+  龄响应样本。请派 ai.2 独验/裁定。                                                                                                         
+                                                                                                                                            
+  GPT-6.2-Sol high fast · /mnt/f/ashare-invest-assistant · 确认 DESK-1203-RESUME-AI0 席位                                                   
+                                                                                                                  ⚠ 2 warnings · f2 to view

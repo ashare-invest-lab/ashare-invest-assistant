@@ -21,7 +21,7 @@ export function formalClose(snapshot: Aggregate, quote: TerminalRow['quote']) {
     && closedSessionQuoteDate(quote.t, { now: snapshot.server_time, session: snapshot.session, tradeDate: snapshot.trade_date }) !== null;
 }
 
-function replacementStatus(source: Source | undefined, code: string, status: TerminalRow['data_status'], streamedAt?: string) {
+function replacementStatus(source: Source | undefined, code: string, status: TerminalRow['data_status']) {
   if (!source) return status;
   const { snapshot } = source;
   const baseline = source.rows.get(code);
@@ -31,8 +31,6 @@ function replacementStatus(source: Source | undefined, code: string, status: Ter
   if (!source.confirmed || status !== 'stale' || baseline?.data_status !== 'stale' || !quote
     || quote.formal_close_at || quote.closing_snapshot_at || !isValidStaleThreshold(snapshot.stale_threshold_s)
     || !['morning', 'lunch_break', 'afternoon'].includes(snapshot.session)) return status;
-  if (streamedAt !== undefined && fmtTime(streamedAt).slice(0, 10) !== snapshot.trade_date) return status;
-
   // 只有原查询钟与原报价都可证处于该交易日的普通实时窗口，才能反推旧因。
   const open = Date.parse(snapshot.trade_date + 'T09:30:00+08:00');
   const close = Date.parse(snapshot.trade_date + 'T15:00:00+08:00');
@@ -104,8 +102,7 @@ type Projections = {
 };
 
 const projections = new WeakMap<Query, Projections>();
-function activeProjections(client: QueryClient, query: Query, account: Aggregate['account_id']) {
-  if (!query.isActive()) return;
+function queryProjections(client: QueryClient, query: Query, account: Aggregate['account_id']) {
   const existing = projections.get(query);
   if (existing && existing.account === account) return existing;
   existing?.dispose();
@@ -122,8 +119,17 @@ function activeProjections(client: QueryClient, query: Query, account: Aggregate
   };
   const unsubscribe = client.getQueryCache().subscribe(event => {
     if (event.query !== query) return;
-    if (event.type === 'removed' || (event.type === 'observerRemoved' && !query.isActive())
-      || (event.type === 'updated' && (query.state.data as Aggregate | undefined)?.account_id !== account)) state.dispose();
+    if (event.type === 'removed'
+      || (event.type === 'updated' && (query.state.data as Aggregate | undefined)?.account_id !== account)) {
+      state.dispose();
+    } else if (event.type === 'observerRemoved' && !query.isActive()) {
+      for (const stop of details.values()) stop();
+      const owner = confirmedSessionUser(client);
+      for (const [code, candidate] of state.candidates) {
+        if (!owner || candidate.owner !== owner || candidate.quote.price !== null) state.candidates.delete(code);
+      }
+      if (!state.candidates.size) state.dispose();
+    }
   });
   projections.set(query, state);
   return state;
@@ -137,8 +143,15 @@ export function rememberAggregateQuote(client: QueryClient, key: QueryKey, sourc
   code: string, quote: Candidate['quote'], canCorrect: boolean) {
   const query = client.getQueryCache().find({ queryKey: key, exact: true });
   if (!query || !source?.confirmed || !source.rows.has(code)) return;
-  const state = activeProjections(client, query, source.snapshot.account_id);
-  if (!state) return;
+  // 离页期间 SSE 仍可更新缓存行。只有本人显式空价可在无观察者时登记。
+  const ownedEmpty = quote.price === null && !!source.owner && source.owner === confirmedSessionUser(client);
+  if (!query.isActive() && !ownedEmpty) {
+    const state = projections.get(query);
+    state?.candidates.delete(code);
+    if (state && !state.candidates.size) state.dispose();
+    return;
+  }
+  const state = queryProjections(client, query, source.snapshot.account_id);
   const prior = state.candidates.get(code);
   state.candidates.set(code, {
     owner: source.owner, account: source.snapshot.account_id, sourceDate: source.snapshot.trade_date,
@@ -154,8 +167,11 @@ export function snapshotCandidates(query: Query, source: Source) {
   for (const [code, candidate] of state.candidates) {
     const crossing = candidate.sourceDate !== source.snapshot.trade_date;
     const accountKnown = candidate.account === null || (typeof candidate.account === 'string' && candidate.account.trim() !== '');
+    // 旧外壳仍可保留已显示的异日空价。新外壳复用候选时仍要求项级日期匹配。
+    const pendingEmpty = !crossing && !!candidate.owner && accountKnown && candidate.quote.price === null
+      && candidate.tradeDate > source.snapshot.trade_date;
     if (!source.rows.has(code) || candidate.account !== source.snapshot.account_id
-      || candidate.tradeDate !== source.snapshot.trade_date
+      || (candidate.tradeDate !== source.snapshot.trade_date && !pendingEmpty)
       || candidate.owner !== source.owner || (crossing && (!candidate.owner || !accountKnown))) state.candidates.delete(code);
   }
   return state.candidates;
@@ -179,8 +195,8 @@ export function projectedAsOf(client: QueryClient, key: QueryKey, original: Aggr
     ?? (!source?.confirmed ? client.getQueryData<Suggestion>(detailKey) : undefined);
   if (detail?.id === id && detail.security_code === row.security_code
     && (detail.data_as_of === null || zonedQuoteTime(detail.data_as_of) !== null)) return rowAsOf(row, t, detail.data_as_of);
-  const state = query && activeProjections(client, query, original.account_id);
-  if (query && state) {
+  if (query?.isActive()) {
+    const state = queryProjections(client, query, original.account_id);
     // 两页共享详情请求；最后一个使用者卸载时，QueryObserver 会取消在途读取。
     const observer = new QueryObserver(client, {
       queryKey: scopedKey, queryFn: ({ signal }) => request<Suggestion>('GET', '/suggestions/' + encodeURIComponent(id), {
@@ -219,7 +235,7 @@ export function projectedAsOf(client: QueryClient, key: QueryKey, original: Aggr
 }
 
 // SSE 投影和 HTTP 提交采用同一新行、卡片与原始 HTTP 来源。
-export function projectWinningQuote<T extends QuoteRow & Pick<TerminalRow, 'security_code' | 'data_status'>>(
+export function projectWinningQuote<T extends QuoteRow & Pick<TerminalRow, 'security_code' | 'data_status'> & { quoteStaleByAge?: true }>(
   client: QueryClient, key: QueryKey, snapshot: Aggregate, source: Source | undefined,
   row: T, quote: NonNullable<TerminalRow['quote']>,
   { fallback = row.data_as_of, liveStream = false }: { fallback?: string | null; liveStream?: boolean } = {},
@@ -228,6 +244,11 @@ export function projectWinningQuote<T extends QuoteRow & Pick<TerminalRow, 'secu
   const data_as_of = row.quote === quote && sameQuoteTime(asOf, row.data_as_of) ? row.data_as_of : asOf;
   if (row.quote === quote && data_as_of === row.data_as_of) return row;
   const replay = row.quote && sameQuote(quote, row.quote);
-  const data_status = replay ? row.data_status : replacementStatus(source, row.security_code, row.data_status, liveStream ? quote.t : undefined);
-  return { ...row, quote, data_as_of, data_status };
+  // 跨北京日的实时替换须保留当前的服务端 stale，清掉旧项的计龄标记，避免本帧或心跳解除该状态。
+  const keepServerStale = !replay && liveStream && source?.confirmed && row.data_status === 'stale'
+    && source.rows.get(row.security_code)?.data_status === 'stale' && fmtTime(quote.t).slice(0, 10) !== source.snapshot.trade_date;
+  const data_status = replay || keepServerStale ? row.data_status : replacementStatus(source, row.security_code, row.data_status);
+  const next = { ...row, quote, data_as_of, data_status };
+  if (keepServerStale) delete next.quoteStaleByAge;
+  return next;
 }

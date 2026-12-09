@@ -1,0 +1,61 @@
+     ## 1. running tree
+     … +32 lines (ctrl+o to expand)
+  ⎿  Shell cwd was reset to /mnt/f/ashare-invest-assistant
+
+  Thought for 6s (ctrl+o to expand)
+
+● Bash(cd /tmp && REPO=/mnt/f/ashare-invest-assistant && E=/mnt/f/workspace/team/cli-queue/done/decide-d1-1207-1650-SYNC-MAIN/ai1 &&
+      L=/mnt/f/ashare-invest-assistant/.…)
+  ⎿  # 2026-12-07 02:57:37 MST read-only: the changed backend files inside every backend container against the running tree; the served
+      frontend; the backup file's digest; refs; guards; error counts after the restart
+     ## A. backend: seven changed source files, sha256 inside each container against the running tree
+     … +45 lines (ctrl+o to expand)
+  ⎿  Shell cwd was reset to /mnt/f/ashare-invest-assistant
+
+  Thought for 10s (ctrl+o to expand)
+
+● Write(/mnt/f/workspace/team/cli-queue/done/decide-d1-1207-1650-SYNC-MAIN/ai1/mk_verify.py)
+  ⎿  Wrote 145 lines to /mnt/f/workspace/team/cli-queue/done/decide-d1-1207-1650-SYNC-MAIN/ai1/mk_verify.py
+       1 """Build the note in which the dispatcher verifies, read-only, the delivered sync of ed5c4060, and its BOARD line.
+       2
+       3 Usage: python3 mk_verify.py
+       2
+       3 Usage: python3 mk_verify.py
+       4 Every hash, count and time is read from the saved logs; each fact the note states is asserted first.
+       5 """
+       6
+       7 from __future__ import annotations
+       8
+       1 """Build the note in which the dispatcher verifies, read-only, the delivered sync of ed5c4060, and its BOARD line.
+       2
+       3 Usage: python3 mk_verify.py
+       4 Every hash, count and time is read from the saved logs; each fact the note states is asserted first.
+       5 """
+       6
+       7 from __future__ import annotations
+       8
+       9 import datetime as dt
+      10 import re
+     … +135 lines (ctrl+o to expand)
+
+       9 import datetime as dt
+      10 import re
+     … +135 lines (ctrl+o to expand)
+
+∷ API Error: Request rejected (429) · [1310][您已达到每周/每月使用上限，您的限额将在 2026-12-10 01:41:50
+  重置。][202612071801374dc9ffee0d4c4568]
+
+❯ /exit                                                                                                                                    
+  ⎿  Bye!
+
+❯ cd /mnt/f/ashare-invest-assistant && claude                                                                                              
+  ⎿  1 skill available
+
+∷ Interrupted · What should Claude do instead?
+
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯ 【编排者→ai.1｜TB-03-RT-RECHECK-1207】实时/分时未恢复问题只读复核；单子见
+  /mnt/f/workspace/team/cli-queue/decide-TB-03-RT-RECHECK-1207.md 
+───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ bypass permissions on (shift+tab to cycle)
+

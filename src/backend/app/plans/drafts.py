@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from contextlib import suppress
 from decimal import Decimal
 from typing import Any
 
@@ -23,26 +24,114 @@ from app.db.tables.signals import (
     non_executable_reasons,
     plan_draft_confirmations,
     plan_drafts,
+    user_restrictions,
 )
 from app.db.tables.strategy import market_rule_versions, strategy_instances, strategy_versions
 from app.market_rules.lots import check_qty
 from app.plans import service as s
 from app.plans.api import Paging, page, statuses
 from app.plans.models import Confirm, Confirmed, DraftInput, PlanDraft, PlanInput
-from app.signals.service import active_cooling, release_due_schedule_reasons
+from app.signals.locks import LockScope, verified
+from app.signals.service import database_now, legacy_cooling, release_due_schedule_reasons
 from app.signals.service import transition as signal_transition
 
 router = APIRouter(tags=["plan-drafts"])
 
 
-def candidates(conn: Connection, owner: uuid.UUID, ids: list[uuid.UUID]) -> list[Row[Any]]:
+def _draft_input_scope(
+    conn: Connection,
+    scope: LockScope,
+    owner: uuid.UUID,
+    ids: list[uuid.UUID],
+    *,
+    draft_ids: tuple[uuid.UUID, ...] = (),
+) -> list[Row[Any]]:
+    selected = ids
+    snapshot_accounts: set[uuid.UUID] = set()
+    codes: set[str] = set()
+    for identifier in draft_ids:
+        draft = own(conn, owner, identifier)
+        selected = draft.signal_ids
+        codes.add(draft.security_code)
+        if draft.market_rule_version_id is not None:
+            scope.keys.setdefault(market_rule_versions, set()).add((draft.market_rule_version_id,))
+        scope.bindings.append((draft.signal_ids, draft.status, draft.snapshot_id))
+        snap = conn.execute(
+            select(data_snapshots.c["items"], data_snapshots.c.hash).where(
+                data_snapshots.c.user_id == owner, data_snapshots.c.id == draft.snapshot_id
+            )
+        ).first()
+        if snap:
+            scope.snapshots(conn, owner, [draft.snapshot_id])
+            items = snap._mapping["items"]
+            ctx = items.get("plan_draft_context") if isinstance(items, dict) else None
+            account = ctx.get("account_id") if isinstance(ctx, dict) else None
+            scope.bindings.append((snap._mapping["hash"], account))
+            # confirm applies its original replay/stale error precedence.
+            with suppress(ValueError):
+                snapshot_accounts.add(uuid.UUID(str(account)))
+    signals = conn.execute(
+        select(candidate_signals)
+        .where(candidate_signals.c.user_id == owner, candidate_signals.c.id.in_(selected))
+        .order_by(candidate_signals.c.id, candidate_signals.c.created_at)
+    ).all()
+    scope.parents(
+        conn,
+        owner,
+        codes | {r.security_code for r in signals},
+        {r.instance_id for r in signals},
+        versions={r.strategy_version_id for r in signals},
+        account_ids=snapshot_accounts,
+    )
+    scope.include(
+        conn,
+        user_restrictions,
+        select(user_restrictions).where(
+            user_restrictions.c.user_id == owner, user_restrictions.c.removed_at.is_(None)
+        ),
+    )
+    scope.candidates(conn, owner, selected, drafts=selected)
+    scope.reason_snapshots(conn, owner, selected)
+    scope.include(
+        conn,
+        plan_drafts,
+        select(plan_drafts).where(
+            plan_drafts.c.user_id == owner, plan_drafts.c.id.in_(draft_ids)
+        ),
+    )
+    return list(signals)
+
+
+def lock_draft_inputs(
+    conn: Connection,
+    owner: uuid.UUID,
+    ids: list[uuid.UUID],
+    *,
+    draft_ids: tuple[uuid.UUID, ...] = (),
+) -> LockScope:
+    def discover(scope: LockScope) -> LockScope:
+        _draft_input_scope(conn, scope, owner, ids, draft_ids=draft_ids)
+        return scope
+
+    return verified(conn, discover)
+
+
+def candidates(
+    conn: Connection, owner: uuid.UUID, ids: list[uuid.UUID], *, locked: LockScope | None = None
+) -> list[Row[Any]]:
+    if locked is None:
+        s.owner_lock(conn, owner)
+        locked = lock_draft_inputs(conn, owner, ids)
     rows = conn.execute(
         select(candidate_signals)
         .where(candidate_signals.c.user_id == owner, candidate_signals.c.id.in_(ids))
         .order_by(candidate_signals.c.id)
-        .with_for_update()
     ).all()
-    if len(rows) != len(set(ids)):
+    if len(rows) != len(set(ids)) or any(
+        (row._mapping["id"], row._mapping["created_at"])
+        not in locked.keys.get(candidate_signals, set())
+        for row in rows
+    ):
         s.invalid("signal_ids", "not_found")
     if len({(r.security_code, r.proposed_action, r.t_leg) for r in rows}) != 1:
         s.invalid("signal_ids", "mismatch")
@@ -61,20 +150,20 @@ def candidates(conn: Connection, owner: uuid.UUID, ids: list[uuid.UUID]) -> list
         life = conn.execute(
             select(strategy_versions.c.lifecycle)
             .where(strategy_versions.c.id == actual)
-            .with_for_update()
+            .with_for_update(read=True)
         ).scalar_one_or_none()
         stored = conn.execute(
             select(strategy_versions.c.lifecycle)
             .where(strategy_versions.c.id == r.strategy_version_id)
-            .with_for_update()
+            .with_for_update(read=True)
         ).scalar_one_or_none()
         if life not in {"published", "observing"} or stored not in {"published", "observing"}:
             raise AppError(E.STRATEGY_VERSION_NOT_RUNNABLE, details={"lifecycle": life or stored})
     from app.plans.budgets import refresh_reasons
 
     now = dt.datetime.now(dt.UTC)
-    refresh_reasons(conn, owner, list(rows), now)
-    release_due_schedule_reasons(conn, user_id=owner, at=now, cooling_ids=ids)
+    refresh_reasons(conn, owner, list(rows), now, planned=True)
+    release_due_schedule_reasons(conn, user_id=owner, at=now, cooling_ids=ids, planned=True)
     rows = conn.execute(
         select(candidate_signals)
         .where(candidate_signals.c.user_id == owner, candidate_signals.c.id.in_(ids))
@@ -102,18 +191,14 @@ def candidates(conn: Connection, owner: uuid.UUID, ids: list[uuid.UUID]) -> list
         raise AppError(E.SIGNAL_NOT_EXECUTABLE, details={"reason_ids": [str(x) for x in reasons]})
     # Older releases may have expired the first of several overlapping restrictions.
     # Protect generation and confirmation without rewriting those historical events.
-    released = conn.execute(select(
-        non_executable_reasons.c.id, non_executable_reasons.c.signal_id,
-    ).where(
-        non_executable_reasons.c.user_id == owner, non_executable_reasons.c.signal_id.in_(ids),
-        non_executable_reasons.c.code == "COOLING_OFF",
-        non_executable_reasons.c.status == "released",
-    )).all()
-    cooling = active_cooling(conn, owner, {r.signal_id for r in released}, now)
-    if cooling:
-        raise AppError(E.SIGNAL_NOT_EXECUTABLE, details={
-            "reason_ids": [str(r.id) for r in released if r.signal_id in cooling],
-        })
+    cooling = legacy_cooling(owner, database_now(conn))
+    projected_ids = conn.scalars(
+        select(cooling.c.cooling_reason_id).where(cooling.c.id.in_(ids)).order_by(cooling.c.id)
+    ).all()
+    if projected_ids:
+        raise AppError(
+            E.SIGNAL_NOT_EXECUTABLE, details={"reason_ids": [str(i) for i in projected_ids]}
+        )
     if any(
         not any(
             ref.get("role") in {"entry", "exit", "weakening"} and ref.get("passed") is True
@@ -131,14 +216,26 @@ def generate(
 ) -> dict[str, Any]:
     with engine.begin() as conn:
         s.owner_lock(conn, auth.user_id)
+        from app.plans.generation import GenerationSources, generation_sources
         from app.plans.generation import generate as assemble
 
-        signals = candidates(conn, auth.user_id, body.signal_ids)
+        def discover(scope: LockScope) -> tuple[LockScope, GenerationSources]:
+            rows = _draft_input_scope(conn, scope, auth.user_id, body.signal_ids)
+            codes = {r._mapping["security_code"] for r in rows}
+            sources: GenerationSources = (None, None)
+            if len(codes) == 1:
+                sources = generation_sources(
+                    conn, scope, auth.user_id, codes.pop(), dt.datetime.now(dt.UTC)
+                )
+            return scope, sources
+
+        locked, sources = verified(conn, discover)
+        signals = candidates(conn, auth.user_id, body.signal_ids, locked=locked)
         from app.plans.budgets import BudgetExhaustedError, block
 
         now = dt.datetime.now(dt.UTC)
         try:
-            identifier = assemble(conn, auth.user_id, signals, cfg, now)
+            identifier = assemble(conn, auth.user_id, signals, cfg, now, sources)
         except BudgetExhaustedError as exc:
             reasons = block(conn, auth.user_id, signals, exc.allocations, now)
         else:
@@ -221,7 +318,8 @@ def confirm(
 
     with engine.begin() as conn:
         s.owner_lock(conn, auth.user_id)
-        d = own(conn, auth.user_id, identifier, True)
+        locked = lock_draft_inputs(conn, auth.user_id, [], draft_ids=(identifier,))
+        d = own(conn, auth.user_id, identifier)
         prior = conn.execute(
             select(plan_draft_confirmations).where(
                 plan_draft_confirmations.c.draft_id == identifier,
@@ -254,7 +352,7 @@ def confirm(
             )
         if d.status != "pending":
             s.transition(d.status, "confirmed", [])
-        validated_signals = candidates(conn, auth.user_id, d.signal_ids)
+        validated_signals = candidates(conn, auth.user_id, d.signal_ids, locked=locked)
         for signal in validated_signals:
             if signal.state != "drafted":
                 s.transition(signal.state, "confirmed", [])
@@ -282,7 +380,7 @@ def confirm(
                 market_rule_versions.c.id == d.market_rule_version_id
             )
         ).scalar_one_or_none()
-        if source is None or rules is None:
+        if source is None or rules is None or not isinstance(source._mapping["items"], dict):
             raise AppError(E.PLAN_DRAFT_STALE, details={"status": "stale"})
         ctx = source.items.get("plan_draft_context")
         if not ctx or source.items.get("schema_version") != "p2n07-draft-input-v1":
@@ -297,6 +395,8 @@ def confirm(
             context_account = uuid.UUID(ctx["account_id"])
         except (KeyError, ValueError, TypeError):
             raise AppError(E.PLAN_DRAFT_STALE, details={"status": "stale"}) from None
+        if (context_account,) not in locked.keys.get(accounts, set()):
+            raise AppError(E.PLAN_DRAFT_STALE, details={"status": "stale"})
         account_id = select_account(conn, auth.user_id, context_account)
         if ctx.get("account_id") != (str(account_id) if account_id else None) or account_id is None:
             raise AppError(E.PLAN_DRAFT_STALE, details={"status": "stale"})
