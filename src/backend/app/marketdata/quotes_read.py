@@ -332,6 +332,14 @@ def read_quotes(
             item.gaps = [
                 Gap(key="quotes", reason=GapReason.SUSPENDED, message=f"{suspended_on} 停牌"),
             ]
+            if row is not None:
+                item.price = format(
+                    row.close, ".3f" if identities[code].type == SecurityType.ETF else "f"
+                )
+                item.formal_close_at = dt.datetime.combine(row.trade_date, MARKET_CLOSE, BEIJING)
+                item.t = item.formal_close_at.isoformat()
+                item.data_as_of = item.t
+                item.data_status = DataStatus.STALE
         elif realtime_row is not None:
             item.price = (
                 None
