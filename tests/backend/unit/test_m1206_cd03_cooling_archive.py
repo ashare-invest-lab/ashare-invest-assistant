@@ -568,6 +568,30 @@ def test_cooling_off_rejects_manual_release(batch: Batch) -> None:
     assert contents(batch.world, *tables) == before
 
 
+@pytest.mark.parametrize("indefinite", [False, True], ids=["finite", "indefinite"])
+def test_first_cooling_off_release_condition(batch: Batch, indefinite: bool) -> None:
+    sid = batch.add().candidate_signal_id
+    batch.restrict(_bj(3))
+    expected = None if indefinite else _bj(8)
+    batch.restrict(expected)
+    batch.archive()
+
+    ((reason,),) = contents(batch.world, non_executable_reasons)
+    assert (reason.signal_id, reason.code, reason.status) == (sid, "COOLING_OFF", "active")
+    condition = reason.release_condition
+    assert condition["kind"] == "time"
+    assert condition["check_on"] == ["schedule"]
+    assert condition["machine_checkable"] is True
+    assert reason.next_check_at == expected
+    if expected is None:
+        assert condition["at"] is None
+    else:
+        assert dt.datetime.fromisoformat(condition["at"]) == expected
+    assert condition["expr"] is None
+    assert condition["event"] is None
+    assert condition["action"] is None
+
+
 def test_delete_recomputes_finite_and_indefinite_deadlines(batch):
     batch.add()
     other = batch.world.owner(with_suggestion=False)
@@ -2012,9 +2036,18 @@ def test_daily_excludes_pause_committed_before_prelock(batch, monkeypatch):
     assert [r["instance_id"] for r in result["bindings"]] == [str(batch.owner.instance)]
 
 
-def test_malformed_interruption_releases_without_restoring_draft(batch):
+@pytest.mark.parametrize(
+    "marker", ["invalid-uuid", "missing", "null", "empty", "not-array", "other-candidate"]
+)
+def test_malformed_interruption_releases_without_restoring_draft(
+    batch: Batch, marker: str
+) -> None:
     row = batch.add()
     sid = row.candidate_signal_id
+    draft_sid = batch.add().candidate_signal_id if marker == "other-candidate" else sid
+    assert sid is not None and draft_sid is not None
+    if marker == "other-candidate":
+        assert draft_sid != sid
     with batch.world.engine.begin() as conn:
         draft = _id(
             conn,
@@ -2022,7 +2055,7 @@ def test_malformed_interruption_releases_without_restoring_draft(batch):
             user_id=batch.user,
             security_code=CODE,
             action="buy",
-            signal_ids=[sid],
+            signal_ids=[draft_sid],
             expires_at=_bj(9),
             created_at=BASE,
         )
@@ -2031,25 +2064,33 @@ def test_malformed_interruption_releases_without_restoring_draft(batch):
             .where(candidate_signals.c.id == sid)
             .values(state="blocked", state_changed_at=BASE)
         )
-        mark = _id(
-            conn,
-            candidate_signal_events,
-            signal_id=sid,
-            from_state="drafted",
-            to_state="blocked",
-            cause="executability_check",
-            at=BASE,
-            detail={"pending_draft_ids": [str(draft), "invalid-draft"]},
-        )
-    batch.restrict(_bj(8))
-    batch.archive()
-    assert len(batch.schedule(_bj(8))) == 1
-    (state,), history = contents(
-        batch.world, candidate_signals, candidate_signal_events
+        values = {
+            "invalid-uuid": [str(draft), "invalid-draft"],
+            "null": None,
+            "empty": [],
+            "not-array": str(draft),
+            "other-candidate": [str(draft)],
+        }
+        detail = {} if marker == "missing" else {"pending_draft_ids": values[marker]}
+        mark = _history_event(conn, sid, "drafted", "blocked", detail)
+    batch.restrict(_bj(8), at=BASE)
+    batch.archive([row])
+    ((reason,),) = contents(batch.world, non_executable_reasons)
+    assert reason.signal_id == sid
+    assert batch.schedule(_bj(8)) == [reason.id]
+    signals, history, (original,), plans = contents(
+        batch.world, candidate_signals, candidate_signal_events, plan_drafts, action_plans
     )
-    assert state.state == "released"
-    (release,) = [e for e in history if e.to_state == "released"]
-    assert release.detail["interruption_ids"] == [str(mark)]
+    (signal,) = [candidate for candidate in signals if candidate.id == sid]
+    assert signal.state == "released"
+    assert (original.id, original.status, original.signal_ids) == (draft, "pending", [draft_sid])
+    assert plans == []
+    (release,) = [e for e in history if e.signal_id == sid and e.from_state == "blocked"]
+    assert (release.to_state, release.cause) == ("released", "reason_released")
+    if marker == "missing":
+        assert "interruption_ids" not in (release.detail or {})
+    else:
+        assert release.detail["interruption_ids"] == [str(mark)]
 
 
 def _seed_prior(conn: Connection, batch: Batch, items: object, **references: object) -> None:
@@ -2492,7 +2533,7 @@ def _history_event(
     sid: uuid.UUID,
     source: str | None,
     target: str,
-    detail: dict[str, Any],
+    detail: object,
     *,
     event_id: uuid.UUID | None = None,
 ) -> uuid.UUID:
@@ -2509,6 +2550,24 @@ def _history_event(
         )
     )
     return identifier
+
+
+@pytest.mark.parametrize("shape", ["null", "array", "scalar"])
+def test_consumption_requires_object_detail(batch: Batch, shape: str) -> None:
+    sid, draft, mark, reason = _blocked_candidate_with_history(batch)
+    detail = {"null": None, "array": [str(mark)], "scalar": str(mark)}[shape]
+    with batch.world.engine.begin() as conn:
+        _history_event(conn, sid, "blocked", "released", detail)
+
+    assert batch.schedule(_bj(8)) == [reason]
+    (signal,), (original,), history = contents(
+        batch.world, candidate_signals, plan_drafts, candidate_signal_events
+    )
+    assert (signal.id, signal.state) == (sid, "drafted")
+    assert (original.id, original.status, original.signal_ids) == (draft, "pending", [sid])
+    (exit_event,) = [e for e in history if e.from_state == "blocked" and e.at == _bj(8)]
+    assert (exit_event.to_state, exit_event.cause) == ("drafted", "reason_released")
+    assert exit_event.detail["interruption_ids"] == [str(mark)]
 
 
 @pytest.mark.parametrize("driver", ["schedule", "delete", "manual", "budget", "plan"])
@@ -2646,6 +2705,25 @@ def _blocked_candidate_with_history(
     return sid, draft, mark, reason.id
 
 
+UUID_SPELLINGS = ["braced", "braced-uppercase", "hex", "hex-uppercase", "urn", "urn-uppercase"]
+
+
+def _uuid_spelling(mark: uuid.UUID, case: str) -> str:
+    lower = str(mark)
+    upper = lower.upper()
+    return {
+        "lowercase": lower,
+        "uppercase": upper,
+        "mixed": lower.capitalize(),
+        "braced": "{" + lower + "}",
+        "braced-uppercase": "{" + upper + "}",
+        "hex": mark.hex,
+        "hex-uppercase": mark.hex.upper(),
+        "urn": mark.urn,
+        "urn-uppercase": "urn:uuid:" + upper,
+    }[case]
+
+
 @pytest.mark.parametrize(
     ("source", "target"),
     [
@@ -2656,12 +2734,12 @@ def _blocked_candidate_with_history(
         (None, "drafted"),
     ],
 )
-@pytest.mark.parametrize("uppercase", [False, True], ids=["lowercase", "uppercase"])
+@pytest.mark.parametrize("case", ["lowercase", "uppercase", *UUID_SPELLINGS])
 def test_illegal_direction_consumption_never_counts(
-    batch: Batch, source: str | None, target: str, uppercase: bool
+    batch: Batch, source: str | None, target: str, case: str
 ) -> None:
     sid, draft, mark, reason = _blocked_candidate_with_history(batch)
-    spelling = str(mark).upper() if uppercase else str(mark)
+    spelling = _uuid_spelling(mark, case)
     with batch.world.engine.begin() as conn:
         _history_event(conn, sid, source, target, {"interruption_ids": [spelling]})
 
@@ -2720,6 +2798,32 @@ def test_legal_direction_consumption_accepts_uuid_spelling(
     (exit_event,) = [e for e in history if e.from_state == "blocked" and e.at == _bj(8)]
     assert (exit_event.to_state, exit_event.cause) == ("released", "reason_released")
     assert "interruption_ids" not in (exit_event.detail or {})
+
+
+@pytest.mark.parametrize(
+    "target", ["drafted", "released", "dismissed", "expired", "invalidated", "superseded"]
+)
+@pytest.mark.parametrize("case", ["lowercase", "uppercase", "mixed", *UUID_SPELLINGS])
+def test_consumption_preserves_original_history_payload(
+    batch: Batch, target: str, case: str
+) -> None:
+    sid, draft, mark, reason = _blocked_candidate_with_history(batch)
+    exit_detail = {"interruption_ids": [_uuid_spelling(mark, case)], "legacy": {"format": case}}
+    with batch.world.engine.begin() as conn:
+        prior_exit = _history_event(conn, sid, "blocked", target, exit_detail)
+
+    assert batch.schedule(_bj(8)) == [reason]
+    with batch.world.engine.connect() as observer:
+        assert service.owned_signal(observer, batch.user, sid).state == "released"
+        original_events = observer.execute(
+            select(candidate_signal_events.c.id, candidate_signal_events.c.detail).where(
+                candidate_signal_events.c.id.in_([mark, prior_exit])
+            )
+        )
+        assert {e.id: e.detail for e in original_events} == {
+            mark: {"pending_draft_ids": [str(draft)]},
+            prior_exit: exit_detail,
+        }
 
 
 def test_invalid_urn_consumption_marker_never_counts(batch: Batch) -> None:
