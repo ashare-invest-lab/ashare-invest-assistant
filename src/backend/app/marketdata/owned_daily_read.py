@@ -13,7 +13,8 @@ from app.config import get_settings
 from app.config_files import MarketRulesConfig
 from app.db.tables.market import daily_bars, trading_calendar
 from app.marketdata.bars_read import BarsQuery, PlaceholderBarsReader
-from app.marketdata.daily_snapshot import FINAL_AFTER, active_licence_id
+from app.marketdata.daily_finality import DAILY_FIELDS, is_final_daily_bar, missing_daily_fields
+from app.marketdata.daily_snapshot import active_licence_id
 from app.marketdata.owned_minute_read import read_owned_minutes
 from app.schemas.enums import GapReason
 
@@ -110,7 +111,7 @@ class OwnedDailyBarsReader(PlaceholderBarsReader):
             price_only_bj = (
                 row.code.endswith(".BJ")
                 and all(
-                    getattr(row, field) is not None
+                    row._mapping[field] is not None
                     for field in ("open", "high", "low", "close")
                 )
                 and (missing_volume or missing_amount)
@@ -123,10 +124,7 @@ class OwnedDailyBarsReader(PlaceholderBarsReader):
                             "reason": GapReason.NO_SOURCE.value,
                             "message": f"{field}未核",
                         })
-            elif any(
-                getattr(row, field) is None
-                for field in ("open", "high", "low", "close", "volume", "amount")
-            ):
+            elif missing_daily_fields(row._mapping):
                 gaps.append(
                     {
                         "key": "bars." + day,
@@ -142,12 +140,12 @@ class OwnedDailyBarsReader(PlaceholderBarsReader):
                 {
                     "t": day,
                     **{
-                        key: None if getattr(row, key) is None else format(getattr(row, key), "f")
-                        for key in ("open", "high", "low", "close", "volume", "amount")
+                        key: None if row._mapping[key] is None else format(row._mapping[key], "f")
+                        for key in DAILY_FIELDS
                     },
                     "pre_close": None if row.pre_close is None else format(row.pre_close, "f"),
                     "avg_price": None,
-                    "is_final": stamp >= dt.datetime.combine(row.trade_date, FINAL_AFTER, BEIJING),
+                    "is_final": is_final_daily_bar(row.trade_date, stamp),
                 }
             )
             returned_stamps.append(stamp)

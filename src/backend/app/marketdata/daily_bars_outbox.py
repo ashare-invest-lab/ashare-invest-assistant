@@ -139,6 +139,7 @@ def enqueue(
     universe: str | None = None,
     remaining: Sequence[list[str]] | None = None,
     auto_cap: int | None = None,
+    auto_version: str = "",
     multiday: str | None = None,
     history_expires_at: dt.datetime | None = None,
     recovery: str | None = None,
@@ -151,7 +152,8 @@ def enqueue(
             window_trading_days=window_trading_days, batch_kind=batch_kind,
             batch_seq=batch_seq, grant_reader=grant_reader, now=now, codes=codes,
             universe=universe, remaining=remaining,
-            recovery=recovery, approval=approval, auto_cap=auto_cap, call_cap=call_cap,
+            recovery=recovery, approval=approval, auto_cap=auto_cap,
+            auto_version=auto_version, call_cap=call_cap,
             multiday=multiday, history_expires_at=history_expires_at,
         )
 
@@ -170,6 +172,7 @@ def _enqueue(
     universe: str | None = None,
     remaining: Sequence[list[str]] | None = None,
     auto_cap: int | None = None,
+    auto_version: str = "",
     multiday: str | None = None,
     history_expires_at: dt.datetime | None = None,
     recovery: str | None = None,
@@ -181,6 +184,8 @@ def _enqueue(
     Budget is checked before receipt access. Callers own the transaction. A repeated
     intent returns the existing item without creating an orphan running pipeline row.
     """
+    if not isinstance(auto_version, str) or (auto_version and auto_cap is None):
+        raise ValueError("auto_version requires an automatic gapfill")
     if auto_cap is not None and (
         type(auto_cap) is not int or auto_cap < 1 or user_id is None
         or recovery is not None or call_cap is not None
@@ -334,7 +339,9 @@ def _enqueue(
             from app.ingest.daily_bars_gapfill import DailyGap
 
             assert codes is not None  # noqa: S101 - single-code guard above
-            cell = DailyGap(owner, trade_date, codes[0], grant.licence_id)
+            cell = DailyGap(owner, trade_date, codes[0], grant.licence_id, auto_version)
+            if auto_version:
+                stats["auto_version"] = auto_version
             stats.update(auto_gapfill=True, auto_cap=auto_cap,
                          auto_scope=cell.scope_digest(auto_cap))
         if multiday is not None:

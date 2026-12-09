@@ -278,6 +278,7 @@ def _https_get(
     *, at_wire: Callable[[], None] | None = None,
     on_response: Callable[[object], None] | None = None,
     on_raw_response: Callable[[bytes], None] | None = None,
+    automatic_daily: bool = False,
 ) -> tuple[int, object]:
     """Real Mairui transport. Resolve HOST, register IPs, connect by IP with SNI."""
     from decimal import Decimal
@@ -342,9 +343,13 @@ def _https_get(
             if (
                 isinstance(exc, ValueError)
                 and not message.lstrip("\ufeff \t\r\n").startswith(("[", "{"))
-                and response_signal(response.status, message)[0] != Signal.OK
             ):
-                body = message
+                signal, _ = (
+                    response_signal(response.status, message, automatic_daily=True)
+                    if automatic_daily else response_signal(response.status, message)
+                )
+                if signal != Signal.OK:
+                    body = message
         else:
             if on_response is not None:
                 on_response(body)
@@ -679,6 +684,7 @@ def mairui_get(
     on_pre_send_refusal: Callable[[], None] | None = None,
     on_raw_response: Callable[[bytes], None] | None = None,
     persist_network_backoff: bool = False,
+    automatic_daily: bool = False,
     benchmark_close_ready: Callable[[Connection, dt.datetime], bool] | None = None,
 ) -> EgressResult:
     """Hold the exclusive lease throughout pacing, admission, HTTP and settlement.
@@ -883,6 +889,7 @@ def mairui_get(
                         on_raw_response=(
                             None if on_raw_response is None else observe_raw_response
                         ),
+                        **({"automatic_daily": True} if automatic_daily else {}),
                     )
                 else:
                     at_wire()
@@ -897,7 +904,10 @@ def mairui_get(
             pre_send_failed = status_code == 0 and not wire_started
             if pre_send_failed:
                 observe_pre_send()
-            signal, business_code = response_signal(status_code, body)
+            signal, business_code = (
+                response_signal(status_code, body, automatic_daily=True)
+                if automatic_daily else response_signal(status_code, body)
+            )
             if not pre_send_failed:
                 observe_transport("response", {
                 "path": path, "http_status": status_code or None,

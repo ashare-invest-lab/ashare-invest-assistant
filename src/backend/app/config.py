@@ -29,7 +29,7 @@ import re
 from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import Any, Final, Literal, Self
 from urllib.parse import urlsplit
 
 import yaml
@@ -211,6 +211,24 @@ def _policy_only(stem: str, data: Mapping[str, Any], hit: str) -> bool:
     if top not in _POLICY_ONLY_PATHS.get(stem, frozenset()):
         return False
     return _policy_leaves_only(data.get(top), tokens=stem in _POLICY_TOKEN_STEMS)
+
+
+def _init_sensitive_key_paths(business: Mapping[str, Any]) -> list[str]:
+    """完整业务导出的策略段可往返，构造参数仍按原规则逐层合并。"""
+    hits = _sensitive_key_paths(business)
+    if not hits:
+        return []
+    for hit in hits:
+        stem, _, path = hit.partition(".")
+        section = business.get(stem)
+        if not isinstance(section, Mapping) or not _policy_only(stem, section, path):
+            return hits
+    # 策略段与 YAML 共用白名单，完整模型还须拒绝策略段里夹带的未知字段。
+    try:
+        BusinessConfig.model_validate(business)
+    except ValidationError:
+        return hits
+    return []
 
 
 def load_yaml_dir(config_dir: Path) -> dict[str, Any]:
@@ -419,9 +437,12 @@ class _InitNoneIsUnset(PydanticBaseSettingsSource):
 
     def __call__(self) -> dict[str, Any]:
         data = dict(self._inner())
+        if "ingest_daily_gapfill_enabled" in data:
+            # 只规范化构造参数，环境变量仍只认已发布的名称。
+            data.setdefault("daily_bars_gapfill_enabled", data.pop("ingest_daily_gapfill_enabled"))
         business = data.get("business")
         if isinstance(business, Mapping):
-            if hits := _sensitive_key_paths(business):
+            if hits := _init_sensitive_key_paths(business):
                 raise ConfigError(
                     f"business 覆盖含疑似敏感键 {hits}：licence/密码/密钥只能走环境变量"
                 )
@@ -460,7 +481,7 @@ class AuthAbusePolicy(BaseModel):
 
 
 class Settings(BaseSettings):
-    """后端 API 进程的配置。字段名大写即对应环境变量名（大小写不敏感）。"""
+    """后端进程配置。环境变量名大小写不敏感，优先使用字段声明的验证别名。"""
 
     model_config = SettingsConfigDict(
         env_prefix="",
@@ -523,6 +544,9 @@ class Settings(BaseSettings):
     #: T-B127 / 契约 daily-bars-source §7：日 K 来源。默认 off；fake 仅 APP_ENV=test。
     #: 环境变量 ``DAILY_BARS_SOURCE``。mairui 在单 C 完成前为惰性（不拉、不写、不建连）。
     daily_bars_source: Literal["off", "fake", "mairui"] = "off"
+    #: 环境变量 ``DAILY_BARS_GAPFILL_ENABLED``。默认关闭；开启前必须有正式 provider
+    #: 与统一业务格认领刀（P0-A 第一刀只提供常驻装配）。
+    ingest_daily_gapfill_enabled: bool = Field(False, validation_alias="daily_bars_gapfill_enabled")
     #: 环境变量 ``REALTIME_QUOTES_SOURCE``。默认 off，打开前须由运维配置本人 active 证书。
     realtime_quotes_source: Literal["off", "fake", "mairui"] = "off"
 
@@ -641,6 +665,18 @@ class Settings(BaseSettings):
         if self.realtime_quotes_source == "fake" and self.app_env != "test":
             raise ValueError("REALTIME_QUOTES_SOURCE=fake 只允许在 APP_ENV=test 使用")
         return self
+
+    @property
+    def daily_bars_gapfill_enabled(self) -> bool:
+        return self.ingest_daily_gapfill_enabled
+
+    def model_copy(self, *, update: Mapping[str, Any] | None = None, deep: bool = False) -> Self:
+        if update is not None and "daily_bars_gapfill_enabled" in update:
+            # Pydantic 复制时跳过验证别名，旧名称会成为被属性遮住的实例键。
+            fields = dict(update)
+            fields["ingest_daily_gapfill_enabled"] = fields.pop("daily_bars_gapfill_enabled")
+            update = fields
+        return super().model_copy(update=update, deep=deep)
 
     @property
     def licence_settings_enabled(self) -> bool:

@@ -347,13 +347,49 @@ def process(
                 remove_owned(temp, identity)
 
 
-def response_signal(status: int, body: object) -> tuple[Signal, str | None]:
+def response_signal(
+    status: int, body: object, *, automatic_daily: bool = False,
+) -> tuple[Signal, str | None]:
     """Classify bounded upstream evidence without retaining the response text."""
     fields = body if isinstance(body, dict) else {}
     message = fields.get("error", fields.get("message", fields.get("msg", body)))
     message = message.strip().lower() if isinstance(message, str) else ""
     raw_code = fields.get("error_code", fields.get("code", ""))
     value = "" if isinstance(raw_code, (dict, list)) else str(raw_code)
+    if automatic_daily and status == 200 and value not in {"101", "102", "103"}:
+        explicit_503 = body in (503, "503") or any(
+            fields.get(key) in (503, "503") for key in ("error_code", "code", "error")
+        )
+        status_503 = (
+            fields.get("status") in (503, "503")
+            and fields.get("data") in (None, [], {})
+            and not any(isinstance(v, (list, dict)) for k, v in fields.items() if k != "data")
+        )
+        prefix = re.match(
+            r"^(错误码\s*[:：]?\s*|http(?:/\d(?:\.\d)?)?\s+(?:error\s+)?)?503($|[:：\s]+)",
+            message,
+        )
+        if explicit_503 or status_503 or prefix:
+            detail = message[prefix.end():].strip() if prefix else message
+            signal, _ = response_signal(503, detail)
+            # 有数据的字典不能仅凭 status 判停。“503 条记录”只是计数。
+            error_envelope = status_503 and fields.keys() <= {
+                "status", "message", "msg", "error", "data", "request_id", "trace_id", "timestamp",
+            }
+            explicit_error = isinstance(fields.get("error"), str) and bool(message)
+            count = re.fullmatch(
+                r"\d+\s*(?:(?:条|行|笔|项|个)(?:记录|数据)?|(?:records?|rows?|items?)"
+                r"(?: (?:found|returned))?)[。.!！]?", message,
+            )
+            error_text = re.match(
+                r"(?:service (?:temporarily )?unavailable|(?:internal )?server error)\b"
+                r"|服务(?:暂时?)?不可用|(?:服务器|上游|服务|系统|未知)(?:故障|错误|异常)", detail,
+            )
+            if (explicit_503 or ((error_envelope or explicit_error) and not count)
+                    or (prefix and (not detail or prefix[1] or prefix[2].strip()))
+                    or error_text
+                    or signal in {Signal.DATA_MISSING, Signal.RATE_LIMITED}):
+                return signal, "503"
     match = re.match(r"^(?:错误码\s*[:：]?\s*)?(10[123])"
                      r"(?:$|[:：]|\s+(?:ip|证书|当日额度|额度|quota|invalid|daily quota))", message)
     code = scalar_business_code(body) if status == 200 else None

@@ -294,15 +294,28 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
 
         def run_daily_bars(engine: Engine) -> None:
             if getattr(settings, "daily_bars_source", "off") == "mairui":
-                daily_bars_seam(
-                    tick_bars,
-                    engine,
-                    sender=MairuiDailyBarsSource(),
-                    sse_client=client,
-                    paused_check=lambda: bool(client.exists(settings.ingest_paused_key)),
-                    yield_history=True,
-                    allow_history=_history_can_start(settings, engine),
-                )
+                gapfill = None
+                allow_history = _history_can_start(settings, engine)
+                enabled = getattr(settings, "daily_bars_gapfill_enabled", False) is True
+                if maintenance and allow_history and enabled:
+                    try:
+                        from app.ingest.daily_bars_gapfill_production import (
+                            build_gapfill_inputs,
+                        )
+                        gapfill = build_gapfill_inputs(settings=settings, redis_client=client)
+                    except Exception as exc:  # noqa: BLE001 - fall back to existing behavior.
+                        logging.warning(
+                            "daily_bars_gapfill_startup_failed: %s", type(exc).__name__
+                        )
+                options = {
+                    "sse_client": client,
+                    "paused_check": lambda: bool(client.exists(settings.ingest_paused_key)),
+                    "yield_history": True,
+                    "allow_history": allow_history,
+                }
+                if gapfill is not None:
+                    options["gapfill"] = gapfill
+                daily_bars_seam(tick_bars, engine, sender=MairuiDailyBarsSource(), **options)
                 if maintenance:
                     wake_delayed(engine, client)
                     from app.ingest import (
@@ -463,6 +476,17 @@ def main() -> int:
     if not prepare_audit_directory():
         logging.getLogger(__name__).warning("daily_bars_reconcile_unavailable")
 
+    gapfill_checked = True
+    if getattr(settings, "daily_bars_gapfill_enabled", False) is True:
+        try:
+            from app.ingest.daily_bars_gapfill_production import startup_self_check
+
+            gapfill_checked = startup_self_check(settings) is None
+        except Exception:  # noqa: BLE001 - optional wiring cannot stop the ingest worker.
+            gapfill_checked = False
+        if not gapfill_checked:
+            logging.warning("daily_bars_gapfill_selfcheck_failed")
+
     last_maintenance = float("-inf")
 
     def tick_with_yield(current: Settings) -> None:
@@ -471,6 +495,8 @@ def main() -> int:
         due = now - last_maintenance >= interval
         if due:
             last_maintenance = now
+        if not gapfill_checked:
+            current = current.model_copy(update={"ingest_daily_gapfill_enabled": False})
         write_heartbeat(current, maintenance=due)
 
     return run(

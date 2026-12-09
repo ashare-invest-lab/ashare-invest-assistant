@@ -212,7 +212,7 @@ def test_http_numeric_history(http_response):
     args = (bars.history_path("600000.SH"), "", bars.history_query(DAY, DAY))
     status, body = egress._https_get(*args, decimal=True)
     (bar,) = bars.parse_history("600000.SH", DAY, DAY, body).bars
-    assert status == 200 and bar.volume == Decimal("123") and bar.is_suspended is False
+    assert status == 200 and bar.volume == Decimal(123) and bar.is_suspended is False
     values = (bar.open, bar.high, bar.low, bar.close, bar.pre_close, bar.amount)
     expected = ("3.10", "3.50", "3.00", "3.40", "3.05", "500.50")
     for value, raw in zip(values, expected, strict=True):
@@ -228,10 +228,8 @@ def test_http_decimal_error_body_uses_legacy_types(http_response):
     assert type(body["code"]) is float and daily_lists.limited(status, body)
 
 
-@pytest.mark.parametrize("query", ["", "?st=20261112"])
-@pytest.mark.parametrize("decimal", [False, True])
-def test_mairui_get_transport_arguments(source, monkeypatch, query, decimal):
-    _, _, args = source
+@pytest.fixture
+def egress_core(monkeypatch):
     core = Mock()
     core.licences = {GRANT.licence_id: SimpleNamespace(bucket=SimpleNamespace(per_minute=5000))}
     core.next_call.side_effect = lambda _: SimpleNamespace(
@@ -246,9 +244,16 @@ def test_mairui_get_transport_arguments(source, monkeypatch, query, decimal):
     ))
     monkeypatch.setattr(egress.pacing, "mark_wire", lambda *_args: None)
     monkeypatch.setattr(egress.pacing, "settle", lambda *_args, **_kwargs: None)
+    return core
+
+
+@pytest.mark.parametrize("query", ["", "?st=20261112"])
+@pytest.mark.parametrize("decimal", [False, True])
+def test_mairui_get_transport_arguments(source, egress_core, query, decimal):
+    _, _, args = source
     transport = Mock(return_value=(200, []))
     egress.mairui_get(
-        **args, core=core, priority=Priority.P1, path="/", secret="", transport=transport,
+        **args, core=egress_core, priority=Priority.P1, path="/", secret="", transport=transport,
         query=query, decimal=decimal,
     )
     if decimal:
@@ -257,6 +262,64 @@ def test_mairui_get_transport_arguments(source, monkeypatch, query, decimal):
         transport.assert_called_once_with("/", "", query)
     else:
         transport.assert_called_once_with("/", "")
+
+
+@pytest.mark.parametrize("automatic", [False, True], ids=["普通", "自动日线"])
+@pytest.mark.parametrize(("payload", "legacy", "auto", "code"), [
+    ("503: 数据不存在", Signal.OK, Signal.DATA_MISSING, "503"),
+    ("503 Service Unavailable", Signal.OK, Signal.UNKNOWN_RESPONSE, "503"),
+    ("HTTP/1.1 503 Service Unavailable", Signal.OK, Signal.UNKNOWN_RESPONSE, "503"),
+    ("503 服务暂时不可用", Signal.OK, Signal.UNKNOWN_RESPONSE, "503"),
+    ("503 服务器错误", Signal.OK, Signal.UNKNOWN_RESPONSE, "503"),
+    ("503 Service Temporarily Unavailable", Signal.OK, Signal.UNKNOWN_RESPONSE, "503"),
+    ('{"error":"错误码：503 请求过于频繁"}', Signal.CLIENT_ERROR, Signal.RATE_LIMITED, "503"),
+    ('{"status":503,"message":"数据不存在"}', Signal.OK, Signal.DATA_MISSING, "503"),
+    ('{"status":503,"request_id":"fixture","msg":"数据不存在"}', Signal.OK, Signal.DATA_MISSING, "503"),
+    ('{"status":503,"retry_after":30,"msg":"数据不存在"}', Signal.OK, Signal.DATA_MISSING, "503"),
+    ('{"status":503,"retry_after":30,"error":"upstream busy"}',
+     Signal.CLIENT_ERROR, Signal.UNKNOWN_RESPONSE, "503"),
+    ('{"status":503,"msg":"row lock timeout"}', Signal.OK, Signal.UNKNOWN_RESPONSE, "503"),
+    ('{"status":503,"msg":"503 rows could not be loaded"}', Signal.OK, Signal.UNKNOWN_RESPONSE, "503"),
+    ('{"status":503,"msg":"12 rows"}', Signal.OK, Signal.OK, None),
+    ('{"status":503,"v":1,"msg":"normal"}', Signal.OK, Signal.OK, None),
+    ('{"status":503,"data":[{"v":1}]}', Signal.OK, Signal.OK, None),
+    ('{"status":503,"message":[{"v":1}]}', Signal.OK, Signal.OK, None),
+    ('{"status":503,"data":[],"msg":"数据不存在"}', Signal.OK, Signal.DATA_MISSING, "503"),
+    ('{"status":503,"msg":"503 条记录"}', Signal.OK, Signal.OK, None),
+    ('{"status":503,"rows":[{"v":1}],"message":"503 条记录"}', Signal.OK, Signal.OK, None),
+    ('{"status":503,"v":1,"message":"503 条记录"}', Signal.OK, Signal.OK, None),
+    ('{"code":"503","data":[{"v":1}]}', Signal.OK, Signal.UNKNOWN_RESPONSE, "503"),
+    ("503", Signal.OK, Signal.UNKNOWN_RESPONSE, "503"),
+    ("15030", Signal.OK, Signal.OK, None),
+    ("[503]", Signal.OK, Signal.OK, None),
+    ('"503 条记录"', Signal.OK, Signal.OK, None),
+    ('{"message":"503 条记录"}', Signal.OK, Signal.OK, None),
+    ('{"message":"序号 1503"}', Signal.OK, Signal.OK, None),
+    ('[{"v":503,"message":"503"}]', Signal.OK, Signal.OK, None),
+    ('{"code":102,"message":"503 条记录"}', Signal.INVALID, Signal.INVALID, "102"),
+])
+def test_wrapped_503_at_mock_wire(
+    source, egress_core, http_response, monkeypatch, automatic, payload, legacy, auto, code,
+):
+    _, _, args = source
+    monkeypatch.setattr(egress, "_persist_pause", Mock())
+    monkeypatch.setattr(egress, "_persist_licence_status", Mock())
+    http_response.read.return_value = payload.encode()
+    events = {}
+    result = egress.mairui_get(
+        **args, core=egress_core, priority=Priority.P1, path="/", secret="", decimal=True,
+        on_transport=events.__setitem__, automatic_daily=automatic,
+    )
+    expected = auto if automatic else legacy
+    assert (result.status, result.signal) == (200, expected)
+    evidence = events["response"]
+    assert (evidence["http_status"], evidence["classification"], evidence["mairui_code"]) == (
+        200, expected.value, code if automatic or code == "102" else None,
+    )
+    if payload == "503":
+        assert result.body == 503
+    elif payload.startswith(("503", "HTTP/")):
+        assert result.body == (payload if automatic else None)
 
 
 @pytest.mark.parametrize(
