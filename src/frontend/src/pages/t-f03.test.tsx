@@ -2,13 +2,14 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
 import { createMemoryRouter, RouterProvider } from 'react-router';
+import { mk } from '../api/marketQueries';
 import { AppProviders } from '../app/AppProviders';
 import { makeQueryClient } from '../app/queryClient';
 import { routes } from '../app/routes';
 import { preloadRoutes } from '../test/preloadRoutes';
 import { server } from '../mocks/server';
 import { mockLoginAs } from '../mocks/session';
-import { HORIZON_ASSESSMENTS } from '../mocks/fixtures';
+import { dailyBars, HORIZON_ASSESSMENTS } from '../mocks/fixtures';
 import { INDEX_SPECS, MARKET_OVERVIEW } from '../mocks/marketFixtures';
 import { safeExternalUrl } from '../lib/url';
 import { ANNOUNCEMENT_DISCLAIMER } from './stock/StockTabs';
@@ -20,12 +21,12 @@ vi.mock('../components/charts/KlineChart', () => ({ KlineChart: () => <div data-
 vi.mock('../components/charts/IntradayChart', () => ({ IntradayChart: () => <div data-testid="intraday" /> }));
 vi.mock('../components/charts/FundFlowChart', () => ({ FundFlowChart: () => <div data-testid="fund-flow-chart" /> }));
 
-function renderAt(path: string) {
+function renderAt(path: string, client = makeQueryClient(true)) {
   Object.defineProperty(window, 'innerWidth', { configurable: true, writable: true, value: 1440 });
   Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: 900 });
   const router = createMemoryRouter(routes, { initialEntries: [path] });
   render(
-    <AppProviders client={makeQueryClient(true)}>
+    <AppProviders client={client}>
       <RouterProvider router={router} />
     </AppProviders>,
   );
@@ -41,38 +42,54 @@ function trackRequests() {
 const onlyLocalApi = (urls: string[]) => urls.every((u) => new URL(u).origin === window.location.origin && new URL(u).pathname.startsWith('/api/v1/'));
 
 describe('个股档案 /stocks/:code', () => {
-  it('非停牌个股：行情头、基本信息、周期分类、默认选中日K并请求日线', async () => {
+  // 会让它失败的错误实现：把个股图表的 initial 写死成 'd'。
+  it('非停牌个股：行情头、基本信息、周期分类、默认选中分时并请求分钟线', async () => {
+    const code = '600000.SH';
+    const client = makeQueryClient(true);
+    const dailyKey = mk.barsWindow(code, 'd', 'qfq', 250);
+    const daily = dailyBars(code)!;
+    const items = daily.items.slice(-250);
+    // 行情头独立使用日线窗口填充今开等字段。用新鲜缓存满足行情头，保留分时的真实请求。
+    client.setQueryDefaults(dailyKey, { staleTime: Infinity });
+    client.setQueryData(dailyKey, {
+      pages: [{ ...daily, items, next_before: daily.items.length > items.length ? items[0].t : null }],
+      pageParams: [null],
+    });
     const urls = trackRequests();
-    renderAt('/stocks/600000.SH');
+    renderAt(`/stocks/${code}`, client);
     const head = await screen.findByTestId('stock-head');
     expect(within(head).getByText('示例银行')).toBeInTheDocument();
     expect(within(head).getByText('主板')).toBeInTheDocument();
     expect(screen.queryByTestId('suspended-tag')).not.toBeInTheDocument();
     const chart = within(screen.getByTestId('price-chart'));
-    expect(chart.getByRole('radio', { name: '日K' })).toBeChecked();
-    expect(chart.getByRole('radio', { name: '分时' })).not.toBeChecked();
-    expect(await chart.findByTestId('kline')).toBeInTheDocument();
-    expect(urls.some((u) => {
-      const url = new URL(u);
-      return url.pathname === '/api/v1/securities/600000.SH/bars' && url.searchParams.get('freq') === 'd';
-    })).toBe(true);
+    expect(chart.getByRole('radio', { name: '日K' })).not.toBeChecked();
+    expect(chart.getByRole('radio', { name: '分时' })).toBeChecked();
+    expect(await chart.findByTestId('intraday')).toBeInTheDocument();
     expect(within(screen.getByTestId('profile-panel')).getByText('上交所')).toBeInTheDocument();
     const hz = screen.getByTestId('horizon-panel');
     await waitFor(() => expect(within(hz).getByTestId('hz-long')).toBeInTheDocument());
     // 周期分类只描述持有周期，不出现动作类措辞
     expect(hz.textContent).not.toMatch(/买入|卖出|加仓|减仓/);
+    const barsFreqs = urls.map((u) => new URL(u))
+      .filter((url) => url.pathname === `/api/v1/securities/${code}/bars`)
+      .map((url) => url.searchParams.get('freq'));
+    expect(barsFreqs).toContain('1m');
+    expect(barsFreqs).not.toContain('d');
     expect(onlyLocalApi(urls)).toBe(true);
   });
 
-  it('默认日K，仍可手动切换分时 / 日K / 周K', async () => {
+  // 会让它失败的错误实现：改默认周期时把图表锁定为分时。
+  it('默认分时，仍可手动切换日K / 周K / 分时', async () => {
     renderAt('/stocks/600000.SH');
-    await screen.findByTestId('kline');
-    fireEvent.click(screen.getByText('分时'));
-    expect(await screen.findByTestId('intraday')).toBeInTheDocument();
-    fireEvent.click(screen.getByText('日K'));
-    expect(await screen.findByTestId('kline')).toBeInTheDocument();
-    fireEvent.click(screen.getByText('周K'));
-    expect(await screen.findByText(/周线日期取该周最后交易日/)).toBeInTheDocument();
+    const chart = within(await screen.findByTestId('price-chart'));
+    await chart.findByTestId('intraday');
+    fireEvent.click(chart.getByText('日K'));
+    expect(await chart.findByTestId('kline')).toBeInTheDocument();
+    fireEvent.click(chart.getByText('周K'));
+    expect(await chart.findByText('周线日期取该周最后交易日')).toBeInTheDocument();
+    await waitFor(() => expect(chart.getByTestId('kline-window')).toHaveTextContent('根周 K'));
+    fireEvent.click(chart.getByText('分时'));
+    expect(await chart.findByTestId('intraday')).toBeInTheDocument();
   });
 
   it('非画像封顶（IT0 等）在周期分类里显示为封顶；novice 只给提示不封顶', async () => {

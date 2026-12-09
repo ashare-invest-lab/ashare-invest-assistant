@@ -226,10 +226,15 @@ describe('T-F41 搜索及个股页（示例数据）', () => {
     expect(screen.getByLabelText('证券搜索')).toBeInTheDocument();
   });
 
+  // 会让它失败的错误实现：日K接口失败时不显示图表局部错误，或让整个页面失败。
   it.each([404, 500])('K 线接口 %s 只在图表区域显示错误', async (status) => {
-    server.use(http.get(`${API}/securities/:code/bars`, () => apiError(status)));
+    server.use(http.get(`${API}/securities/:code/bars`, ({ request }) => {
+      if (new URL(request.url).searchParams.get('freq') === 'd') return apiError(status);
+      return undefined;
+    }));
     const router = renderAt(`/stocks/${code}`);
     const chart = await screen.findByTestId('price-chart');
+    fireEvent.click(within(chart).getByText('日K'));
     expect(await within(chart).findByRole('alert')).toHaveTextContent('加载失败');
     expect(screen.getByTestId('stock-head')).toHaveTextContent(code);
     expect(screen.getByTestId('profile-panel')).toBeInTheDocument();
@@ -365,15 +370,16 @@ describe('T-F41 补充：逐字段 null 与页面错误边界（示例数据）'
     expect(router.state.errors).toBeNull();
   });
 
+  // 会让它失败的错误实现：图表或页签抛错时没有页内错误卡，或重试没有重取数据。
   it.each(['header', 'intraday', 'kline', 'financials', 'fund-flow', 'factors', 'announcements'])('%s 抛错显示页内卡片，重试重取数据并恢复', async (module) => {
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       fault.module = module;
       const tab = ['fund-flow', 'factors', 'announcements'].includes(module) ? module : 'financials';
       const router = renderAt(`/stocks/${code}?tab=${tab}`);
-      if (module === 'intraday') {
-        await screen.findByTestId('kline');
-        fireEvent.click(screen.getByText('分时'));
+      if (module === 'kline') {
+        const chart = within(await screen.findByTestId('price-chart'));
+        fireEvent.click(chart.getByText('日K'));
       }
       const card = await screen.findByTestId('stock-render-error');
       expect(card).toHaveAttribute('role', 'alert');
