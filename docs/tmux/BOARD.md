@@ -31,3 +31,6 @@
 2026-12-09 15:33 MST｜G1BF-1209｜DECIDE｜剩余 5 行「发了无行／结果不明」未落库原因未查明；四计数 SQL 仍未接入；是否另开补采单待裁｜cli/G1BF-1209-result@dfd946f7
 2026-12-09 15:37 MST｜G1BF-DRIVER-FIX2-1209｜DONE｜mcode 复核通过：落点改为 $D/batches/（容器可见），同分支追加提交、未 force push；自测 15 项独立复跑 15 过 0 失（含新增落点断言）｜cli/G1BF-DRIVER-FIX-1209@4ded5a09
 2026-12-09 15:37 MST｜G1BF-COUNT-SQL-1209｜WIP｜已派 DeepSeek 写 §5.3 四计数 SQL（READ ONLY、只出计数），验收线 12-08／12-09 复算出 4／2；Claude 复核｜pane/G1BF-COUNT-SQL-1209.md
+2026-12-09 16:28 MST｜G1BF-COUNT-SQL-1209｜DONE｜四计数 SQL 已交；mcode 独立复跑复算 12-08=4、12-09=2，对账 P1 n_no_row 一致（验收线达标）；314 行无写语句、每段 READ ONLY、只出计数；Claude 复核已派｜tmux/G1BF-COUNT-SQL-1209@41330e7c
+2026-12-09 16:28 MST｜G1BF-B0-RERUN-1209｜WIP｜已派 Claude 只读执行 BATCH0-rerun-1209pm.sql（717 行，已核无写语句），原样输出推 tmux/board 的 pane/G1BF-B0-RERUN-1209.out.full.txt｜pane/G1BF-B0-RERUN-1209.md
+2026-12-09 16:28 MST｜G12-ALERT-1209｜WIP｜Claude 提交 643eedf3（8 文件 +2295/-2，122 例全过 0 skip，变异 68/69 被抓）；推前机械预检已派 DeepSeek；main 已前移 224faf3f 且 tb213 改动已合入，推前需普通 merge＋重跑守护用例｜pane/G12-ALERT-STATUS-1209.md
