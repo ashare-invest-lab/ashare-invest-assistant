@@ -11,7 +11,7 @@ SOURCE_KEYS = ("REALTIME_QUOTES_SOURCE", "DAILY_BARS_SOURCE")
 def test_source_keys_forwarded_with_off_defaults() -> None:
     compose = yaml.safe_load((COMPOSE_DIR / "docker-compose.yml").read_text(encoding="utf-8"))
     services = compose["services"]
-    for service, keys in (("ingest", SOURCE_KEYS), ("worker", ("DAILY_BARS_SOURCE",))):
+    for service, keys in (("api", ("REALTIME_QUOTES_SOURCE",)), ("ingest", SOURCE_KEYS), ("worker", ("DAILY_BARS_SOURCE",))):
         for key in keys:
             assert services[service]["environment"].get(key) == "${" + key + ":-off}"
 

@@ -12,11 +12,13 @@ import pytest
 from conftest import REPO
 
 
-SERVICES = ("api", "worker", "beat", "signal-rt", "ingest", "postgres", "redis", "nginx")
+APP_SERVICES = ("api", "worker", "beat", "signal-rt", "ingest")
+SERVICES = (*APP_SERVICES, "postgres", "redis", "nginx")
 START = "2026-01-02T03:04:05.987654321Z"
 BACK_IMAGE = f"sha256:{999:064x}"
 ROLES = ("db_password_aia_api", "db_password_aia_ingest", "db_password_aia_maint")
 KEY = "app_master_key"
+AMOUNT = "docker-compose.amount-evidence.yml"
 BACK = "config --images ingest".split()
 WEB = "config --images nginx".split()
 RESTART = "restart -t 30 api worker beat signal-rt ingest".split()
@@ -98,12 +100,14 @@ class Fixture:
         self.rows = root / "rows"
         self.roster(False)
 
-    def roster(self, extra, stopped=(), replaced=False):
+    def roster(self, extra, stopped=(), replaced=False, amount_services=()):
         lines = []
         for i, service in enumerate(SERVICES):
             layers = f"{self.base},{self.dev}"
             if extra and service in ("api", "ingest"):
                 layers += f",{self.extra}"
+            if service in amount_services:
+                layers += f",{self.wd / AMOUNT}"
             fields = f"{self.wd}|{self.env}|{layers}|"
             if service in ("api", "worker"):
                 fields += f"bind:false:{self.private / KEY}|"
@@ -176,6 +180,55 @@ def test_original_stack(f, args, extra):
         *args,
     ]
     assert [p.stat().st_ctime_ns for p in files] == before
+
+
+@pytest.mark.parametrize("args", [WEB, BACK, SWAP, RESTART])
+@pytest.mark.parametrize("extra", [False, True])
+def test_original_stack_with_amount_evidence_label(f, args, extra):
+    # An exact base/dev-only check rejects these existing app containers.
+    f.roster(extra, amount_services=APP_SERVICES)
+    flags = ["-f", str(f.extra)] if extra and args in (BACK, RESTART) else []
+    r = f.run("--existing-only", *card_proof(f, args, phase="forward"), *flags, *args)
+    assert r.returncode == 0, r.stderr
+    assert (f.root / "sent").read_text().splitlines()[7:] == [
+        "-f", str(f.base), "-f", str(f.dev), *flags, *args,
+    ]
+
+
+def test_amount_evidence_label_on_all_new_containers(f):
+    # Compose stamps the project-wide file list even on nginx and postgres.
+    f.roster(False, amount_services=SERVICES)
+    r = f.run("--existing-only", *card_proof(f, RESTART, phase="forward"), *RESTART)
+    assert r.returncode == 0, r.stderr
+    assert (f.root / "sent").read_text().splitlines()[-len(RESTART):] == RESTART
+
+
+@pytest.mark.parametrize("service", [*APP_SERVICES, "postgres", "nginx"])
+@pytest.mark.parametrize("case", ["other", "wrong_dir", "not_last", "relative", "duplicate", "after_amount"])
+def test_amount_evidence_label_requires_exact_final_path(f, service, case):
+    # Accepting any suffix, comparing basenames, or removing every occurrence would let these labels through.
+    f.roster(True, amount_services=SERVICES)
+    rows = [row.split("|") for row in f.rows.read_text().splitlines()]
+    fields = next(row for row in rows if row[5] == service)
+    original, amount = fields[8].rsplit(",", 1)
+    fields[8] = {
+        "other": f"{original},{f.extra.with_name('unknown.yml')}",
+        "wrong_dir": f"{original},{f.root / AMOUNT}",
+        "not_last": fields[8].replace(f"{f.base},", f"{f.base},{amount},").removesuffix(f",{amount}"),
+        "relative": f"{original},{AMOUNT}",
+        "duplicate": f"{original},{amount},{amount}",
+        "after_amount": f"{original},{amount},{f.extra.with_name('unknown.yml')}",
+    }[case]
+    f.rows.write_text("\n".join("|".join(row) for row in rows) + "\n")
+    f.rejected(["-f", str(f.extra), *BACK])
+
+
+def test_frontend_maintenance_rejects_misordered_app_label(f):
+    # Treating everything past base/dev as the old manual overlay would accept an amount layer before it.
+    f.roster(True, amount_services=APP_SERVICES)
+    amount = f.wd / AMOUNT
+    f.rows.write_text(f.rows.read_text().replace(f",{f.extra},{amount}|", f",{amount},{f.extra}|"))
+    f.rejected(WEB)
 
 
 @pytest.mark.parametrize("name", (*ROLES, KEY, ".env", "base"))
@@ -443,3 +496,14 @@ def test_forward_requires_bound_card(f, case):
         proof[0] = "--restore-existing"
     assert f.run("--existing-only", *proof, *SWAP).returncode != 0
     assert not (f.root / "sent").exists()
+
+
+def test_explicit_registered_extra_is_counted_once(f):
+    # The caller's pinned -f may already name the registered layer.
+    f.extra = f.wd / AMOUNT
+    f.extra.write_text("# synthetic overlay\n")
+    f.roster(True, amount_services=["worker"])
+    flags = ["-f", str(f.extra)]
+    result = f.run("--existing-only", *card_proof(f, BACK, phase="forward"), *flags, *BACK)
+    assert result.returncode == 0, result.stderr
+    assert (f.root / "sent").read_text().splitlines()[7:] == ["-f", str(f.base), "-f", str(f.dev), *flags, *BACK]

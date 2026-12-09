@@ -6,8 +6,13 @@
 # - 默认带 --build：后端镜像与前端网关镜像都重建（有缓存时很快），避免 live 模式跑旧镜像；
 #   AIA_UP_BUILD=0 可跳过构建
 # - 从 compose config --services 及 restart/depends_on 判别服务（主机需 python3）：
-#   先按依赖顺序用 --exit-code-from 跑一次性任务
-#   （允许带起 postgres/redis），再对常驻服务用 --wait；任务非 0 立即停止并提示查看日志
+#   先按依赖顺序用 --exit-code-from 跑一次性任务（migrate → timescale-apply → db-roles，
+#   允许带起 postgres/redis），再对常驻服务用 --wait；任务非 0 立即停止并提示查看日志
+# - amount-evidence 开关以 shell 已设的 AIA_DAILY_AMOUNT_UNIT_FILE 优先（空串关闭），未设才读 .env。
+#   开启后证据路径无效、证据文件或覆盖层缺失时，任意位置的参数整体等于
+#   up/start/restart/run/create/scale/watch 中的一个词，compose.sh 即拒绝。无匹配时告警继续，覆盖层存在则仍附加。
+#   --print-overlay-files 只读打印层列表，缺 .env 时读 .env.example。
+#   麦蕊模式由 AIA_PROFILE / .env 决定。
 # - 额外 up 参数继续透传；服务名限定启动范围（含依赖），--no-deps 则只启动显式指定的服务。
 #   -d/--wait/--wait-timeout、--scale 与日志服务选择参数只用于常驻阶段；
 #   构建/拉取等参数用于两阶段，AIA_UP_BUILD=0 对两阶段均生效。
