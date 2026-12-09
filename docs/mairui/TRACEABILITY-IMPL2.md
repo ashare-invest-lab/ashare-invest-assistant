@@ -762,6 +762,22 @@ GROUP BY v.trade_date;
 
   若漏装完成 XID 触发器，异常断言会失败。若先独立提交完成行再报错，增量断言会失败。
 
+- 跨 outbox 负例。隔离夹具备齐 A 成员的其他发布凭据和 B 的完成行依赖，A 成员尚未发布。事务 T1 读取当前 `X1`，写入 outbox A 的 `completion_xid=X1` 完成行并提交。在 T2 开始前采集 A 的发布凭据 `publish_A` 的增量基线。另起事务 T2，写入另一个 outbox B 的完成行，再在同一事务用当前 `X2` 发布 A 的成员。
+
+  ```python
+  X2 = scalar("SELECT pg_current_xact_id()")
+  insert_completion(outbox_id=B.id, completion_xid=X2)
+  with pytest.raises(DBAPIError) as e:
+      insert_publish_evidence(outbox_id=A.id, member=member_A, publish_xid=X2)
+  assert (e.value.orig.sqlstate, e.value.orig.diag.message_primary) == (
+      "P0001", "traceability: inconsistent publication identity"
+  )
+  rollback()
+  assert delta(publish_A) == 0
+  ```
+
+  若发布触发器把完成行查找的 `WHERE c.outbox_id = NEW.outbox_id AND c.completion_xid = NEW.publish_xid` 写成 `WHERE c.completion_xid = NEW.publish_xid`，B 的完成行会以当前 `X2` 命中，A 成员的发布 INSERT 通过，`pytest.raises` 失败。
+
 #### `test_replacement_file_audit` 的零差异断言
 
 用虚构 999992 经唯一写入口做同值替换，旧新值逐字段相同，`source` 从 `tdx_local` 换为 `mairui`。`jsonl_records(replacement_id)` 读取该 ID 下所有替换审计记录，保留以下五个字段，另行登记的 `replace_result` 不计入。按本次替换的自然键、版本和受控文件分别取得 `anchor`、原始 `jsonl` 记录与 `file_event`，再比较各自的 ID。
@@ -789,6 +805,21 @@ assert delta(revision_rows, segment_head_rows) == (0, 0)
 - 整段关闭正例追加 `valid_to = valid_from = d1` 的 `CLOSE`，同码新段覆盖原 `[d1, d3)`。提交后 `assert (head_isempty(old_segment), head_range(new_segment)) == (True, (d1, d3))`。若把相等端点当成仍占一天，旧头的空区间断言失败，合法覆盖也可能在提交时被误拒。
 - 同期异码正例以 999993、999994 追加上述两个重叠区间。提交后 `assert (head_range(first_segment), head_range(second_segment)) == ((d1, d3), (d2, d4))`。若排除键漏掉 `code`，合法提交会以 `23P01` 失败，无法取得这两个段头。
 - 从 `pg_index` 与 `pg_attribute` 读取唯一性、键顺序及 `pg_get_expr` 规范化后的谓词。对日线以 `(code, trade_date, adj_type)`、对主数据及板块分别以 `(code, segment_id)` 为 `expected_columns`，逐表 `assert (True, expected_columns, "supersedes IS NULL") in index_specs(table)`，其中列名以字符串元组表示。若省掉单根索引、漏掉键列或取消谓词，目录断言失败。
+- 开放上界重叠负例。对主数据、板块两张修订表分别运行，`table` 为当次修订表，事务开始前采集该表及其段头投影的增量基线。同码、不同 `segment_id` 的两个根 `FACT` 中，首段 `valid_from=d1` 且 `valid_to IS NULL`，投影区间为 `daterange(d1, NULL, '[)')`。第二段为 `[d3, d4)`，`d1 < d3 < d4`，与开放段重叠。同一事务内两个 INSERT 均须成功，提交时才报排除约束冲突（`ExclusionViolation`）。
+
+  ```python
+  insert_revision(table, code=code, segment_id=first_segment, operation="FACT",
+                  valid_from=d1, valid_to=None)
+  insert_revision(table, code=code, segment_id=second_segment, operation="FACT",
+                  valid_from=d3, valid_to=d4)
+  with pytest.raises(IntegrityError) as e:
+      commit()
+  assert e.value.orig.sqlstate == '23P01'
+  rollback()
+  assert delta(revision_rows, segment_head_rows) == (0, 0)
+  ```
+
+  若同步触发器 `market.trace_sync_segment_head` 把 `daterange(NEW.valid_from, NEW.valid_to, '[)')` 写成 `daterange(NEW.valid_from, COALESCE(NEW.valid_to, NEW.valid_from), '[)')`，开放段头会变成空区间，与后续段失去冲突，COMMIT 成功，`pytest.raises` 失败。
 
 #### `test_migration_refuses_retained_audit` 的投影守卫断言
 
