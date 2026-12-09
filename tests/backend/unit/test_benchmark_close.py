@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -15,6 +16,7 @@ from app.db.tables.licences import user_data_licences
 from app.db.tables.market import (
     index_daily_bar_versions,
     raw_payloads,
+    securities,
     trading_calendar,
 )
 from app.db.tables.ops import ingest_request_log
@@ -31,9 +33,12 @@ from app.ingest import (
 from app.ingest.core import IngestCore
 from app.ingest.daily_bars import history_query
 from app.ingest.index_bars import BENCHMARK, LIST_PATH, IndexCollector
+from app.ingest.vault import VaultError
+from app.marketdata.daily_bars import upsert_index_daily_bars
 from app.schemas.enums import MarketSession
 from app.workers import ingest
-from sqlalchemy import insert, select, update
+from sqlalchemy import func, insert, select, update
+from sqlalchemy.exc import NoResultFound
 
 from tests.backend.unit.test_daily_bars_grant_and_trade_date_t_t73b import (
     _forge_root_readonly,
@@ -43,7 +48,12 @@ from tests.backend.unit.test_gbe_gap_582_market_overview_pg import (
     read_three_entries,
     seed_owner,
 )
-from tests.backend.unit.test_index_bars import db  # noqa: F401
+from tests.backend.unit.test_index_bars import bar as index_bar
+from tests.backend.unit.test_index_bars import (
+    db,  # noqa: F401
+    payload,
+)
+from tests.backend.unit.test_index_bars import receipt as seed_receipt
 from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
 
 FIRST = dt.date(2026, 12, 4)
@@ -369,6 +379,262 @@ def test_six_indices_use_seven_call_daily_grant_and_no_replay(db, tmp_path, monk
     assert sum(row.endpoint_key == index_bars.ENDPOINT_KEY for row in rows) == 6
     bench.tick(engine, core, clock=lambda: now)
     assert len(calls) == 7
+
+
+_SIX_NAMES = {
+    "000001.SH": "上证指数",
+    "399001.SZ": "深证成指",
+    "399006.SZ": "创业板指",
+    "000300.SH": "沪深300",
+    "000905.SH": "中证500",
+    "000688.SH": "科创50",
+}
+
+
+def _six_world(db, tmp_path, monkeypatch, *, owners=1, cap=7, open_day=True):
+    """Six-index worker world: injected sender, fictional licences, isolated PG only."""
+    engine, _ = db
+    with engine.begin() as conn:
+        seeded = [seed_owner(conn) for _ in range(owners)]
+        if open_day:
+            conn.execute(insert(trading_calendar).values(date=FIRST, is_open=True))
+    now = dt.datetime.combine(FIRST, dt.time(19), bench.BEIJING)
+    root = tmp_path / "receipts"
+    root.mkdir()
+    monkeypatch.setattr(bench, "ROOT", root)
+    receipts = []
+    for owner, licence in seeded:
+        receipt = root / f"{bench.PREFIX}{licence}.json"
+        receipt.write_text(json.dumps({
+            "kind": bench.KIND, "endpoint": bench.SCOPE, "user_id": str(owner),
+            "licence_id": str(licence),
+            "not_before": (now - dt.timedelta(hours=1)).isoformat(),
+            "expires_at": (now + dt.timedelta(hours=1)).isoformat(),
+            "quota_basis": "rate_only", "quota_reference": "fixture",
+            "max_calls_per_licence_day": cap,
+        }))
+        _forge_root_readonly(monkeypatch, receipt)
+        receipts.append((receipt, owner, licence))
+    monkeypatch.setattr(bench, "_eligible", lambda *_: True)
+    monkeypatch.setattr(bench, "routine_close_pending", lambda *_: False)
+    monkeypatch.setattr(daily_lists, "STOP", tmp_path / "STOP")
+    monkeypatch.setattr(daily_lists, "HALT", tmp_path / "HALT")
+    monkeypatch.setattr(daily_lists, "credential", lambda *_: "fictional")
+    monkeypatch.delenv("MAIRUI_MODE", raising=False)
+    settings = Settings(_env_file=None, app_env="test")
+    monkeypatch.setattr(egress, "get_settings", lambda: settings)
+    cache = Mock()
+    cache.exists.return_value = False
+    monkeypatch.setattr(egress, "_operator_redis", lambda *_: cache)
+    monkeypatch.setattr(
+        egress, "_https_get",
+        lambda *_a, **_k: pytest.fail("test must use the injected sender"),
+    )
+    calls = []
+    history_paths = {index_bars.HISTORY_PATH.format(code=code): code for code in bench.CODES}
+    send = egress.mairui_get
+
+    def wire(path, supplied, query="", *, decimal):
+        assert supplied == "fictional" and decimal
+        calls.append(path)
+        if path == LIST_PATH:
+            return 200, [{"dm": c, "mc": _SIX_NAMES[c], "jys": c[-2:]} for c in bench.CODES]
+        code = history_paths[path]
+        return 200, [{"t": str(FIRST), "dm": code, **dict.fromkeys("ohlc", "12")}]
+
+    monkeypatch.setattr(
+        egress, "mairui_get",
+        lambda **kw: daily_lists.daily_bars_seam(send, sender=wire, **kw),
+    )
+    core = IngestCore(settings.business.ingest.licences, engine=engine)
+    return SimpleNamespace(
+        engine=engine, core=core, now=now, receipts=receipts, calls=calls,
+        owner=receipts[0][1] if receipts else None,
+        licence=receipts[0][2] if receipts else None,
+    )
+
+
+def _seed_request_log(engine, licence, *, rows, at, requester=None, status="done"):
+    """rows: endpoint keys; every row is one prior request for the licence day."""
+    with engine.begin() as conn:
+        conn.execute(insert(ingest_request_log), [
+            {
+                "requester": requester or bench.KIND, "priority": "P2", "dataset": None,
+                "endpoint_key": key, "symbols_count": 1, "dedup_key": f"seed-{n}",
+                "status": status, "licence_id": licence, "requested_at": at,
+            }
+            for n, key in enumerate(rows)
+        ])
+
+
+def _log_count(engine):
+    with engine.connect() as conn:
+        return conn.scalar(select(func.count()).select_from(ingest_request_log))
+
+
+def _bar_codes(engine):
+    with engine.connect() as conn:
+        return set(conn.scalars(select(index_daily_bar_versions.c.code)))
+
+
+def test_daily_quota_used_up_sends_nothing_and_keeps_six_indices_absent(
+    db, tmp_path, monkeypatch,
+):
+    # 会让它失败的错误实现：删掉 `len(used) >= grant.cap` 判断；或写成 `>`（已用 7 仍放行第 8 次）；
+    # 或额度只数 status=done 的行（失败、排队中的请求也占当日额度）。
+    # 预埋的 7 条都是历史键、不含目录键，所以目录去重不会替额度判断挡住请求。
+    w = _six_world(db, tmp_path, monkeypatch)
+    at = w.now - dt.timedelta(hours=1)
+    for status, count in (("done", 4), ("failed", 2), ("queued", 1)):
+        _seed_request_log(
+            w.engine, w.licence, at=at, rows=[index_bars.ENDPOINT_KEY] * count, status=status,
+        )
+    assert _log_count(w.engine) == 7
+    bench.tick(w.engine, w.core, clock=lambda: w.now)
+    bench.tick(w.engine, w.core, clock=lambda: w.now)
+    assert w.calls == []
+    assert _log_count(w.engine) == 7
+    assert _bar_codes(w.engine) == set()
+
+
+def test_daily_quota_one_call_left_allows_exactly_one_more_send(db, tmp_path, monkeypatch):
+    # 会让它失败的错误实现：把上限写成 `len(used) >= cap - 1`（少放一次，此用例发 0 次）；
+    # 或把 `>=` 改成 `>`（放行 7 次而非 1 次，日志超 cap）。
+    w = _six_world(db, tmp_path, monkeypatch)
+    _seed_request_log(
+        w.engine, w.licence, at=w.now - dt.timedelta(hours=1), rows=[index_bars.ENDPOINT_KEY] * 6,
+    )
+    bench.tick(w.engine, w.core, clock=lambda: w.now)
+    assert w.calls == [LIST_PATH]
+    assert _log_count(w.engine) == 7
+    assert _bar_codes(w.engine) == set()
+
+
+def test_daily_quota_counts_only_this_licence_day_requester_and_not_dropped(
+    db, tmp_path, monkeypatch,
+):
+    # 会让它失败的错误实现：额度查询漏掉 requester、licence_id、当日区间或 `status != "dropped"`
+    # 中的任一条件（含次日上界），使他人、昨日、次日、已撤回的请求占用今日额度，本用例会少发或不发。
+    w = _six_world(db, tmp_path, monkeypatch)
+    at = w.now - dt.timedelta(hours=1)
+    with w.engine.begin() as conn:
+        _, stranger = seed_owner(conn)
+    keys = [index_bars.ENDPOINT_KEY] * 7
+    _seed_request_log(w.engine, w.licence, rows=keys, at=at, status="dropped")
+    _seed_request_log(w.engine, w.licence, rows=keys, at=at - dt.timedelta(days=1))
+    _seed_request_log(w.engine, w.licence, rows=keys, at=at + dt.timedelta(days=1))
+    _seed_request_log(w.engine, w.licence, rows=keys, at=at, requester="daily.bars")
+    _seed_request_log(w.engine, stranger, rows=keys, at=at)
+    before = _log_count(w.engine)
+    bench.tick(w.engine, w.core, clock=lambda: w.now)
+    assert len(w.calls) == 7
+    assert _log_count(w.engine) == before + 7
+    assert _bar_codes(w.engine) == set(bench.CODES)
+
+
+def test_directory_already_requested_today_is_refused_even_with_quota_left(
+    db, tmp_path, monkeypatch,
+):
+    # 会让它失败的错误实现：目录请求不再按 endpoint 去重（`return True`），当日已发过目录（失败也算）且无可复用收件时再发第二次。
+    w = _six_world(db, tmp_path, monkeypatch)
+    _seed_request_log(
+        w.engine, w.licence, at=w.now - dt.timedelta(hours=1), rows=["index_bars.list"],
+        status="failed",
+    )
+    bench.tick(w.engine, w.core, clock=lambda: w.now)
+    assert w.calls == []
+    assert _log_count(w.engine) == 1
+    assert _bar_codes(w.engine) == set()
+
+
+@pytest.mark.parametrize("lapse", [False, True])
+def test_state_changing_before_reservation_stops_the_send(lapse, db, tmp_path, monkeypatch):
+    # 会让它失败的错误实现：预留阶段 `allow` 不再复核当日六码已齐（删掉其中的 `_has_bar` 判断），
+    # 另一路径刚落库六码后仍发出目录请求；lapse=True 时，预留阶段 `authorised` 为假（许可刚失效）仍发出请求。
+    w = _six_world(db, tmp_path, monkeypatch)
+    entered = []
+
+    def writer_finishes_during_entry_check(*_):
+        entered.append(1)
+        if len(entered) == 2 and lapse:  # licence lapses before the reservation
+            return False
+        if len(entered) == 2:  # the reservation-time `authorised` call
+            seen_at = w.now - dt.timedelta(minutes=30)
+            with w.engine.begin() as conn:
+                for code in bench.CODES:
+                    conn.execute(insert(securities).values(
+                        code=code, type="index", name=_SIX_NAMES[code], exchange=code[-2:],
+                    ))
+                    receipt_id = seed_receipt(
+                        conn, seen_at, payload(FIRST, Decimal(12)), licence_id=w.licence,
+                    )
+                    upsert_index_daily_bars(
+                        conn, [index_bar(code, Decimal(12), FIRST)], code=code,
+                        licence_id=w.licence, receipt_id=receipt_id, seen_at=seen_at,
+                    )
+        return True
+
+    monkeypatch.setattr(bench, "_eligible", writer_finishes_during_entry_check)
+    bench.tick(w.engine, w.core, clock=lambda: w.now)
+    assert len(entered) >= 2
+    assert w.calls == []
+    with w.engine.connect() as conn:
+        mine = conn.scalar(
+            select(func.count()).select_from(ingest_request_log)
+            .where(ingest_request_log.c.requester == bench.KIND)
+        )
+    assert mine == 0
+    assert _bar_codes(w.engine) == (set() if lapse else set(bench.CODES))
+
+
+@pytest.mark.parametrize("calendar_row", [None, False])
+def test_closed_calendar_day_sends_nothing(calendar_row, db, tmp_path, monkeypatch):
+    # 会让它失败的错误实现：`plan_window` 返回 None 时不返回而继续采集（删掉 `if window is None`），
+    # 在未开市日抛 AttributeError 或发出请求。
+    w = _six_world(db, tmp_path, monkeypatch, open_day=False)
+    if calendar_row is False:
+        with w.engine.begin() as conn:
+            conn.execute(insert(trading_calendar).values(date=FIRST, is_open=False))
+    bench.tick(w.engine, w.core, clock=lambda: w.now)
+    assert w.calls == []
+    assert _log_count(w.engine) == 0
+
+
+@pytest.mark.parametrize("failure", [VaultError("fictional unreadable licence"), NoResultFound()])
+def test_unreadable_licence_does_not_starve_the_next_owner(failure, db, tmp_path, monkeypatch):
+    # 会让它失败的错误实现：捕获 VaultError/NoResultFound 后 `return`（或只捕获其一、不捕获），
+    # 第一份许可坏掉就停掉全部后续许可；或收据倒序处理使坏许可根本没被先尝试（attempts 断言抓）。
+    w = _six_world(db, tmp_path, monkeypatch, owners=2)
+    ordered = sorted(w.receipts, key=lambda row: row[0].name)
+    broken, healthy = ordered[0][2], ordered[1][2]
+
+    attempts = []
+
+    def credential(_engine, licence):
+        attempts.append(licence)
+        if licence == broken:
+            raise failure
+        return "fictional"
+
+    monkeypatch.setattr(daily_lists, "credential", credential)
+    bench.tick(w.engine, w.core, clock=lambda: w.now)
+    assert attempts[0] == broken
+    assert healthy in attempts
+    assert len(w.calls) == 7
+    with w.engine.connect() as conn:
+        licences = set(conn.scalars(select(index_daily_bar_versions.c.licence_id)))
+    assert licences == {healthy}
+
+
+def test_receipt_with_old_cap_two_is_ignored(db, tmp_path, monkeypatch):
+    # 会让它失败的错误实现：`_grant` 仍接受 cap 2（或不校验 cap），升级后旧单指数收据仍可驱动六指数发送。
+    w = _six_world(db, tmp_path, monkeypatch, cap=2)
+    receipt, _owner, _licence = w.receipts[0]
+    assert bench._grant(receipt, w.now) is None
+    bench.tick(w.engine, w.core, clock=lambda: w.now)
+    assert w.calls == []
+    assert _log_count(w.engine) == 0
+
 
 
 @pytest.mark.parametrize(
