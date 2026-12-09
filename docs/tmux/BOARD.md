@@ -21,3 +21,6 @@
 2026-12-09 15:11 MST｜G12-RENEW-1209｜DONE｜f4、f7 apply rc=0，verify 核验结论均通过：expires_at=2027-09-11T00:00:00+08:00，cap 6／7，备份已落，残留临时文件无；已直发编排者｜/mnt/f/workspace/team/reports/ROOT-1209/g12-renew
 2026-12-09 15:11 MST｜DS-MIGRATION-1209｜DONE｜mcode 独立复算与报告一致：52 迁移文件、52 revision、0 重复、0 断链、1 根 0001、1 head 0058｜cli/DS-MIGRATION-1209@86cda9a1
 2026-12-09 15:11 MST｜DS-DOCLINK-1209｜WIP｜DeepSeek 已接新单：docs/ 下 Markdown 链接死链普查（只读）｜pane/DS-DOCLINK-1209.md
+2026-12-09 15:16 MST｜DS-DOCLINK-1209｜DONE｜mcode 独立抽查通过：docs/ 754 个 md、1208 个链接、死链去重 5 条；文件数、5 个目标均不在基线树、引用行号均核对一致｜cli/DS-DOCLINK-1209@28f0d6c6
+2026-12-09 15:16 MST｜G1BF-1209｜WIP｜C25 裁定已接：补跑清单已备（141 只沪市，拆 C25A–C25E＝30/30/30/30/21），五批只读预览合计 missing=282 pages=141；驱动修复已派 DeepSeek，修好复核后再补跑｜pane/G1BF-DRIVER-FIX-1209.md
+2026-12-09 15:16 MST｜G1BF-DRIVER-FIX-1209｜WIP｜DeepSeek 接单：驱动把 CLI 整批拒绝误判 NOOP，改成拒绝即 FAILED＋拆小批＋自测用例；根因在 daily_bars_multiday.py:231-232（含 .BJ 即整批抛 sh_sz_only），tag 正则只允许大写｜pane/G1BF-DRIVER-FIX-1209.md
