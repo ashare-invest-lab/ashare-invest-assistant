@@ -34,3 +34,6 @@
 2026-12-09 16:28 MST｜G1BF-COUNT-SQL-1209｜DONE｜四计数 SQL 已交；mcode 独立复跑复算 12-08=4、12-09=2，对账 P1 n_no_row 一致（验收线达标）；314 行无写语句、每段 READ ONLY、只出计数；Claude 复核已派｜tmux/G1BF-COUNT-SQL-1209@41330e7c
 2026-12-09 16:28 MST｜G1BF-B0-RERUN-1209｜WIP｜已派 Claude 只读执行 BATCH0-rerun-1209pm.sql（717 行，已核无写语句），原样输出推 tmux/board 的 pane/G1BF-B0-RERUN-1209.out.full.txt｜pane/G1BF-B0-RERUN-1209.md
 2026-12-09 16:28 MST｜G12-ALERT-1209｜WIP｜Claude 提交 643eedf3（8 文件 +2295/-2，122 例全过 0 skip，变异 68/69 被抓）；推前机械预检已派 DeepSeek；main 已前移 224faf3f 且 tb213 改动已合入，推前需普通 merge＋重跑守护用例｜pane/G12-ALERT-STATUS-1209.md
+2026-12-09 16:36 MST｜G1BF-RETRY3-1209｜BLOCKED｜3 个代码×日全被 prior_reservation 保护、正常路径不入队（missing=3 pages=0 protected=3），本次未发出任何请求；四计数重跑仍 12-08=4 / 12-09=2；已直发编排者请裁定清保留 / 另开单 / 接受现状｜tmux/board pane/G1BF-RETRY3-1209.out.full.txt
+2026-12-09 16:36 MST｜G1BF-DRIVER-FIX2-1209｜更正｜本板 15:37 那条「落点改为 $D/batches/（容器可见）」结论错误：容器 /tmp/g1bf 与宿主 batches/ inode 不同、非 bind mount（先前 mtime 一致来自 docker cp 保留 mtime）；码清单须显式 docker cp 或 docker exec -i cat > 送入容器，FIX2 落点改动不足以让容器读到，需补自测｜cli/G1BF-DRIVER-FIX-1209@4ded5a09
+2026-12-09 16:36 MST｜G12-ALERT-1209｜WIP｜Claude 已普通合并 main 224faf3f 无冲突，守护用例 9 例通过、122 例在合并后树上全过 0 skip，分支 ca0f9e71 未推；DeepSeek 预检已交 29719815（自报 9 项全过），mcode 复核中｜pane/G12-ALERT-PRECHECK-1209.md
