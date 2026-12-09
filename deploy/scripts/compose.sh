@@ -8,7 +8,8 @@
 #   deploy/scripts/compose.sh --get NAME  # 只输出一个解析结果（COMPOSE_PROJECT_NAME|AIA_VOLUME_PREFIX|AIA_BACKEND_IMAGE|AIA_SECRETS_DIR）
 #   deploy/scripts/compose.sh --print-overlay-files      # 只读打印层列表，缺 .env 时读 .env.example，不初始化，不调用 docker
 # AIA_DAILY_AMOUNT_UNIT_FILE 以 shell 已设值优先（空串关闭），未设才读 .env。非空时整栈附加 amount-evidence 层。
-# 证据路径或覆盖层无效时，启动类命令和 --print-overlay-files 拒绝；非启动白名单告警继续，覆盖层存在则仍附加。
+# 证据路径无效、证据文件或覆盖层缺失时，只拒绝 up/start/restart/run/create/scale/watch。
+# 其余命令告警继续（含 --print-overlay-files），覆盖层存在则仍附加。
 #   deploy/scripts/compose.sh --existing-only {--forward-existing|--restore-existing} EPOCH SHA256 [--stack-cwd] [-f 原叠加文件] <固定命令>
 #   限本机 dev 原栈，禁止补建、迁移和权限回退。摘要只核对身份，不能替代窗口、锁、停采与状态检查。
 #   跨版本维护须先核定两脚本的版本和完整性，cd 到已核定运行树，按绝对路径调用固定工具并传 --stack-cwd。
@@ -223,7 +224,7 @@ compose_subcmd() {
       -f|--file|-p|--project-name|--profile|--env-file|--project-directory|--workdir|--ansi|--progress|--parallel) skip=1 ;;
       --file=*|--project-name=*|--profile=*|--env-file=*|--project-directory=*|--workdir=*|--ansi=*|--progress=*|--parallel=*|-f?*|-p?*) ;;
       --compatibility|--compatibility=*|--dry-run|--dry-run=*|--all-resources|--all-resources=*|--verbose|--no-ansi) ;;
-      -*|*[[:space:]]*) return 0 ;;  # 未知选项可能带值，无法确定子命令时从严处理。
+      -*|*[[:space:]]*) return 0 ;;  # 未知选项可能带值，含空白的参数也无法识别为子命令。
       *) printf '%s' "$a"; return ;;
     esac
   done
@@ -231,6 +232,12 @@ compose_subcmd() {
 nonstart_sub() {
   case "$1" in
     down|ps|logs|stop|kill|rm|exec|config|images|top|port|events|pause|unpause|ls|version|cp|wait|stats|attach) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+start_sub() {
+  case "$1" in
+    up|start|restart|run|create|scale|watch) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -247,11 +254,11 @@ overlay_problem() {
   local path=$2 message
   if [[ "$path" = *[[:cntrl:]]* ]]; then printf -v path '%q' "$path"; fi
   printf -v message "$1" "$path"
-  if ! nonstart_sub "$sub"; then
+  if start_sub "$sub"; then
     echo "$message" >&2
     exit 2
   fi
-  echo "警告：$message；继续执行 $sub。" >&2
+  echo "警告：$message；继续执行${sub:+ $sub}。" >&2
 }
 
 # 按 Compose 的优先级解析：shell 已设置（含空串）优先，未设才读 .env。空串关闭。
@@ -277,7 +284,7 @@ resolve_overlays() {
 # 在调用 Docker 前校验开关。--existing-only 由固定维护命令和原栈标签校验层集合。
 if [ "$existing" = 0 ]; then resolve_overlays; fi
 
-# 只读自检：缺 .env 时读 .env.example，打印层列表；配置错误时退出 2。
+# 只读自检：缺 .env 时读 .env.example，证据或覆盖层有问题时告警并继续打印层列表。
 if [ "${1-}" = "--print-overlay-files" ]; then
   base_files=("$ROOT/deploy/compose/docker-compose.yml")
   case "$PROFILE" in

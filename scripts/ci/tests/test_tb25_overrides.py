@@ -219,15 +219,27 @@ def _invalid_overlay(stack: Path, evidence: Path, invalid: str) -> tuple[str, st
 
 @pytest.mark.parametrize("invalid", ["relative", "missing-evidence", "missing-yml"])
 @pytest.mark.parametrize("args", [
-    ("up", "nginx"), ("run", "--rm", "ingest"), ("start",), ("restart", "api"), ("create",), ("build",), ("pull",),
-    ("--unknown-option", "ps", "up"), ("ps\n",), ("-f", "ps", "up"),
-    ("--profile", "ps", "up", "worker"), ("--workdir", "ps", "up"),
-    ("unknown",), (), ("--profile", "ps"), ("--print-overlay-files", "ps"),
+    ("up", "nginx"),  # 按服务判断，误放未挂证据的 nginx 启动。
+    ("start",),  # 把 start 从启动类白名单漏掉。
+    ("restart", "api"),  # 把 restart 从启动类白名单漏掉。
+    ("run", "--rm", "ingest"),  # 把一次性 run 当成维护命令。
+    ("create",),  # 只拦直接启动容器的命令，漏掉 create。
+    ("scale", "worker=2"),  # 把 scale 从启动类白名单漏掉。
+    ("watch",),  # 把 watch 从启动类白名单漏掉。
+    ("-f", "ps", "up"),  # 把 -f 的文件名 ps 当成子命令。
+    ("--file", "ps", "up"),  # 把 --file 的文件名 ps 当成子命令。
+    ("-p", "ps", "up"),  # 把 -p 的项目名 ps 当成子命令。
+    ("--profile", "ps", "up", "worker"),  # 把 --profile 的值 ps 当成子命令。
+    ("--env-file", "ps", "up"),  # 把 --env-file 的文件名 ps 当成子命令。
+    ("--project-directory", "ps", "up"),  # 把 --project-directory 的目录名 ps 当成子命令。
+    ("--workdir", "ps", "up"),  # 把 --workdir 的目录名 ps 当成子命令。
+    ("--ansi", "never", "up"),  # 把 --ansi 的值 never 当成子命令。
+    ("--progress", "plain", "up"),  # 把 --progress 的值 plain 当成子命令。
+    ("--parallel", "2", "up"),  # 把 --parallel 的值 2 当成子命令。
 ])
 def test_invalid_overlay_blocks_starting_commands_before_docker(
     fake_stack: Path, evidence_file: Path, invalid: str, args: tuple[str, ...]
 ) -> None:
-    # Always warning, allowing unaffected services to start, or reading a global option's value as the subcommand would reach Docker.
     path, diagnostic = _invalid_overlay(fake_stack, evidence_file, invalid)
     result = _run_wrapper(fake_stack, "live", *args, **{SWITCH: path})
     assert result.returncode == 2, result.stderr
@@ -237,8 +249,27 @@ def test_invalid_overlay_blocks_starting_commands_before_docker(
 
 @pytest.mark.parametrize("invalid", ["relative", "missing-evidence", "missing-yml"])
 @pytest.mark.parametrize("args", [
-    ("-f", "x", "ps"), ("--profile", "*", "down"), ("--no-ansi", "ps"), ("--dry-run=false", "ps"), ("ps", "-q", "postgres"), ("down",), ("stop", "worker"), ("logs", "-f", "api"),
-    ("config", "--services"), ("--profile", "*", "config", "--format", "json"),
+    ("push",),  # 沿用非启动白名单会误拦 push。
+    ("build",),  # 把构建镜像的 build 当成启动命令。
+    ("pull",),  # 把拉取镜像的 pull 当成启动命令。
+    ("help",),  # 沿用非启动白名单会误拦 help。
+    ("--help",),  # 子命令为空时一律拒绝会误拦 --help。
+    (),  # 把无参数调用当成启动命令。
+    ("down",),  # 缺证据时无条件拒绝会妨碍撤下运行栈。
+    ("stop", "worker"),  # 把 stop 当成启动命令会妨碍停止 worker。
+    ("ps", "-q", "postgres"),  # 缺证据时无条件拒绝会妨碍查询 Postgres 状态。
+    ("logs", "-f", "api"),  # 把 logs 的 -f 当成全局选项并改写参数会破坏日志查看。
+    ("config", "--services"),  # 缺证据时无条件拒绝会妨碍查询服务列表。
+    ("unknown",),  # 把未知子命令从严处理为拦。
+    ("ps\n",),  # 把含空白、无法识别的参数从严处理为拦。
+    ("--unknown-option", "ps", "up"),  # 猜测未知选项带值会把后面的 up 当成子命令。
+    ("--unknown-option", "-f", "ps", "up"),  # 跳过未知选项会把后面的 up 当成子命令。
+    ("--profile", "ps"),  # 把只有全局选项的调用从严处理为拦。
+    ("-f", "x", "ps"),  # 重组全局选项会丢失调用方传入的 -f。
+    ("--profile", "*", "down"),  # 丢弃用户指定的 profile 会改变 down 的范围。
+    ("--no-ansi", "ps"),  # 丢弃已知全局标志会改变转发给 ps 的显示选项。
+    ("--dry-run=false", "ps"),  # 剥掉全局标志的显式值会改变调用方的设置。
+    ("--profile", "*", "config", "--format", "json"),  # 丢弃全局或子命令选项会改变配置输出。
 ])
 def test_invalid_overlay_warns_and_forwards_nonstarting_commands(
     fake_stack: Path, evidence_file: Path, invalid: str, args: tuple[str, ...]
@@ -252,6 +283,22 @@ def test_invalid_overlay_warns_and_forwards_nonstarting_commands(
         *_file_flags(_compose_files(fake_stack / COMPOSE_DIR, "dev", invalid != "missing-yml")), *args,
     ]
     assert _docker_record(fake_stack, "docker-env")[0] == path
+
+
+@pytest.mark.parametrize("invalid", ["relative", "missing-evidence", "missing-yml"])
+def test_invalid_overlay_warns_and_prints_layers_without_docker(
+    fake_stack: Path, evidence_file: Path, invalid: str,
+) -> None:
+    # 把只读自检列为启动类会阻止输出层列表，转发给 Docker 则破坏只读入口。
+    path, diagnostic = _invalid_overlay(fake_stack, evidence_file, invalid)
+    result = _run_wrapper(fake_stack, "dev", "--print-overlay-files", "ps", **{SWITCH: path})
+    assert result.returncode == 0, result.stderr
+    assert f"警告：{diagnostic}" in result.stderr
+    directory = fake_stack / COMPOSE_DIR
+    expected_files = " ".join(map(str, _compose_files(directory, "dev", False)))
+    expected_overlay = "" if invalid == "missing-yml" else str(directory / AMOUNT)
+    assert result.stdout.splitlines() == [f"FILES={expected_files}", f"OVERLAYS={expected_overlay}"]
+    assert not (fake_stack.parent / "docker-calls").exists()
 
 
 @pytest.mark.parametrize("enabled", [False, True], ids=["off", "on"])
