@@ -17,6 +17,7 @@ from app.cli.daily_bars_se1 import main as daily_bars_se1_main
 from app.cli.delete_user_data import main as delete_user_data_main
 from app.cli.fund_flow_raw import main as fund_flow_raw_main
 from app.cli.income_statement_raw import main as income_statement_raw_main
+from app.cli.mairui_close_compare import main as mairui_close_compare_main
 from app.cli.mairui_licence_bind import main as mairui_licence_bind_main
 from app.cli.master_bootstrap import main as master_bootstrap_main
 from app.cli.minute_bars_backfill import main as minute_bars_backfill_main
@@ -28,6 +29,7 @@ COMMANDS: dict[str, Callable[[list[str]], int]] = {
     "master-bootstrap": master_bootstrap_main,
     "calendar-seed": calendar_seed_main,
     "mairui-licence-bind": mairui_licence_bind_main,
+    "mairui-close-compare": mairui_close_compare_main,
     "daily-bars-backfill": daily_bars_backfill_main,
     "daily-bars-bj": daily_bars_bj_main,
     "fund-flow-raw": fund_flow_raw_main,

@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 
 from sqlalchemy import column, delete, func, insert, select, tuple_, update, values
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, RowMapping
 
 from app.aggregates.service import select_account
 from app.api.v1.portfolio import _account
@@ -353,15 +353,19 @@ def _bar_key(bar: DailyBar) -> tuple[object, ...]:
     )
 
 
-def _replacement_audit(bar: DailyBar, row: object, replacement_id: str) -> list[dict[str, object]]:
+def _replacement_audit(
+    bar: DailyBar, row: RowMapping | dict[str, object], replacement_id: str, incoming_source: str
+) -> list[dict[str, object]]:
+    old_source = row["source"]
     common: dict[str, object] = {
         "replacement_id": replacement_id,
         "code": bar.code,
         "trade_date": bar.trade_date.isoformat(),
         "adj_type": bar.adj_type,
         "ts": None,
-        "existing_source": TDX_LOCAL_SOURCE,
-        "incoming_source": "mairui",
+        "replaced_source": old_source,
+        "existing_source": old_source,  # 旧消费者兼容别名，下一版删除
+        "incoming_source": incoming_source,
     }
     records: list[dict[str, object]] = []
     for name in ("open", "high", "low", "close", "pre_close", "volume", "amount"):
@@ -380,7 +384,7 @@ def _replacement_audit(bar: DailyBar, row: object, replacement_id: str) -> list[
             records.append(
                 dict(
                     common,
-                    kind="replaced_tdx_local",
+                    kind=f"replaced_{old_source}",
                     field=name,
                     existing_value=str(old) if old is not None else None,
                     incoming_value=str(new) if new is not None else None,
@@ -391,7 +395,7 @@ def _replacement_audit(bar: DailyBar, row: object, replacement_id: str) -> list[
     if old_suspended != bar.is_suspended:
         records.append(
             dict(
-                common, kind="replaced_tdx_local", field="is_suspended",
+                common, kind=f"replaced_{old_source}", field="is_suspended",
                 existing_value=None if old_suspended is None else str(old_suspended),
                 incoming_value=None if bar.is_suspended is None else str(bar.is_suspended),
                 tolerance="0",
@@ -400,7 +404,7 @@ def _replacement_audit(bar: DailyBar, row: object, replacement_id: str) -> list[
     return records or [
         dict(
             common,
-            kind="replaced_tdx_local_same",
+            kind=f"replaced_{old_source}_same",
             field="*",
             existing_value=None,
             incoming_value=None,
@@ -752,7 +756,7 @@ def upsert_daily_bars(
                     and (not local_reference_only or row["local_reference"])
                 ):
                     replacement_id = str(uuid.uuid4())
-                    for record in _replacement_audit(bar, row, replacement_id):
+                    for record in _replacement_audit(bar, row, replacement_id, source):
                         reconcile_sink(record)
                     result_record: dict[str, object] = {
                         "kind": "replace_result",

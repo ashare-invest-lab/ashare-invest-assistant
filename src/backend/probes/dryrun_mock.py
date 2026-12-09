@@ -73,7 +73,6 @@ class MockState:
         self.active = 0
         self.max_active = 0
         self.bad_licence = 0          # 路径里出现非假证书的次数（不记录具体值）
-        self.saw_real_licence = False
         self.fail_after: int | None = None   # 第 N 个请求起返回 429/103，用于熔断测试
 
 
@@ -281,14 +280,10 @@ def _gap_routes(path, segs, q, js):
 
 def route(state: MockState, method: str, raw_path: str, body: bytes):
     """返回 (status, content_type, bytes)。"""
-    import os
     parts = urlsplit(raw_path)
     path, q = parts.path, parse_qs(parts.query)
     segs = [s for s in path.split("/") if s]
     lic_seg = segs[-1] if segs else ""
-    real = os.environ.get("MAIRUI_LICENCE", "")
-    if real and real in raw_path:
-        state.saw_real_licence = True
     if state.fail_after is not None and state.requests >= state.fail_after:
         return 429, "text/plain; charset=utf-8", "103:同一Licence证书在60秒内最多允许2个不同IP访问".encode("utf-8")
     if lic_seg != c.DRY_RUN_LICENCE:

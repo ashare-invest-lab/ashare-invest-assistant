@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import ast
 import datetime as dt
 import importlib.util
 import json
@@ -171,7 +170,11 @@ def _pn06_calendar_isolation(engine):
 
 
 @pytest.fixture(autouse=True)
-def pn06_clean(pn06_engine):
+def pn06_clean(request):
+    if request.node.get_closest_marker("unit"):
+        yield
+        return
+    pn06_engine = request.getfixturevalue("pn06_engine")
     # 只清本组新增的日历行和可变行情；预存行与其他测试资产保持不变。
     with _pn06_calendar_isolation(pn06_engine):
         with pn06_engine.begin() as connection:
@@ -810,19 +813,12 @@ def test_pn06_entry_day_cli(tmp_path, conn):
     assert summary['before'] == str(before) and summary['counts']['record:filtered_before'] == 1
     assert _count(conn, pipeline_runs) == runs
 
+@pytest.mark.unit
 def test_pn06_entry_tb140_daily_bars():
-    path = BACKEND / "probes/tb140_daily_bars.py"
-    source = path.read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'mkt')
-    namespace = {"history_load": _probe("tb140_history_load")}
-    exec(  # noqa: S102 - 仅执行从原文件AST隔离出的mkt函数
-        compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), namespace
-    )
-    # T-A157 §10.3：mkt 薄调用单一映射，920 新码归 BJ，不得判成 SH。
-    assert namespace["mkt"]("920999") == "BJ"
-    assert "20231113" in source and "20261113" in source
-    assert all(x in source for x in ("latest20", "ssjy_all", "history"))
+    module = _probe("tb140_daily_bars")
+    assert module.mkt("920999") == "BJ"
+    for mode in ("latest20", "ssjy_all", "history"):
+        assert module.main([mode]) == 1
 
 def _probe(name):
     path = BACKEND / "probes" / (name + ".py")
@@ -853,13 +849,14 @@ def _history_args(tmp_path, monkeypatch):
     )
     return args, argv
 
+@pytest.mark.unit
 def test_pn06_entry_history_backfill(tmp_path, monkeypatch):
     module = _probe('tb140_history_backfill'); args, argv = _history_args(tmp_path, monkeypatch)
-    with pytest.raises(module.Halt, match="counter_missing_fail_closed"):
+    with pytest.raises(module.Halt, match="^retired_use_formal_daily_bars$"):
         module.run_batch(**args)
     assert module.main(argv) == 1
 
-@pytest.mark.xfail(os.name == 'nt', strict=True, reason="T-B168: Windows history probe 权限负控仍失败")
+@pytest.mark.unit
 def test_pn06_entry_history_selfcheck():
     script = BACKEND / "probes/tb140_history_selfcheck.py"
     done = subprocess.run([sys.executable, str(script)], check=False, capture_output=True, text=True, timeout=30)
@@ -869,9 +866,10 @@ def test_pn06_entry_history_selfcheck():
     daily = (BACKEND / "probes/tb140_daily_bars.py").read_text(encoding="utf-8")
     assert "def mkt" in daily and "old_buggy_mkt" not in daily
 
+@pytest.mark.unit
 def test_pn06_entry_history_supervisor(tmp_path, monkeypatch):
     module = _probe('tb140_history_supervisor'); args, argv = _history_args(tmp_path, monkeypatch)
-    with pytest.raises(module.Halt, match="counter_missing_fail_closed"):
+    with pytest.raises(module.Halt, match="^retired_use_formal_daily_bars$"):
         module.run_supervised(**args)
     assert module.main(argv) == 1
 
