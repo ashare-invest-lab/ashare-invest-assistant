@@ -102,7 +102,7 @@ def test_t003_guard_trips_on_every_exit(guard: EgressGuard, exit_name: str) -> N
     """每个出网出口被触碰即被守卫拦下并记录。
 
     会让它失败的错误实现：守卫漏掉某个出口（例如只拦 connect、不拦 connect_ex / sendto /
-    create_connection / requests / httpx / urllib），产品代码改走旁路时用例仍绿。
+    create_connection / DNS 解析 / requests / httpx / urllib），产品代码改走旁路时用例仍绿。
     """
     with pytest.raises(EgressTripped):
         trip_probe_calls(guard)[exit_name]()
@@ -185,7 +185,7 @@ def test_t003_main_daily_route_is_none_only(
     assert all(c["decimal"] is True for c in guard.allowed_calls)
 
 
-def test_t003_f_rows_never_labeled_none() -> None:
+def test_t003_main_parser_labels_n_f_fr_all_none() -> None:
     """T2：n / f / fr 三份同日固定 JSON 经主线解析器，adj_type 恒为 "none"。
 
     这是在钉住「主线解析器区分不了 f / fr / n」这一事实：f 基准数据若要入库，必须另带口径标记

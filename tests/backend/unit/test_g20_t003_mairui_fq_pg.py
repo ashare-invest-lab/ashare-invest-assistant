@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import os
 import uuid
 from collections.abc import Iterator, Sequence
 from decimal import Decimal
@@ -29,9 +30,11 @@ from app.marketdata.bars_read import BarsQuery
 from app.marketdata.daily_bars import DailyBar, DailyBarsResult, upsert_daily_bars
 from app.marketdata.owned_daily_read import OwnedDailyBarsReader
 from sqlalchemy import Connection, Engine, insert, select
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import ArgumentError
 from starlette.datastructures import QueryParams
 
-from tests.backend.g20_t003_support import EgressGuard
+from tests.backend.g20_t003_support import FORBIDDEN_PORTS, EgressGuard
 from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
 
 SH1, SZ2, SH3, SZ4, BJ5 = "999991.SH", "999992.SZ", "999993.SH", "999994.SZ", "999995.BJ"
@@ -48,6 +51,15 @@ DIVIDEND_EX, RIGHTS_EX, BONUS_EX = dt.date(2026, 11, 10), dt.date(2026, 11, 13),
 
 @pytest.fixture(autouse=True)
 def guard(monkeypatch: pytest.MonkeyPatch) -> Iterator[EgressGuard]:
+    # 先于 isolated_pg 校验端口，psycopg 的 libpq 连接不经过 Python socket 守卫。
+    configured = os.environ.get("AIA_TEST_DATABASE_URL")
+    if configured:
+        try:
+            port = make_url(configured).port
+        except (ArgumentError, ValueError):
+            pytest.fail("AIA_TEST_DATABASE_URL 格式无效", pytrace=False)
+        if port in FORBIDDEN_PORTS:
+            pytest.fail(f"AIA_TEST_DATABASE_URL 使用了保留端口 {port}", pytrace=False)
     guard = EgressGuard(monkeypatch, allow_loopback=True)  # 仅回环 / AF_UNIX 放行，给本地 PG
     yield guard
     assert guard.calls == [], f"未声明的出网出口被触碰：{guard.calls}"
@@ -154,28 +166,25 @@ def _ev(ex: dt.date, **values: str) -> AdjustmentEvent:
 def test_t003_f_fetched_at_is_receive_time(
     isolated_pg: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Any,  # noqa: F811
 ) -> None:
-    """T7：f 形状的响应经主线拉取并落库，fetched_at 取最后一个响应收到之后的时刻。
+    """T7：f 形状的响应经主线拉取并落库，fetched_at 取最后一个响应收到的时刻。
 
-    同一交易日两只夹具码各一页：请求发出 t0、第一页收到 t1a、第二页收到 t1b；t1b 之后的每次时钟读数都更晚
-    （落库时刻 t2 > t1b）。
+    同一交易日两只夹具码各一页：首个响应前读钟恒为 t0；紧跟两次响应的读钟分别为 t1a、t1b。
+    首个响应到达后每次读钟都严格递增；若落库前再次读钟，读数为 t1b + 5 秒。
     f 基准数据的落点未定（未验证）；此处只钉住「若经主线路径落库，fetched_at 的语义」。
     会让它失败的错误实现：fetched_at 用交易日 t（当日零点）、请求发出时刻 t0、响应之后任一次重新采样
-    的时刻（含落库前重新读钟）、或第一页收到时刻 t1a（一批一值须取最后响应之后）。
+    的时刻（含落库前重新读钟）、或第一页收到时刻 t1a（一批一值须取最后响应的接收时刻）。
     """
     day = dt.date(2026, 11, 12)
     t0 = dt.datetime(2026, 11, 12, 10, 0, 0, tzinfo=dt.UTC)
     t1a, t1b = (t0 + dt.timedelta(seconds=s) for s in (7, 19))
-    state: dict[str, Any] = {"now": t0, "fresh": False, "armed": False}
+    state: dict[str, Any] = {"now": t0, "armed": False}
     readings: list[dt.datetime] = []
 
     def clock() -> dt.datetime:
-        """响应到达后的第一次读数恰为该响应的收到时刻；之后每次读数都更晚（落库在响应之后）。"""
+        """首个响应前返回 t0；收到响应后每次读钟都立即推进，读数严格递增。"""
         value = state["now"]
         if state["armed"]:
-            if state["fresh"]:
-                state["fresh"] = False
-            else:
-                state["now"] = value + dt.timedelta(seconds=5)
+            state["now"] = value + dt.timedelta(seconds=5)
         readings.append(value)
         return value  # type: ignore[no-any-return]
 
@@ -185,11 +194,12 @@ def test_t003_f_fetched_at_is_receive_time(
 
     def transport(code: str, start: dt.date, end: dt.date) -> tuple[int, Any]:
         calls.append(code)
-        state.update(now=next(responses), fresh=True, armed=True)  # 响应在此刻收到
         body = [{"t": day.isoformat(), "o": Decimal("9.50"), "h": Decimal("9.70"),
                  "l": Decimal("9.40"), "c": Decimal("9.50"), "pc": Decimal("9.45"),
                  "v": Decimal("1.23"), "a": Decimal("500.50"), "sf": 0}]
-        return 200, ingest.parse_history(code, start, end, body)
+        payload = ingest.parse_history(code, start, end, body)
+        state.update(now=next(responses), armed=True)  # 响应交给产品时的接收时刻
+        return 200, payload
 
     grant = ingest.DailyBarsGrant(OWNER, LICENCE, uuid.UUID(int=0x7005),
                                   t0 - dt.timedelta(hours=1), t0 + dt.timedelta(hours=8), "0" * 64)

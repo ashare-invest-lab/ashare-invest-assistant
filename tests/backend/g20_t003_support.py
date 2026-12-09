@@ -3,8 +3,9 @@
 
 只用假 transport / 假客户端，零真调麦蕊。任一未声明的出网出口被触碰即记录并抛 EgressTripped；
 用例结束时再断言 calls 为空（防止产品代码吞掉异常）。依据：G2-0-T003 实施卡 §3.1。
-出口：egress.mairui_get、egress._https_get、socket.socket.connect / connect_ex / sendto、
-socket.create_connection、socket.getaddrinfo、http.client.HTTP(S)Connection.connect、
+出口：egress.mairui_get、egress._https_get、socket.socket.connect / connect_ex / sendto / sendmsg、
+socket.create_connection、socket.getaddrinfo / gethostbyname / gethostbyname_ex / getnameinfo、
+http.client.HTTP(S)Connection.connect、
 urllib.request.urlopen、requests Session.request、httpx Client.send / AsyncClient.send。
 """
 
@@ -122,6 +123,9 @@ class EgressGuard:
         self._create_connection = socket.create_connection
         mp.setattr(socket, "create_connection", create_connection)
         mp.setattr(socket, "getaddrinfo", deny("socket.getaddrinfo"))
+        mp.setattr(socket, "gethostbyname", deny("socket.gethostbyname"))
+        mp.setattr(socket, "gethostbyname_ex", deny("socket.gethostbyname_ex"))
+        mp.setattr(socket, "getnameinfo", deny("socket.getnameinfo"))
         mp.setattr(egress, "mairui_get", deny("egress.mairui_get"))
         mp.setattr(egress, "_https_get", deny("egress._https_get"))
         import http.client
@@ -213,6 +217,9 @@ def trip_probe_calls(guard: EgressGuard) -> dict[str, Callable[[], object]]:
         "socket.connect#AF_UNIX": unix,
         "socket.create_connection": lambda: socket.create_connection(("203.0.113.9", 9)),
         "socket.getaddrinfo": lambda: socket.getaddrinfo("example.invalid", 443),
+        "socket.gethostbyname": lambda: socket.gethostbyname("example.invalid"),
+        "socket.gethostbyname_ex": lambda: socket.gethostbyname_ex("example.invalid"),
+        "socket.getnameinfo": lambda: socket.getnameinfo(("203.0.113.9", 9), 0),
         "http.client.HTTPConnection": lambda: http.client.HTTPConnection("203.0.113.9").connect(),
         "http.client.HTTPSConnection": lambda: http.client.HTTPSConnection("203.0.113.9").connect(),
         "urllib.request.urlopen": lambda: urllib.request.urlopen("http://203.0.113.9/"),  # noqa: S310
