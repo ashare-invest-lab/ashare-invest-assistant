@@ -5,11 +5,13 @@
 #   - NOOP 只允许「成功解析且 estimated_pages=0」。
 #   - 拆小批：--batch-size N（默认 30）；.BJ 码在切分前排除；tag 全大写并带小批序号。
 #   - 清单落点：源是 $D/<批>.txt 或 $D/batches/<批>.txt；小批文件一律写 $D/batches/<批><序号>.txt。
-#     容器内 /tmp/g1bf/ 与宿主 $D/batches/ 是同一目录（实测 C00.txt mtime 一致），因此 cli() 的 /tmp/g1bf/<file> 能读到切分结果。
+#     容器 /tmp/g1bf 不是 bind mount（inode 与宿主 $D/batches 不同；先前 mtime 一致只是 docker cp 保留所致）；
+#     process_chunk 在预览前必须由 push_codes() 用 docker cp 显式送入，并按行数和首行回读校验，失败即 FAILED。
 #   - 门禁原样保留并补强：停止信号、22:45 截止、apply 后 90 分钟终态、R1/R2/R3 读回存在性、空响应/错误码、429/103。
 # 只读/只预览由调用方决定；本脚本不跑补采、不清闩、不改库结构。
 set -u
 D=/mnt/f/workspace/team/cli-queue/tmp-tb01/g1bf
+CONTAINER=${G1BF_CONTAINER:-aia-local-ingest-1}
 BATCH_SIZE=${BATCH_SIZE:-30}
 BATCHES=${BATCHES:-"C00 C01 C02 C03 C04 C05 C06 C07 C08 C09 C10 C11 C12 C13 C14 C15 C16 C17 C18 C19 C20 C21 C22 C23 C24 C25"}
 while [ $# -gt 0 ]; do
@@ -94,7 +96,7 @@ split_batch(){
 stops_clear(){
   local bad=0 f
   for f in /run/aia/state/halt/mairui-daily.HALTED /run/aia/state/halt/mairui-daily-bars.HALTED /run/aia/state/halt/mairui-daily-bars-routine.HALTED /app/src/backend/probes/results/STOP; do
-    if docker exec aia-local-ingest-1 sh -c "test -e $f" >/dev/null 2>&1; then say "STOP_SIGNAL_EXISTS $f"; bad=1; fi
+    if docker exec "$CONTAINER" sh -c "test -e $f" >/dev/null 2>&1; then say "STOP_SIGNAL_EXISTS $f"; bad=1; fi
   done
   local p
   p=$(docker exec aia-local-redis-1 sh -c 'redis-cli EXISTS ingest:paused' 2>/dev/null | tr -dc '0-9')
@@ -104,13 +106,32 @@ stops_clear(){
 
 before_cutoff(){ local h m mins; h=$(TZ=Asia/Shanghai date '+%H'); m=$(TZ=Asia/Shanghai date '+%M'); mins=$((10#$h*60 + 10#$m)); [ $mins -lt $((22*60+45)) ]; }
 
+# 调用前必须已由 push_codes 把清单显式送入容器 /tmp/g1bf/<file>；这里只消费容器内路径。
 cli(){
   local tag=$1 file=$2 apply=$3 extra=""
   [ "$apply" = "1" ] && extra="--apply"
   local OWNER
-  OWNER=$(docker exec -i aia-local-ingest-1 python3 -c "import json;print(json.load(open('/run/aia/receipts/mairui-daily-bars.json',encoding='utf-8'))['user_id'])" 2>/dev/null)
+  OWNER=$(docker exec -i "$CONTAINER" python3 -c "import json;print(json.load(open('/run/aia/receipts/mairui-daily-bars.json',encoding='utf-8'))['user_id'])" 2>/dev/null)
   [ -n "$OWNER" ] || { echo "G1BF_OWNER_UNREADABLE"; return 1; }
-  docker exec aia-local-ingest-1 sh -c "cd /app/src/backend && python3 -m app.cli daily-bars-multiday --owner $OWNER --start 2026-12-08 --end 2026-12-09 --codes-file /tmp/g1bf/$file --tag $tag --max-calls 200 --page-days 2 $extra" 2>&1
+  docker exec "$CONTAINER" sh -c "cd /app/src/backend && python3 -m app.cli daily-bars-multiday --owner $OWNER --start 2026-12-08 --end 2026-12-09 --codes-file /tmp/g1bf/$file --tag $tag --max-calls 200 --page-days 2 $extra" 2>&1
+}
+
+# 容器 /tmp/g1bf 非 bind mount：把小批清单显式 docker cp 进去，再回读行数与首行；任一步失败即返回非零。
+push_codes(){
+  local src="$D/batches/$1" dest="/tmp/g1bf/$1" want got first_local first_remote
+  PUSH_REASON=""
+  [ -f "$src" ] || { PUSH_REASON="清单不存在：$src"; return 1; }
+  want=$(wc -l < "$src" | tr -dc '0-9')
+  docker exec "$CONTAINER" sh -c "mkdir -p /tmp/g1bf" >/dev/null 2>&1 || { PUSH_REASON="容器内 /tmp/g1bf 不可建"; return 1; }
+  docker cp "$src" "$CONTAINER:$dest" >/dev/null 2>&1 || { PUSH_REASON="docker cp 失败"; return 1; }
+  got=$(docker exec "$CONTAINER" sh -c "wc -l < '$dest'" 2>/dev/null | tr -dc '0-9')
+  first_local=$(head -1 "$src")
+  first_remote=$(docker exec "$CONTAINER" sh -c "head -1 '$dest'" 2>/dev/null)
+  if [ "${got:-}" != "$want" ] || [ "$first_remote" != "$first_local" ]; then
+    PUSH_REASON="送入后校验失败（行数=${got:-空}/$want，首行缺失或不一致）"
+    return 1
+  fi
+  return 0
 }
 
 readback(){ docker exec -i aia-local-postgres-1 sh -c 'psql -v tag="$1" -tA -U "$POSTGRES_USER" -d "$POSTGRES_DB"' sh "$1" < "$D/sql/readback.sql" 2>&1; }
@@ -122,6 +143,7 @@ process_chunk(){
   local prev decision
   if ! stops_clear; then board_append "G1BF-1209｜$tag｜未预览｜停止信号存在（BLOCKED）"; exit 3; fi
   if ! before_cutoff; then board_append "G1BF-1209｜$tag｜未预览｜北京 22:45 后不 apply（BLOCKED）"; exit 4; fi
+  if ! push_codes "$file"; then fail_batch "$tag" "码清单送入容器失败：$PUSH_REASON" "push_codes failed"; fi
   prev=$(cli "$tag" "$file" 0)
   if ! decide_preview "$prev"; then
     fail_batch "$tag" "预览 $DECISION：$PLAN_REASON" "$prev"

@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # G1BF 驱动只读自检：不连库、不起容器、不调 CLI，全部桩输出/临时文件。
-# 覆盖：拒绝即 FAILED、正常预览、pages=0 NOOP、空响应、拆小批与 .BJ 排除、tag 大小写、其他拒绝标识、apply 缺 enqueued。
+# 覆盖：拒绝即 FAILED、正常预览、pages=0 NOOP、空响应、拆小批与 .BJ 排除、tag 大小写、其他拒绝标识、apply 缺 enqueued、
+#       落点非 bind mount 时缺清单 FAILED、显式送入容器后行数/首行一致（假 docker，不连真实容器）。
 set -u
+set +e
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
-D="$TMP"
-LOG="$TMP/selftest.log"; RES="$TMP/selftest.tsv"
 export BATCH_SIZE=30
 # shellcheck source=/dev/null
 source "$HERE/g1bf-driver.sh"
+# 驱动 source 会把 D/LOG/RES/BOARD 重置为真实默认值；自测必须在 source 后指回临时目录，避免写真实工作目录。
+D="$TMP"
+LOG="$TMP/selftest.log"; RES="$TMP/selftest.tsv"
 BOARD="$TMP/BOARD.md"; : > "$BOARD"
 
 PASS=0; FAIL=0
@@ -54,7 +57,8 @@ if split_batch "$LIST" 30 C25; then
   else bad "⑤ 拆小批异常 total=$SPLIT_TOTAL chunks=$SPLIT_COUNT tags=${SPLIT_TAGS[*]} sizes=$sizes bj=$bj_ok"; fi
 else bad "⑤ 拆小批返回非零"; fi
 
-# ⑨ 落点断言：切分后每个文件必须存在、行数与分批一致、且位于容器可见的 $D/batches/
+# ⑨ 宿主落点断言：切分后每个文件必须存在、行数与分批一致；这里是宿主 $D/batches/，
+#    容器 /tmp/g1bf 非 bind mount，运行时由 push_codes 显式送入。
 LAND_OK=1; LAND_SIZES=""
 for ((i=0;i<SPLIT_COUNT;i++)); do
   f="$D/batches/${SPLIT_FILES[$i]}"
@@ -65,8 +69,52 @@ for ((i=0;i<SPLIT_COUNT;i++)); do
 done
 LAND_SIZES=$(printf '%s' "$LAND_SIZES" | sed 's/ $//')
 if [[ $LAND_OK -eq 1 && "$LAND_SIZES" == "30 30 30 30 21" ]]; then
-  ok "⑨ 落点断言 total=$SPLIT_TOTAL 文件均在 \$D/batches/ 且行数=$LAND_SIZES"
+  ok "⑨ 宿主落点断言 total=$SPLIT_TOTAL 文件均在 \$D/batches/ 且行数=$LAND_SIZES"
 else bad "⑨ 落点异常 ok=$LAND_OK sizes=$LAND_SIZES"; fi
+
+# ⑩ 显式送入：/tmp/g1bf 非 bind mount；缺清单 push 失败→list_unreadable 仍 FAILED（不 NOOP）；
+#    送入成功后容器内行数与源一致（用假 docker 模拟容器，不连真实容器/库）。
+FAKE_ROOT="$TMP/container"; mkdir -p "$FAKE_ROOT"
+CONTAINER=fake-ingest
+export FAKE_ROOT
+mkdir -p "$TMP/bin"
+cat > "$TMP/bin/docker" <<'DOCKER'
+#!/usr/bin/env bash
+set -u
+case "$1" in
+  cp)
+    src=$2; spec=$3; dest=${spec#*:}
+    mkdir -p "$FAKE_ROOT$(dirname "$dest")" && cp "$src" "$FAKE_ROOT$dest"
+    ;;
+  exec)
+    shift; ctr=$1; shift
+    [ "${1:-}" = sh ] && shift
+    [ "${1:-}" = -c ] && shift
+    cmd=${1:-}
+    cmd=${cmd//\/tmp\/g1bf/$FAKE_ROOT/tmp\/g1bf}
+    sh -c "$cmd"
+    ;;
+  *) exit 0 ;;
+esac
+DOCKER
+chmod +x "$TMP/bin/docker"
+export PATH="$TMP/bin:$PATH"
+push_missing_ok=0
+if ! push_codes "absent.txt"; then push_missing_ok=1; fi
+decide_preview 'daily_bars_multiday_list_unreadable' || true
+if [[ $push_missing_ok -eq 1 && "$DECISION" == "FAILED" ]]; then
+  ok "⑩a 非 bind mount：缺清单 push 失败，list_unreadable 仍 FAILED（未 NOOP）"
+else bad "⑩a 缺清单处置异常 push_missing_ok=$push_missing_ok decision=$DECISION"; fi
+push_ok=0; src_n=0
+if push_codes "${SPLIT_FILES[0]}"; then
+  f="$FAKE_ROOT/tmp/g1bf/${SPLIT_FILES[0]}"
+  n=$(wc -l < "$f" 2>/dev/null || echo 0)
+  src_n=$(wc -l < "$D/batches/${SPLIT_FILES[0]}")
+  [[ "$n" == "$src_n" ]] && push_ok=1
+fi
+if [[ $push_ok -eq 1 ]]; then
+  ok "⑩b 显式送入成功：容器内行数=$src_n 与源一致、首行校验通过"
+else bad "⑩b 显式送入失败"; fi
 
 # ⑥ tag 大小写
 if valid_tag 'G1BF-1209-C25A'; then ok "⑥ 大写 tag 合法"; else bad "⑥ 大写 tag 被拒"; fi
