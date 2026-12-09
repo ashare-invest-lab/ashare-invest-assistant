@@ -4,7 +4,7 @@
 
 选择 S-01 v2 对照、S-04、S-02、W-02 四张既有规则的研究草稿，lifecycle 一律为 draft，全部不可导入。每天 T 日收盘后用≤T 的数据计算候选信号，最早 T+1 执行；不列具体证券，不含收益或历史体检结论。
 
-任务依据：tasks/T-R60.md §目标、§验收（团队任务单，只读）；用户将研究员编号改为 T-R71。就绪度参照 docs/strategies/T-R59/daily_retest_readiness.md §0、§2–§6（T-R59 只读参考工作树，不复制绝对路径，不假定该文件已在当前分支）。本分支现有 S-01 是 v2；参考文档所提 v3 未在本分支，因此只保留 v2 作为对照，不据它晋级，也不从摘要重建 v3。
+任务依据：tasks/T-R60.md §目标、§验收（团队任务单，只读）；用户将研究员编号改为 T-R71。就绪度参照 docs/strategies/T-R69/daily_retest_readiness.md §0、§2–§6（T-R59 只读参考工作树，不复制绝对路径，不假定该文件已在当前分支）。本分支现有 S-01 是 v2；参考文档所提 v3 未在本分支，因此只保留 v2 作为对照，不据它晋级，也不从摘要重建 v3。
 
 本轮是文档收敛，不新增策略机制或可导入版本。按 docs/strategies/_template.md §0.1 使用文字结构，不加正式导入围栏。既有规则有出处也仍需复测；文档检查通过不代表 G1–G7 通过，见 docs/strategies/card_promotion_gates.md §0、§3。
 
@@ -23,7 +23,7 @@
 
 | 候选 | 不入本轮的原因 | 依据（文件 §节） |
 |---|---|---|
-| S-01 v3 | T-R59 将其列为部分可做，但版本不在当前分支；截面池、N_min、rank_pct 和结构止损都不能凭摘要重建 | docs/strategies/T-R59/daily_retest_readiness.md §2、§3 D9（只读参考） |
+| S-01 v3 | T-R59 将其列为部分可做，但版本不在当前分支；截面池、N_min、rank_pct 和结构止损都不能凭摘要重建 | docs/strategies/T-R69/daily_retest_readiness.md §2、§3 D9（只读参考） |
 | T-R16 旧 S-01 | 已被正式卡取代，不能当独立第五张重复计数 | docs/strategies/T-R16/S-01_st_pullback_ma.md §状态更新 |
 | L-04 | 日 K 可算低波动，但原规则还要求行业分散、月度组合与截面池；行业历史不在允许数据中，不删掉这些要求后另造策略 | docs/strategies/T-R16/L-04_lt_low_vol.md §5、§8–10、§23 |
 | W-01 | 净利同比否决要财务 PIT，资金辅助及行业基准也缺；不能去掉否决后冒称原卡就绪 | docs/strategies/cards/sw_ma_trend_pullback.md §规则摘要、§strategy-card（data_needs） |
