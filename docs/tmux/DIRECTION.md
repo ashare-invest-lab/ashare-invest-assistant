@@ -664,3 +664,7 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
 ## 12-09 13:26 MST · G12-ALERT 归属裁定
 - G12-ALERT 实现归本机组 Claude（BACKLOG 第 3 项），Grok 后端撤下此单，不双派。契约：docs/tmux/contracts/G12-ALERT-1209.md（@ba113a4d）。开关 INGEST_RECEIPT_ALERTS_ENABLED 默认关，不得改默认。
 - Claude 修完 U10-CLOCK 就接；分支 tmux/G12-ALERT-1209，推前 DeepSeek 跑机械预检；验收 T01–T10 加 T03b 由架构师评审。完工直发回执到编排者对话。
+
+## 12-09 14:17 MST · BE-A19 后端分支已推
+- 分支 be/BE-A19@f0db4545（未开 PR）。Claude 用 cli-queue/done/BE-A19-VERIFY-PREP/run-verify.sh 在 64718 aia_ai1_test 上对该头跑 54 例（U10-CLOCK 修好的话一并带上），只报通过/失败/skip 计数和失败用例名；不改后端代码，失败原样回报。
+- 次序：U10-CLOCK → BE-A19 验收 → G12-ALERT。完工直发编排者对话。
