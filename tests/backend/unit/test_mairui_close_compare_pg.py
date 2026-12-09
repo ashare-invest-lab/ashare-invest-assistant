@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import Mock, create_autospec
 from uuid import UUID, uuid4
 
 import psycopg
@@ -20,6 +21,8 @@ from tests.backend.unit.test_mairui_close_compare import (
     STAMP,
     cli_args,
     envelope,
+    forbid_guard_calls,
+    forbid_http,
     history_receipt,
     quote,
     registered_card,
@@ -54,6 +57,22 @@ def database(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) ->
     engine = cast(Engine, request.getfixturevalue("isolated_pg"))
     monkeypatch.setenv("DATABASE_URL", engine.url.render_as_string(hide_password=False))
     return engine
+
+
+@pytest.fixture
+def receipt_reads(monkeypatch: pytest.MonkeyPatch) -> tuple[Mock, Mock]:
+    # 会让它失败的错误实现：预检或证据不足的比较提前读取快照回执。
+    first_receipt = create_autospec(cli.first_receipt, spec_set=True, wraps=cli.first_receipt)
+    # 会让它失败的错误实现：预检或证据不足的比较提前读取历史回执。
+    history_volumes = create_autospec(cli.history_volumes, spec_set=True, wraps=cli.history_volumes)
+    monkeypatch.setattr(cli, "first_receipt", first_receipt)
+    monkeypatch.setattr(cli, "history_volumes", history_volumes)
+    return first_receipt, history_volumes
+
+
+def assert_no_receipt_reads(receipt_reads: tuple[Mock, Mock]) -> None:
+    for receipt_read in receipt_reads:
+        receipt_read.assert_not_called()
 
 
 def seed(conn: Connection) -> UUID:
@@ -155,6 +174,7 @@ def log(
 )
 def test_known_limitation(
     database: Engine,
+    receipt_reads: tuple[Mock, Mock],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -168,7 +188,9 @@ def test_known_limitation(
         (receipts / f"{code}.json").write_text(json.dumps(history_receipt(code)))
     card = registered_card(tmp_path / "cards")
     args = [*cli_args(tmp_path), "--card-dir", str(card.parent), "--card-id", "fixture"]
-    assert cli.main(["compare", *args, "--mode", "fetch-once"]) == 20
+    # 会让它失败的错误实现：fetch-once 拒绝前先发 HTTP 请求、连库或评估。
+    with forbid_guard_calls(block_socket=False):
+        assert cli.main(["compare", *args, "--mode", "fetch-once"]) == 20
     with database.begin() as conn:
         intent = seed(conn)
         for code in CODES:
@@ -194,10 +216,14 @@ def test_known_limitation(
         detail = path.with_suffix(".md").read_text()
         assert "## 已知限制（未达标，转 MR01-IMPL2）" in detail
         assert f"- {limitation}：{description}" in detail
+        if command == "precheck":
+            # 会让它失败的错误实现：预检通过后仍读取回执再输出已知限制。
+            assert_no_receipt_reads(receipt_reads)
 
 
 def test_native_cli(
     database: Engine,
+    receipt_reads: tuple[Mock, Mock],
     tmp_path: Path,
     tmp_path_factory: pytest.TempPathFactory,
     capsys: pytest.CaptureFixture[str],
@@ -209,10 +235,16 @@ def test_native_cli(
     histories = tmp_path / "history"
     histories.mkdir()
     args = ["--card-id", "fixture", "--card-dir", str(card.parent), "--receipt-dir", str(receipts)]
+    # 会让它失败的错误实现：非交易日或请求日志不足时仍调用 read_members。
+    read_members = create_autospec(cli.read_members, spec_set=True, wraps=cli.read_members)
+    monkeypatch.setattr(cli, "read_members", read_members)
 
     def check(command: str, expected: int) -> dict[str, Any]:
         output = tmp_path_factory.mktemp("report")
         history = ["--history-receipt-dir", str(histories)] if command == "compare" else []
+        for receipt_read in receipt_reads:
+            receipt_read.reset_mock()
+        read_members.reset_mock()
         assert cli.main([command, *cli_args(output), *args, *history]) == expected
         (directory,) = output.iterdir()
         summary = capsys.readouterr().out
@@ -221,12 +253,24 @@ def test_native_cli(
         report = (directory / f"{command}.json").read_text()
         assert "9999" not in report
         assert "9999" not in (directory / f"{command}.md").read_text()
-        return cast(dict[str, Any], json.loads(report))
+        result = cast(dict[str, Any], json.loads(report))
+        if command == "precheck" or result["reason"] == "precheck_insufficient":
+            # 会让它失败的错误实现：precheck 或预检未通过的 compare 偷偷读取回执。
+            assert_no_receipt_reads(receipt_reads)
+        if result["reason"] in {"not_trading_day", "log_history_insufficient"}:
+            # 会让它失败的错误实现：非交易日或请求日志不足时仍读取证券名册。
+            read_members.assert_not_called()
+        return result
 
-    assert check("precheck", 20)["reason"] == "not_trading_day"
+    # 会让它失败的错误实现：非交易日拒绝前尝试发 HTTP 请求或读取名册和回执。
+    with forbid_http():
+        assert check("precheck", 20)["reason"] == "not_trading_day"
     with database.begin() as conn:
         intent = seed(conn)
-    assert check("precheck", 11)["earliest_requested_at"] is None
+    # 会让它失败的错误实现：没有合格请求日志时仍读取名册或回执。
+    empty = check("precheck", 11)
+    assert empty["reason"] == "log_history_insufficient"
+    assert empty["earliest_requested_at"] is None
     before = STAMP - dt.timedelta(minutes=11)
     tomorrow = dt.datetime.combine(DAY + dt.timedelta(days=1), dt.time(), STAMP.tzinfo)
     with database.begin() as conn:
@@ -243,7 +287,9 @@ def test_native_cli(
         log(conn, intent, CODES[1], licence_id=uuid4())
         log(conn, intent, CODES[1], endpoint_key="other")
         log(conn, intent, CODES[4], status="queued")
+    # 会让它失败的错误实现：compare 预检未通过时仍读取快照回执或历史回执。
     partial = check("compare", 11)
+    assert partial["reason"] == "precheck_insufficient"
     assert partial["earliest_requested_at"] == before.isoformat()
     assert partial["bj_listed"] == 1
     assert partial["qualified_total"] == 2
@@ -324,6 +370,7 @@ def test_native_cli(
     args.extend(["--trade-date", str(DAY - dt.timedelta(days=1))])
     with database.begin() as conn:
         conn.execute(insert(trading_calendar).values(date=DAY - dt.timedelta(days=1), is_open=True))
+    # 会让它失败的错误实现：当日早于最早请求日志时仍读取名册或回执。
     assert check("precheck", 11)["reason"] == "log_history_insufficient"
     registered_card(card.parent)
     args.extend(["--trade-date", str(DAY), "--as-of", STAMP.isoformat()])
@@ -337,7 +384,9 @@ def test_native_cli(
     assert isinstance(refused.value.orig, psycopg.errors.ReadOnlySqlTransaction)
 
 
-def test_first_request_proof_and_reference_content(database: Engine, tmp_path: Path) -> None:
+def test_first_request_proof_and_reference_content(
+    database: Engine, tmp_path: Path, receipt_reads: tuple[Mock, Mock]
+) -> None:
     later = STAMP + dt.timedelta(minutes=5)
     midnight = dt.datetime.combine(DAY + dt.timedelta(days=1), dt.time(), STAMP.tzinfo)
     with database.begin() as conn:
@@ -377,9 +426,13 @@ def test_first_request_proof_and_reference_content(database: Engine, tmp_path: P
     assert report["layers"]["chinext"]["listed"] == 1
     assert report["layers"]["sh_main"]["listed"] == 0
     assert report["layers"]["star"]["qualified"] == 1
+    # 会让它失败的错误实现：核对请求时间和参照内容的预检读取回执。
+    assert_no_receipt_reads(receipt_reads)
 
 
-def test_listing_and_publication_as_of(database: Engine, tmp_path: Path) -> None:
+def test_listing_and_publication_as_of(
+    database: Engine, tmp_path: Path, receipt_reads: tuple[Mock, Mock]
+) -> None:
     future = STAMP + dt.timedelta(days=2)
     card = registered_card(tmp_path / "cards")
     args = ["--card-id", "fixture", "--card-dir", str(card.parent)]
@@ -434,9 +487,13 @@ def test_listing_and_publication_as_of(database: Engine, tmp_path: Path) -> None
                 .values(finished_at=finished, status=status)
             )
         assert precheck(name)["star"]["ref_missing"] == 1
+    # 会让它失败的错误实现：核对上市状态或发布时点的预检读取回执。
+    assert_no_receipt_reads(receipt_reads)
 
 
-def test_pending_dates_and_non_stock_identity(database: Engine, tmp_path: Path) -> None:
+def test_pending_dates_and_non_stock_identity(
+    database: Engine, tmp_path: Path, receipt_reads: tuple[Mock, Mock]
+) -> None:
     with database.begin() as conn:
         intent = seed(conn)
         for code in CODES:
@@ -493,3 +550,5 @@ def test_pending_dates_and_non_stock_identity(database: Engine, tmp_path: Path) 
     comparison, identities, _ = logic.compare(roster, receipt, DAY, HISTORY)
     assert identities == {"ambiguous": 1}
     assert comparison["sh_main"].counts == {"identity_conflict": 1}
+    # 会让它失败的错误实现：核对待定日期或非股票标识的预检读取回执。
+    assert_no_receipt_reads(receipt_reads)

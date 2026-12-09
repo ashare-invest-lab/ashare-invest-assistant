@@ -3,17 +3,23 @@
 # ruff: noqa: S101
 import argparse
 import datetime as dt
+import http.client
 import json
 import os
 import socket
+import urllib.request
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import create_autospec, patch
 from uuid import UUID
 
 import pytest
 
 from app.cli import mairui_close_compare as cli
 from app.cli.__main__ import main as dispatch
+from app.db.engine import engine_for as original_engine_for
 from app.marketdata import close_comparison as logic
 from app.marketdata.daily_finality import BEIJING
 
@@ -21,6 +27,61 @@ DAY = dt.date(2026, 12, 8)
 LICENCE = UUID(int=1)
 STAMP = dt.datetime.combine(DAY, dt.time(17, 10), BEIJING)
 CODES = ("999991.SH", "999992.SZ", "999993.SZ", "999994.SH", "999995.BJ")
+
+
+@contextmanager
+def forbid_http() -> Iterator[None]:
+    # 会让它失败的错误实现：离线路径调用 HTTPConnection.connect 建连。
+    http_connect = patch.object(
+        http.client.HTTPConnection,
+        "connect",
+        autospec=True,
+        side_effect=AssertionError("unexpected HTTP connection"),
+    )
+    # 会让它失败的错误实现：离线路径通过 urllib.urlopen 先发请求。
+    urlopen = create_autospec(
+        urllib.request.urlopen, spec_set=True, side_effect=AssertionError("unexpected URL request")
+    )
+    with http_connect as connect, patch.object(urllib.request, "urlopen", urlopen):
+        yield
+        connect.assert_not_called()
+        urlopen.assert_not_called()
+
+
+@contextmanager
+def forbid_guard_calls(*, block_socket: bool = True) -> Iterator[None]:
+    with pytest.MonkeyPatch.context() as scoped, forbid_http(), ExitStack() as network:
+        if block_socket:
+            scoped.setenv("DATABASE_URL", "fixture")
+            # 会让它失败的错误实现：守卫拒绝前尝试打开原始套接字。
+            socket_connect = network.enter_context(
+                patch.object(
+                    socket.socket,
+                    "connect",
+                    autospec=True,
+                    side_effect=AssertionError("unexpected socket connection"),
+                )
+            )
+        # 会让它失败的错误实现：守卫拒绝前吞错试连一次库。
+        engine_for = create_autospec(original_engine_for, spec_set=True, side_effect=AssertionError)
+        # 会让它失败的错误实现：守卫拒绝前调用 _evaluate 再丢弃结果。
+        evaluate = create_autospec(cli._evaluate, spec_set=True, side_effect=AssertionError)
+        # 会让它失败的错误实现：守卫拒绝前调用 run 再丢弃结果。
+        run = create_autospec(cli.run, spec_set=True, side_effect=AssertionError)
+        scoped.setattr(cli, "engine_for", engine_for)
+        scoped.setattr(cli, "_evaluate", evaluate)
+        scoped.setattr(cli, "run", run)
+        yield
+        engine_for.assert_not_called()
+        evaluate.assert_not_called()
+        run.assert_not_called()
+        if block_socket:
+            socket_connect.assert_not_called()
+
+
+@pytest.fixture
+def forbidden_calls() -> Callable[[], AbstractContextManager[None]]:
+    return forbid_guard_calls
 
 
 @pytest.mark.parametrize(
@@ -211,15 +272,14 @@ def test_duplicate_priority_and_exclusions() -> None:
 
 
 def test_fetch_disabled_before_any_connection(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    forbidden_calls: Callable[[], AbstractContextManager[None]],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    def deny(*args: object) -> None:
-        pytest.fail("unexpected network connection")
-
-    monkeypatch.setattr(socket.socket, "connect", deny)
-    monkeypatch.setattr(cli, "engine_for", deny)
     args = ["compare", "--mode", "fetch-once", *cli_args(tmp_path)]
-    assert dispatch(["mairui-close-compare", *args]) == 20
+    # 会让它失败的错误实现：fetch-once 被拒绝前先试连库或发一次 urllib 请求。
+    with forbidden_calls():
+        assert dispatch(["mairui-close-compare", *args]) == 20
     assert capsys.readouterr().out.strip().splitlines() == [
         "compare earliest_requested_at=- exit=20 reason=fetch_once_disabled"
     ]
@@ -285,9 +345,17 @@ def cli_args(directory: Path, as_of: dt.datetime = STAMP) -> list[str]:
         ),
     ],
 )
-def test_guards(tmp_path: Path, extra: list[str], reason: str) -> None:
+def test_guards(
+    forbidden_calls: Callable[[], AbstractContextManager[None]],
+    tmp_path: Path,
+    extra: list[str],
+    reason: str,
+) -> None:
     card = registered_card(tmp_path / "cards")
-    assert cli.main(["precheck", *cli_args(tmp_path), "--card-dir", str(card.parent), *extra]) == 20
+    # 会让它失败的错误实现：参数或执行卡守卫拒绝前吞错试连一次库再返回 20。
+    with forbidden_calls():
+        args = ["precheck", *cli_args(tmp_path), "--card-dir", str(card.parent), *extra]
+        assert cli.main(args) == 20
     report = next(tmp_path.glob("*/precheck.json"))
     assert json.loads(report.read_text())["reason"] == reason
     assert report.parent.name.startswith("precheck-invalid-card-")
@@ -298,7 +366,12 @@ def test_guards(tmp_path: Path, extra: list[str], reason: str) -> None:
     [(64, None, 11), (64, "0.980", 11), (64, "0.95", 20), (65, None, 20)],
 )
 def test_registered_threshold_and_max_id(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, length: int, flag: str | None, status: int
+    forbidden_calls: Callable[[], AbstractContextManager[None]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    length: int,
+    flag: str | None,
+    status: int,
 ) -> None:
     card_id = "x" * length
     card = registered_card(tmp_path / "cards", card_id=card_id, min_ref_coverage=0.98)
@@ -309,10 +382,15 @@ def test_registered_threshold_and_max_id(
         assert checked.minimum == Decimal("0.98")
         return cli.Report(0, "precheck_passed")
 
-    monkeypatch.setattr(cli, "_evaluate", observe)
+    if status != 20:
+        monkeypatch.setattr(
+            cli, "_evaluate", create_autospec(cli._evaluate, spec_set=True, side_effect=observe)
+        )
     if flag is not None:
         args.extend(["--min-ref-coverage", flag])
-    assert cli.main(["precheck", *cli_args(tmp_path), *args]) == status
+    # 会让它失败的错误实现：阈值不符或卡号超长时仍调用 _evaluate 再返回 20。
+    with forbidden_calls() if status == 20 else nullcontext():
+        assert cli.main(["precheck", *cli_args(tmp_path), *args]) == status
     report = json.loads(next(tmp_path.glob("*/precheck.json")).read_text())
     if status == 20:
         assert report["reason"] == "card_unmatched"
@@ -326,10 +404,15 @@ def test_registered_threshold_and_max_id(
     [("--trade-date", "--trade-date"), ("--min-ref-total", "未知参数")],
 )
 def test_rejected_arguments(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], option: str, label: str
+    forbidden_calls: Callable[[], AbstractContextManager[None]],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    option: str,
+    label: str,
 ) -> None:
     value = "4" if option == "--min-ref-total" else CODES[0]
-    with pytest.raises(SystemExit) as exc:
+    # 会让它失败的错误实现：解析非法参数时先初始化数据库或启动评估再退出 2。
+    with forbidden_calls(), pytest.raises(SystemExit) as exc:
         cli.main(["precheck", *cli_args(tmp_path), option, value])
     assert exc.value.code == 2
     assert capsys.readouterr().err == f"参数错误：{label}\n"
@@ -395,28 +478,37 @@ def test_receipts_keep_one_complete_batch(tmp_path: Path) -> None:
 
 
 def test_database_error_is_redacted(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    forbidden_calls: Callable[[], AbstractContextManager[None]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     def unavailable(*args: object) -> None:
         raise RuntimeError("synthetic diagnostic for 999991")
 
     monkeypatch.setenv("DATABASE_URL", "fixture")
-    monkeypatch.setattr(cli, "engine_for", unavailable)
     card = registered_card(tmp_path / "cards")
     args = ["precheck", *cli_args(tmp_path), "--card-dir", str(card.parent), "--card-id", "fixture"]
-    assert cli.main(args) == 30
+    with monkeypatch.context() as scoped:
+        scoped.setattr(cli, "engine_for", unavailable)
+        assert cli.main(args) == 30
     assert "9999" not in capsys.readouterr().out
     folder = tmp_path / "precheck-fixture-2026-12-08-20261208T091000000000Z"
     first = {p.name: p.read_bytes() for p in folder.iterdir()}
     assert first.keys() == {"precheck.md", "precheck.json"}
     assert all(b"9999" not in content for content in first.values())
-    monkeypatch.setattr(cli, "run", lambda _: pytest.fail("duplicate invocation"))
-    assert cli.main(args) == 20
+    # 会让它失败的错误实现：发现输出已存在后仍调用 run 或试连库再返回 20。
+    with forbidden_calls():
+        assert cli.main(args) == 20
     assert "reason=output_exists" in capsys.readouterr().out
     assert first == {p.name: p.read_bytes() for p in folder.iterdir()}
 
 
-def test_partial_report_can_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_partial_report_can_retry(
+    forbidden_calls: Callable[[], AbstractContextManager[None]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     def fail_summary(source: Path, target: Path) -> None:
         if target.suffix == ".json":
             raise OSError
@@ -424,11 +516,14 @@ def test_partial_report_can_retry(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.delenv("AIA_MAIRUI_CARD_DIR", raising=False)
     args = ["precheck", *cli_args(tmp_path)]
-    with monkeypatch.context() as scoped:
+    # 会让它失败的错误实现：卡目录缺失时仍试连库，再在回滚后重试。
+    with forbidden_calls(), monkeypatch.context() as scoped:
         scoped.setattr(os, "replace", fail_summary)
         assert cli.main(args) == 30
     assert not list(tmp_path.iterdir())
-    assert cli.main(args) == 20
+    # 会让它失败的错误实现：重试发现卡目录缺失后仍试连库再返回 20。
+    with forbidden_calls():
+        assert cli.main(args) == 20
     assert (
         json.loads(next(tmp_path.glob("*/precheck.json")).read_text())["reason"]
         == "card_registry_missing"
@@ -470,7 +565,12 @@ def test_identity_conflict_cannot_be_hidden_by_an_extra_matching_row() -> None:
         "malformed",
     ],
 )
-def test_registry_guards(tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_registry_guards(
+    forbidden_calls: Callable[[], AbstractContextManager[None]],
+    tmp_path: Path,
+    case: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     card = registered_card(tmp_path / "registry")
     monkeypatch.delenv("AIA_MAIRUI_CARD_DIR", raising=False)
     if case != "missing":
@@ -499,7 +599,9 @@ def test_registry_guards(tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPa
             card.symlink_to(other)
         elif case == "directory":
             card.mkdir()
-    assert cli.main(["precheck", *cli_args(tmp_path), "--card-id", "fixture"]) == 20
+    # 会让它失败的错误实现：卡目录缺失或卡校验失败时仍试连库再返回 20。
+    with forbidden_calls():
+        assert cli.main(["precheck", *cli_args(tmp_path), "--card-id", "fixture"]) == 20
     report = next(tmp_path.glob("*/precheck.json")).read_text()
     assert json.loads(report)["reason"] == (
         "card_registry_missing" if case == "missing" else "card_unmatched"
@@ -512,10 +614,23 @@ def test_compare_requires_history_directory(
 ) -> None:
     card = registered_card(tmp_path / "registry")
     monkeypatch.setenv("AIA_MAIRUI_CARD_DIR", str(card.parent))
+    monkeypatch.setenv("DATABASE_URL", "fixture")
+    # 会让它失败的错误实现：缺历史回执目录时仍试连库、读快照回执或读历史回执再返回 11。
+    engine_for = create_autospec(original_engine_for, spec_set=True, side_effect=AssertionError)
+    first_receipt = create_autospec(cli.first_receipt, spec_set=True, side_effect=AssertionError)
+    history_volumes = create_autospec(
+        cli.history_volumes, spec_set=True, side_effect=AssertionError
+    )
+    monkeypatch.setattr(cli, "engine_for", engine_for)
+    monkeypatch.setattr(cli, "first_receipt", first_receipt)
+    monkeypatch.setattr(cli, "history_volumes", history_volumes)
     assert cli.main(["compare", *cli_args(tmp_path), "--card-id", "fixture"]) == 11
     report = json.loads(next(tmp_path.glob("*/compare.json")).read_text())
     assert report["reason"] == report["verdict_before_limitations"] == "history_evidence_missing"
     assert [item["id"] for item in report["known_limitations"]] == ["B1", "B2", "B4"]
+    engine_for.assert_not_called()
+    first_receipt.assert_not_called()
+    history_volumes.assert_not_called()
 
 
 def test_history_selection(tmp_path: Path) -> None:
