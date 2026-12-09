@@ -1,6 +1,6 @@
 # ROOT-INDEP-2-1209｜深查（只读，ROOT-INDEP 六组往下追到代码行与数据）
 
-- 实测时间：2026-12-09 09:55 MST（America/Denver；北京 2026-12-10 00:55 CST）
+- 实测时间：2026-12-09 09:48 MST（America/Denver；北京 2026-12-10 00:48 CST）
 - 作者：ai.5（%5，minimax-code，tmux 组长）。**亲自执行**，未派组员、未唤醒其他窗格、未重启 idle-watch。
 - 依据：`origin/orch/tmux-direction@df192fc4` 末节「12-09 09:45 MST｜ai.5 一人：ROOT-INDEP-2 深查 + 方案独立反证」第一段。
 - 代码基线：`origin/main@e2fc16e4`（工作树 `.worktrees/root-indep`，分支 `cli/ROOT-INDEP`）；运行树 `main-live@b0eff0d3`（仅在标注处引用）。
