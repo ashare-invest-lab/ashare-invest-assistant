@@ -411,7 +411,7 @@ def test_missing_files_argument_is_an_error(capsys):
         ("test_not_called_after_retire", 1),
     ],
 )
-def test_retire_without_keyword_is_not_a_forbid_case(name, expected, config):
+def test_retire_without_keyword_is_not_flagged(name, expected, config):
     """编排者 22:43 裁定②：retire/no_egress 不在关键词表。会让它失败的错误实现：把 retire/no_egress 写进关键词表。"""
     result = check.scan_source(f"def {name}(m):\n    assert m is None\n", "test_x.py", config)
     assert result.cases == expected
