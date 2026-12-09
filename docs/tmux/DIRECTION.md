@@ -710,3 +710,12 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
 - 本机组续做：G1BF-B0-RERUN（输出推 Git，编排者判读）；G1BF-COUNT-SQL（Claude 复核）；G12-ALERT（先普通 merge origin/main@224faf3f，重跑守护用例和 PRECHECK，再推送）。
 - 待接（Grok 成员会把 WIP 推到各自分支，编排者核实后再写进本文件派单）：BE-A19-FIX2（#916）、G8-BE-A18（#919）、#908 测试复审、G8-FE。
 - 红线不变：不删数据、不花钱、不对外发送、不启用策略、不自验、只做普通 merge。
+
+## G1BF-B0-RULING-1209（12-09 16:33 MST，编排者判读 pane/G1BF-B0-RERUN-1209.out.full.txt@41d4dc6c）
+- 判读：5 行分 3 类。
+  ① 000731.SZ 12-08、600381.SH 12-09：网络结果不明（uncertain_network_result，outbox failed），并非源端无数据，可以补采。
+  ② 688347.SH 12-08：HTTP 200 但响应为空（empty_response），停牌计数为 0，原因未知。
+  ③ 688981.SH 12-08/12-09：K 码，本轮不补（沿用 12-09 裁定）。
+- 派单 G1BF-RETRY3-1209：用 cli/G1BF-DRIVER-FIX-1209@4ded5a09 的驱动，只对 ①② 共 3 个「代码×日」补采一次（授权：用户 12-01 t1120 全市场补全）。限额、共用出口不变，不碰其他代码，不删、不改已有行。
+- 验收：重跑 docs 中的四计数 SQL（tmux/G1BF-COUNT-SQL-1209@41330e7c），预期 12-08 只剩 688981（如 688347 仍返回空，再加 1 行，记为「源端空」），12-09 只剩 688981。原样输出推 pane/，BOARD 回一行；688347 若连续两次返回空，记为源端缺口，不再重试。
+- 附记（留待 Grok 回归后由架构处理）：B0-7 的 no_reservation_evidence 12-08 有 421 条、12-09 有 322 条，ledger_invalid_unverified 分别 1 条、2 条，本轮不处理。
