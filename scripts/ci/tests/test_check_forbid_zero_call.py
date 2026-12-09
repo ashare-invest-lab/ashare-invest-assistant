@@ -72,15 +72,16 @@ def test_invalid_fixtures_report_exact_location(filename, case, reason, capsys):
     ]
 
 
-def test_untouched_case_is_ignored(diff_repo, capsys):
-    """会让它失败的错误实现：检查改动文件中的全部用例。"""
+def test_untouched_case_in_modified_file_is_reported(diff_repo, capsys):
+    """会让它失败的错误实现：只检查与差异新增行相交的用例。"""
     repo, base = diff_repo
     write(repo, "tests/test_example.py", INVALID + "\nVALUE = True\n")
     commit_all(repo)
-    assert _diff(repo, base) == 0
-    assert capsys.readouterr().out == (
-        "GATE-11｜pass｜扫描文件 1、禁止类用例 0、违规 0、已豁免 0\n"
-    )
+    assert _diff(repo, base) == 1
+    assert capsys.readouterr().out.splitlines() == [
+        "tests/test_example.py:1 test_forbid_existing｜缺零调用断言",
+        "GATE-11｜fail｜扫描文件 1、禁止类用例 1、违规 1、已豁免 0",
+    ]
 
 
 def test_changed_case_is_reported(diff_repo, capsys):
@@ -254,24 +255,31 @@ def test_whole_changed_file_can_be_selected(diff_repo, capsys):
     )
 
 
-def test_pure_deletion_does_not_select_case(diff_repo, capsys):
-    """会让它失败的错误实现：将 +行号,0 的删除区间当成新增一行。"""
+@pytest.mark.parametrize(
+    ("prefix", "suffix"),
+    [
+        ("", "    upstream.assert_not_called()\n"),
+        ("# gate11: allow 理由=虚构用例已人工复核\n", ""),
+    ],
+    ids=["删除断言", "删除独立豁免"],
+)
+def test_deleting_only_guard_line_is_reported(diff_repo, prefix, suffix, capsys):
+    """会让它失败的错误实现：纯删除没有新增行就跳过用例。"""
     repo, _ = diff_repo
     path = "tests/test_example.py"
-    write(
-        repo,
-        path,
-        "def test_forbid_existing():\n    value = 0\n    assert value == 1\n",
-    )
+    write(repo, path, prefix + INVALID + suffix)
     base = commit_all(repo)
-    write(repo, path, "def test_forbid_existing():\n    assert value == 1\n")
+    write(repo, path, INVALID)
     commit_all(repo)
-    assert _diff(repo, base) == 0
-    assert "扫描文件 1、禁止类用例 0" in capsys.readouterr().out
+    assert _diff(repo, base) == 1
+    assert capsys.readouterr().out.splitlines() == [
+        f"{path}:1 test_forbid_existing｜缺零调用断言",
+        "GATE-11｜fail｜扫描文件 1、禁止类用例 1、违规 1、已豁免 0",
+    ]
 
 
 def test_decorator_changes_select_async_method(diff_repo, capsys):
-    """会让它失败的错误实现：只从 def 开始计算函数范围，漏掉装饰器的起始括号。"""
+    """会让它失败的错误实现：重新按新增行筛选用例且不计装饰器行。"""
     repo, _ = diff_repo
     path = "tests/test_example.py"
     source = (
@@ -370,6 +378,89 @@ def test_waiver_positions(source, config):
     assert result.violations == []
 
 
+@pytest.mark.parametrize(
+    ("source", "location", "reason"),
+    [
+        (
+            (
+                "def test_forbid_with_alias(): {marker}\n"
+                "    anc = upstream.assert_not_called\n"
+                "    anc()\n"
+            ),
+            "1 test_forbid_with_alias",
+            "别名实际调用了零调用断言",
+        ),
+        (
+            (
+                "@decorator {marker}\n"
+                "def test_forbidden_symbol_list_contains_code():\n"
+                "    assert '示例' in forbidden_symbols\n"
+            ),
+            "2 test_forbidden_symbol_list_contains_code",
+            "只验证禁用符号集合",
+        ),
+        (
+            (
+                "def test_smoke():\n"
+                "    {marker}\n"
+                "    def test_forbid_helper():\n"
+                "        return True\n"
+                "    assert test_forbid_helper()\n"
+            ),
+            "3 test_forbid_helper",
+            "嵌套函数仅供普通用例调用",
+        ),
+    ],
+    ids=["别名", "子串", "嵌套"],
+)
+@pytest.mark.parametrize(
+    ("marker", "violation"),
+    [
+        ("", "缺零调用断言"),
+        ("# gate11: allow 理由={reason}", None),
+        ("# gate11: allow 理由=   ", "豁免理由为空"),
+    ],
+    ids=["无豁免", "理由有效", "理由为空"],
+)
+def test_spurious_match_requires_explicit_reason(
+    source, location, reason, marker, violation, config
+):
+    """会让它失败的错误实现：默认放行误报、漏认目标函数的豁免或接受空理由。"""
+    result = check.scan_source(
+        source.format(marker=marker.format(reason=reason)), "test_example.py", config
+    )
+    assert result.cases == 1
+    assert result.waived == int(violation is None)
+    assert result.violations == (
+        [f"test_example.py:{location}｜{violation}"] if violation else []
+    )
+
+
+def test_previous_inline_waiver_is_local(config):
+    """会让它失败的错误实现：把前一个用例行尾的豁免也算给紧随其后的用例。"""
+    source = (
+        "def test_forbid_first(): pass  # gate11: allow 理由=仅豁免首个用例\n" + INVALID
+    )
+    result = check.scan_source(source, "test_example.py", config)
+    assert result.cases == 2
+    assert result.waived == 1
+    assert result.violations == ["test_example.py:2 test_forbid_existing｜缺零调用断言"]
+
+
+def test_nested_leading_waiver_is_local(config):
+    """会让它失败的错误实现：把嵌套函数的前置豁免也算给外层用例。"""
+    source = (
+        "def test_forbid_outer():\n"
+        "    # gate11: allow 理由=只豁免嵌套函数\n"
+        "    def test_forbid_inner():\n"
+        "        pass\n"
+    )
+    result = check.scan_source(source, "test_example.py", config)
+    assert result.cases == 2
+    assert result.waived == 1
+    assert result.violations == ["test_example.py:1 test_forbid_outer｜缺零调用断言"]
+
+
 def test_late_waiver_has_no_effect(config):
     """会让它失败的错误实现：接受函数体第一条语句之后的豁免注释。"""
     result = _scan_case("pass\n# gate11: allow 理由=过晚的豁免\n", config)
@@ -413,6 +504,8 @@ def test_missing_files_argument_is_an_error(capsys):
 )
 def test_retire_without_keyword_is_not_flagged(name, expected, config):
     """编排者 22:43 裁定②：retire/no_egress 不在关键词表。会让它失败的错误实现：把 retire/no_egress 写进关键词表。"""
-    result = check.scan_source(f"def {name}(m):\n    assert m is None\n", "test_x.py", config)
+    result = check.scan_source(
+        f"def {name}(m):\n    assert m is None\n", "test_x.py", config
+    )
     assert result.cases == expected
     assert len(result.violations) == expected

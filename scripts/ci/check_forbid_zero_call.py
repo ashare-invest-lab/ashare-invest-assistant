@@ -3,10 +3,14 @@
 
 用法：python3 scripts/ci/check_forbid_zero_call.py [--base REF] [--head REF]
       [--repo DIR] [--config FILE] [--files F ...] [--all-in-files]
-默认检查 origin/main...HEAD 中与新增行相交的用例，从 HEAD 读取源码。
---all-in-files 扫描差异选中的文件内全部用例。
+默认对 origin/main...HEAD 中新增或修改的测试文件全文扫描，从 HEAD 读取源码。
+只删除行或只改动用例之外的行，也会检查该文件中未改动的用例。
+--all-in-files 为兼容旧命令保留，行为与默认相同。
 --files 直接扫描指定文件，路径相对于 --repo（默认为当前目录），允许指定夹具。
 --config 默认为脚本同目录的 forbid_zero_call.json。
+别名、关键词子串和嵌套函数引起的误报可用行内豁免：# gate11: allow 理由=具体原因。
+将注释放在目标函数的 def 行、装饰器行，或紧贴 def 上方的同缩进独立行。
+豁免理由去掉首尾空白后必须非空，豁免仅用于所属函数。
 waiver_marker 是正则，第一捕获组为豁免理由。
 """
 
@@ -37,7 +41,6 @@ LIST_FIELDS = (
 )
 REGEX_FIELDS = ("subject_regex", "helper_call_regex", "waiver_marker")
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
-HUNK = re.compile(rb"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 UNITTEST_COMPARISONS = {
     "assertEqual": (ast.Eq, "first", "second"),
     "assertEquals": (ast.Eq, "first", "second"),
@@ -211,18 +214,18 @@ def _has_zero_assertion(body: list[ast.stmt], cfg: dict) -> bool:
 
 def _source_comments(
     source: str, waiver_marker: str
-) -> tuple[dict[int, str], dict[int, tuple[int, int]]]:
+) -> tuple[dict[int, tuple[int, str]], dict[int, tuple[int, int]]]:
     """记录豁免注释和装饰器的完整行范围，包括外层括号。"""
     waivers = {}
     decorators = {}
     decorator_start = None
     at_line_start = True
     for token in tokenize.generate_tokens(io.StringIO(source).readline):
-        kind, value, (line, _), _, _ = token
+        kind, value, (line, column), _, _ = token
         if kind == tokenize.COMMENT:
             match = re.match(waiver_marker, value)
             if match:
-                waivers[line] = (match.group(1) or "").strip()
+                waivers[line] = (column, (match.group(1) or "").strip())
         elif kind == tokenize.NEWLINE:
             if decorator_start is not None:
                 for decorator_line in range(decorator_start, line + 1):
@@ -240,9 +243,8 @@ def scan_source(
     source: str | bytes,
     path: str | Path,
     cfg: dict,
-    changed_ranges: list[tuple[int, int]] | None = None,
 ) -> ScanResult:
-    """扫描源码，changed_ranges 为首尾均包含的新行区间，None 表示全文件。"""
+    """扫描整个测试文件。"""
     result = ScanResult()
     display_path = str(path).replace("\r", r"\r").replace("\n", r"\n")
     try:
@@ -263,6 +265,15 @@ def scan_source(
         (node for node in ast.walk(tree) if isinstance(node, FUNCTIONS)),
         key=lambda node: node.lineno,
     )
+    lines = source.split("\n")
+    # 同缩进的独立前置注释只归紧随其后的函数，避免串到相邻用例或外层函数。
+    leading_waivers = {
+        func.lineno - 1
+        for func in functions
+        if func.lineno - 1 in waivers
+        and waivers[func.lineno - 1][0] == func.col_offset
+        and not lines[func.lineno - 2][: func.col_offset].strip()
+    }
     for func in functions:
         name = func.name.lower()
         if not name.startswith(prefixes) or not any(
@@ -272,11 +283,6 @@ def scan_source(
         decorator_ranges = [
             decorators[decorator.lineno] for decorator in func.decorator_list
         ]
-        start = decorator_ranges[0][0] if decorator_ranges else func.lineno
-        if changed_ranges is not None and not any(
-            start <= last and first <= func.end_lineno for first, last in changed_ranges
-        ):
-            continue
         result.cases += 1
         first_statement = func.body[0]
         first_body_line = first_statement.lineno
@@ -287,13 +293,16 @@ def scan_source(
             first_body_line = decorators[first_statement.decorator_list[0].lineno][0]
         waiver_ranges = [
             *decorator_ranges,
-            (func.lineno - 1, max(func.lineno, first_body_line - 1)),
+            (func.lineno, max(func.lineno, first_body_line - 1)),
         ]
         reasons = [
             reason
-            for line, reason in waivers.items()
-            if any(first <= line <= last for first, last in waiver_ranges)
+            for line, (_, reason) in waivers.items()
+            if line not in leading_waivers
+            and any(first <= line <= last for first, last in waiver_ranges)
         ]
+        if func.lineno - 1 in leading_waivers:
+            reasons.append(waivers[func.lineno - 1][1])
         location = f"{display_path}:{func.lineno} {func.name}｜"
         if "" in reasons:
             result.violations.append(location + "豁免理由为空")
@@ -315,17 +324,6 @@ def _git(repo: Path, purpose: str, *args: str) -> bytes:
     except (OSError, subprocess.CalledProcessError):
         raise ValueError(f"Git 无法{purpose}") from None
     return completed.stdout
-
-
-def _changed_ranges(diff: bytes) -> list[tuple[int, int]]:
-    ranges = []
-    for line in diff.split(b"\n"):
-        match = HUNK.match(line)
-        if match:
-            start, count = (int(match[1]), int(match[2] or b"1"))
-            if count:
-                ranges.append((start, start + count - 1))
-    return ranges
 
 
 def _git_sources(args: argparse.Namespace, cfg: dict):
@@ -366,21 +364,7 @@ def _git_sources(args: argparse.Namespace, cfg: dict):
             continue
         if not any(fnmatchcase(relative.name, glob) for glob in cfg["test_file_globs"]):
             continue
-        ranges = None
-        if not args.all_in_files:
-            patch = _git(
-                repo,
-                f"读取 {path} 的差异",
-                *diff,
-                "-U0",
-                "--inter-hunk-context=0",
-                "--no-color",
-                "--text",
-                "--",
-                path,
-            )
-            ranges = _changed_ranges(patch)
-        yield path, _git(repo, f"从 head 读取 {path}", "show", f"{head}:{path}"), ranges
+        yield path, _git(repo, f"从 head 读取 {path}", "show", f"{head}:{path}")
 
 
 def _worktree_sources(repo: Path, files: list[Path]):
@@ -391,7 +375,7 @@ def _worktree_sources(repo: Path, files: list[Path]):
             source = path.read_bytes()
         except OSError:
             raise ValueError(f"无法读取文件 {relative}") from None
-        yield relative, source, None
+        yield relative, source
 
 
 class _Parser(argparse.ArgumentParser):
@@ -423,8 +407,8 @@ def main(argv: list[str] | None = None) -> int:
             if args.files
             else _git_sources(args, cfg)
         )
-        for path, source, ranges in sources:
-            result = scan_source(source, path, cfg, ranges)
+        for path, source in sources:
+            result = scan_source(source, path, cfg)
             scanned += 1
             total.cases += result.cases
             total.waived += result.waived
