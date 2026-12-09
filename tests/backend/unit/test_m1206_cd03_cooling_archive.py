@@ -1987,7 +1987,7 @@ def test_archive_releases_cooling_expired_after_admission(batch):
     )
     assert saved.seq_no == 1 and saved.executability == expected
     assert signal.state == reason.status == "released"
-    assert reason.release_evidence["scheduled_at"] == until.isoformat()
+    assert dt.datetime.fromisoformat(reason.release_evidence["scheduled_at"]) == until
     assert (
         batch.world.client(batch.owner)
         .get(f"/api/v1/candidate-signals/{sid}")
