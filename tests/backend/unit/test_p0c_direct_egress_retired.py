@@ -434,30 +434,53 @@ def test_tb86_default_entry_and_execute_are_retired_before_credentials(
     probe = importlib.import_module("probes.tb86_history")
 
     class ForbiddenEnvironment(dict):
-        def get(self, _key: str, _default: object = None) -> object:
-            if _key == "MAIRUI_LICENCE":
-                raise AssertionError("retired T-B86 read a credential")
-            return super().get(_key, _default)
+        licence_reads = 0
 
-    monkeypatch.setattr(probe.os, "environ", ForbiddenEnvironment())
+        def _guard_credential(self, key: object) -> None:
+            if key == "MAIRUI_LICENCE":
+                self.licence_reads += 1
+                raise AssertionError("retired T-B86 read a credential")
+
+        def get(self, key: str, default: object = None) -> object:
+            self._guard_credential(key)
+            return super().get(key, default)
+
+        def __getitem__(self, key: str) -> object:
+            self._guard_credential(key)
+            return super().__getitem__(key)
+
+        def __contains__(self, key: object) -> bool:
+            self._guard_credential(key)
+            return super().__contains__(key)
+
+    environ = ForbiddenEnvironment()
+    monkeypatch.setattr(probe.os, "environ", environ)
     original_execute = probe.execute
-    monkeypatch.setattr(probe, "execute", _must_not_run)
+    execute_stub = Mock(side_effect=AssertionError("retired T-B86 called execute"))
+    monkeypatch.setattr(probe, "execute", execute_stub)
     counter = tmp_path / "counter"
     secret = tmp_path / "credential"
     args = ["--counter", str(counter), "--secret-path", str(secret)]
 
     assert probe.main(["--execute-authorized-history", *args]) == 2
+    # 防止该分支误调 execute，捕获异常后仍返回 2。
+    execute_stub.assert_not_called()
     assert json.loads(capsys.readouterr().out)["outcome"] == "retired_use_formal_ingest"
     monkeypatch.setattr(probe, "execute", original_execute)
+    conn_stub = Mock(side_effect=AssertionError("retired T-B86 called SingleConnection"))
     with monkeypatch.context() as wrapped:
-        wrapped.setattr(probe, "SingleConnection", _must_not_run)
+        wrapped.setattr(probe, "SingleConnection", conn_stub)
         result = original_execute(
             counter=counter, stop=tmp_path / "STOP", secret_path=secret, root=tmp_path
         )
     assert result["outcome"] == "retired_use_formal_ingest"
+    # 防止 execute 误调 SingleConnection 后吞掉异常。
+    conn_stub.assert_not_called()
     with pytest.raises(probe.HaltError, match="retired_use_formal_ingest"):
         probe.SingleConnection()
     assert list(tmp_path.iterdir()) == []
+    # 防止读取 MAIRUI_LICENCE 后吞掉异常。
+    assert environ.licence_reads == 0
 
 
 @WINDOWS_TB86
