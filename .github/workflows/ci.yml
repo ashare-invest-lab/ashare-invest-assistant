@@ -831,7 +831,15 @@ jobs:
         if: ${{ github.event_name == 'pull_request' }}
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: python3 scripts/ci/check_forbid_zero_call.py --base "$BASE_SHA" --head HEAD
+        run: |
+          set -euo pipefail
+          # pull_request 检出的是 GitHub 生成的合并提交（HEAD^1=当前 base 分支，HEAD^2=PR 头）。
+          # event.pull_request.base.sha 可能落后于当前 base，用它会把 base 分支上别人的改动算进本 PR（全文扫描后会误红）。
+          base="$BASE_SHA"
+          if git rev-parse -q --verify 'HEAD^2' >/dev/null; then
+            base=$(git rev-parse 'HEAD^1')
+          fi
+          python3 scripts/ci/check_forbid_zero_call.py --base "$base" --head HEAD
 
   # 网关上限一致性（T-O03）：nginx client_max_body_size = config/imports.yaml max_request_bytes
   # > max_file_bytes × max_files_per_upload，且 = 413 信封 max_bytes。imports.yaml 不存在时明确失败。
