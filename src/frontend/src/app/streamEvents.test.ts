@@ -320,9 +320,21 @@ describe('T-M1206-835-F4 SSE 十进制项校验', () => {
     it.each([
       { scenario: '缺字段', value: undefined }, // JSON 序列化时省略该字段。
       { scenario: 'JSON 数字', value: 0 },
-      // 价必须是十进制字符串；幅额的合法 JSON null 见下一例（合 #859 时保留 B5 可空）。
-      ...(field === 'price' ? [{ scenario: 'JSON null', value: null }] : []),
     ])('收到 $scenario 时三处缓存均保留原报价', ({ value }) => expectRejectedField(value));
+
+    it('收到 JSON null 时三处缓存清空该字段并更新其余字段和时点', () => {
+      const client = new QueryClient();
+      seedQuoteCaches(client, [earlier]);
+      const expected = { price: earlier.price, change_pct: '-1.25', amount: '6789.50', t: earlier.t, [field]: null };
+
+      applyQuoteFrame(client, [{ ...earlier, ...expected }]);
+
+      for (const quote of cachedQuotes(client, 0, earlier.security_code)) {
+        expect.soft(quote).toMatchObject(expected);
+        expect.soft(quote).toHaveProperty(field);
+        expect.soft(quote?.[field]).toBeNull();
+      }
+    });
     if (field !== 'price') {
       it('收到 JSON null 时接受可空字段并更新三处报价', () => {
         const client = new QueryClient();

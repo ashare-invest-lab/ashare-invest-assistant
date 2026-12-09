@@ -1,7 +1,7 @@
 import { labelOf } from '../../lib/explanations';
 /** T-F34：today 页顶部状态条、账户总览（A1/A2）、日报缺口行与无候选信号空态（契约 today-view.md §2） */
 import { Link } from 'react-router';
-import type { DailyReport, TodayResponse } from '../../api/types';
+import type { CachedTodayResponse, DailyReport } from '../../api/types';
 import { fmtNum, pctClass, signed } from '../../lib/format';
 import { ArchivedValuation } from '../../features/daily/ArchivedValuation';
 import { safeInternalRoute } from './todayRoutes';
@@ -10,7 +10,7 @@ import { A1_TEXT, R2_TEXT, S4_SIGNALS_UPDATED, STATE_TEXT, hasSuggestion, type G
 const reportLink = (date: string) => <Link to={`/daily-reports/${encodeURIComponent(date)}`} data-testid="today-status-report-link">查看日报 ›</Link>;
 
 /** 顶部状态条：只显示优先级最高的一条；S9 与「尚未判定」不显示 */
-export function TodayStatusBar({ state, today }: { state: GlobalState | null; today: TodayResponse }) {
+export function TodayStatusBar({ state, today }: { state: GlobalState | null; today: CachedTodayResponse }) {
   if (!state || state === 'S9') return null;
   return (
     <div className="today-card today-status-bar" role="status" data-testid="today-status-bar" data-state={state}>
@@ -24,7 +24,7 @@ export function TodayStatusBar({ state, today }: { state: GlobalState | null; to
 }
 
 /** A1/A2：日报 account 为 null 时提示不可算；非空时照常显示，pnl_day 为 null 显示「—」不显示 0 */
-export function TodayAccount({ report, today }: { report: DailyReport; today: TodayResponse }) {
+export function TodayAccount({ report, today }: { report: DailyReport; today: CachedTodayResponse }) {
   const a = report.account;
   const fix = today.data_gaps.items.some((g) => safeInternalRoute(g.route)?.startsWith('/portfolio/import'));
   return (
