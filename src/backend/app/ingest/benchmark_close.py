@@ -1,4 +1,4 @@
-"""Opt-in, licence-owned CSI 300 updates on the existing idle ingest heartbeat."""
+"""Opt-in, licence-owned six-index updates on the existing idle ingest heartbeat."""
 
 from __future__ import annotations
 
@@ -21,7 +21,14 @@ from app.ingest.daily_bars import history_query
 from app.ingest.daily_bars_consumer import _routine_close_complete
 from app.ingest.daily_bars_routine import ITEMS, routine, routine_close_pending
 from app.ingest.daily_bars_schedule import benchmark_before_report
-from app.ingest.index_bars import BENCHMARK, HISTORY_PATH, IndexCollector, plan_window, request_key
+from app.ingest.index_bars import (
+    BENCHMARK,
+    HISTORY_PATH,
+    LIST_PATH,
+    IndexCollector,
+    plan_window,
+    request_key,
+)
 from app.ingest.mode import verification_is_offline
 from app.ingest.rate_grant import Grant, read_rate_grant
 from app.ingest.state import Priority
@@ -32,14 +39,23 @@ from app.master.daily_delivery import upstream_halted
 
 ROOT = Path("/run/aia/receipts")
 KIND = "index.benchmark.close"
-SCOPE = "/hsindex/list/,/hsindex/history/000300.SH/d/"
+CODES = (
+    "000001.SH",
+    "399001.SZ",
+    "399006.SZ",
+    "000300.SH",
+    "000905.SH",
+    "000688.SH",
+)
+DAILY_CAP = 7
+SCOPE = ",".join((LIST_PATH, *(HISTORY_PATH.format(code=code) for code in CODES)))
 PREFIX = "index-benchmark-close-"
 CLOSE = dt.time(17, 10)
 
 
 def _grant(path: Path, now: dt.datetime) -> Grant | None:
     grant = read_rate_grant(now, receipt=path, requester=KIND, endpoint=SCOPE)
-    if grant and grant.cap == 2 and path.name == f"{PREFIX}{grant.licence}.json":
+    if grant and grant.cap == DAILY_CAP and path.name == f"{PREFIX}{grant.licence}.json":
         return grant
     return None
 
@@ -66,20 +82,15 @@ def _eligible(conn: Connection, grant: Grant, day: dt.date, at: dt.datetime) -> 
 
 def _has_bar(conn: Connection, grant: Grant, day: dt.date, now: dt.datetime) -> bool:
     bar = index_daily_bar_versions.c
-    return bool(
-        conn.scalar(
-            select(
-                select(bar.code)
-                .where(
-                    bar.code == BENCHMARK,
-                    bar.licence_id == grant.licence,
-                    bar.trade_date == day,
-                    bar.seen_at <= now,
-                )
-                .exists()
-            )
+    covered = conn.scalars(
+        select(bar.code).distinct().where(
+            bar.code.in_(CODES),
+            bar.licence_id == grant.licence,
+            bar.trade_date == day,
+            bar.seen_at <= now,
         )
-    )
+    ).all()
+    return len(covered) == len(CODES)
 
 
 def _personal_close_settled(conn: Connection, grant: Grant, day: dt.date, at: dt.datetime) -> bool:
@@ -190,7 +201,9 @@ def _collect(
                 )
             )
         )
-        return len(used) < grant.cap and endpoint not in used
+        if len(used) >= grant.cap:
+            return False
+        return endpoint != "index_bars.list" or endpoint not in used
 
     def wire_allowed() -> bool:
         at = clock()
@@ -210,7 +223,7 @@ def _collect(
         wire_allowed=wire_allowed,
         benchmark_close_ready=early_ready if early else None,
         requester=KIND,
-    ).collect(window, authorised_start=start, codes=(BENCHMARK,), reuse_directory=True)
+    ).collect(window, authorised_start=start, codes=CODES, reuse_directory=True)
     return bool(batch.wire_calls or batch.deferred_reason)
 
 

@@ -79,13 +79,12 @@ S6_REGISTERED = frozenset(
     {
         "probes/p10_stability.py:4",
         "probes/p11_replay.py:49",
-        "probes/run_all.py:25",
-        "probes/run_all.py:59",
-        "probes/run_all.py:240",
+        "probes/run_all.py:14",
+        "probes/run_all.py:48",
+        "probes/run_all.py:195",
         "selfchecks/tb49.py",
         "selfchecks/tb49b.py",
         "selfchecks/tb49c.py",
-        "selfchecks/test_tb81_safety.py",
         "selfchecks/test_tb71_cards_skeleton.py",
         "selfchecks/test_tb71_formal.py",
         "selfchecks/test_tb72_features.py",
@@ -225,6 +224,8 @@ def _s6_hits(path: Path, tree: ast.AST) -> list[tuple[int, str]]:
             for m in mods:
                 if m == "importlib" or m.startswith("importlib."):
                     hits.append((node.lineno, f"import {m}"))
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id == "importlib":
+            hits.append((node.lineno, node.id))
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             if node.func.id in {"__import__", "exec", "eval", "compile"}:
                 hits.append((node.lineno, node.func.id))
@@ -248,7 +249,7 @@ def _socket_attrs(tree: ast.AST) -> set[str]:
 
 def test_a1s_s1_tree_frozen_list_and_http_allow() -> None:
     """负例：冻结清单 29 文件存在且仅 6 个允许域名+HTTP；app 不导入 probes；dockerignore 不含 probes 白名单。"""
-    present = {str(p.relative_to(PROBES)) for p in PROBES.rglob("*.py") if p.is_file()}
+    present = {p.relative_to(PROBES).as_posix() for p in PROBES.rglob("*.py") if p.is_file()}
     extra = present - PROBES_FROZEN
     missing = PROBES_FROZEN - present
     offenders: list[str] = []
@@ -291,7 +292,7 @@ def test_a1s_s1_positive_new_file_and_combo_flagged(tmp_path: Path) -> None:
     extra = shadow / "nested" / "only_common.py"
     extra.parent.mkdir(parents=True, exist_ok=True)
     extra.write_text("from probes.common import x\n", encoding="utf-8")
-    present = {str(p.relative_to(shadow)) for p in shadow.rglob("*.py")}
+    present = {p.relative_to(shadow).as_posix() for p in shadow.rglob("*.py")}
     assert present - PROBES_FROZEN, "positive fixture must introduce an extra file"
     # combo on a 21-file
     dirty = shadow / "p01_realtime.py"
@@ -324,7 +325,7 @@ def test_a1s_s2_tree_app_has_no_private_refs() -> None:
     priv = _egress_private_names()
     offenders: list[str] = []
     for path in APP.rglob("*.py"):
-        rel = str(path.relative_to(APP))
+        rel = path.relative_to(APP).as_posix()
         if rel in {"ingest/egress.py"}:
             continue
         tree = _parse(path)
@@ -410,7 +411,7 @@ def _netguard_private_names() -> set[str]:
 
 
 def _s2b_hits(path: Path, tree: ast.AST, priv: set[str]) -> list[str]:
-    rel = str(path.relative_to(APP))
+    rel = path.relative_to(APP).as_posix()
     hits: list[str] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module and "netguard" in node.module:
@@ -465,7 +466,7 @@ def test_a1s_s2b_tree_allowed_refs() -> None:
     egress_allow = set(S2B_WINDOW_NAMES) | {"EgressBlocked", "install"}
     offenders: list[str] = []
     for path in APP.rglob("*.py"):
-        rel = str(path.relative_to(APP))
+        rel = path.relative_to(APP).as_posix()
         tree = _parse(path)
         if tree is None:
             continue
@@ -539,7 +540,7 @@ def test_a1s_s3_tree_and_registered_exceptions() -> None:
     """负例：sources 的 urllib、workers/ingest 的 socket.gethostname、netguard 的 socket 不红。"""
     offenders: list[str] = []
     for path in APP.rglob("*.py"):
-        rel = str(path.relative_to(APP))
+        rel = path.relative_to(APP).as_posix()
         tree = _parse(path)
         if tree is None:
             continue
@@ -583,7 +584,7 @@ def test_a1s_s3_tree_and_registered_exceptions() -> None:
     assert not offenders, "A1s S3 tree:\n" + "\n".join(offenders)
 
 
-def test_a1s_s3_positive_forbidden_imports_flagged() -> None:
+def test_a1s_s3_positive_forbidden_imports_flagged() -> None:  # gate11: allow 理由=静态扫描正例，断言扫描器把禁用 import 判红，用例本身无任何运行时调用
     """正例：egress 外 http.client / from http import client / urllib.request / urllib3 / requests / httpx / aiohttp / socket / ssl 即红。"""
     snippets = [
         "import http.client",
@@ -613,7 +614,7 @@ def test_a1s_s4_tree_mairui_literal_only_egress_or_netguard() -> None:
     """负例：app/ 内除 egress（及 netguard 域名常量）外无 mairuiapi 字面量；sources 同样不得出现。"""
     offenders: list[str] = []
     for path in APP.rglob("*.py"):
-        rel = str(path.relative_to(APP))
+        rel = path.relative_to(APP).as_posix()
         if rel in {"ingest/egress.py", "ingest/netguard.py"}:
             continue
         tree = _parse(path)
@@ -719,7 +720,7 @@ def test_a1s_s5_tree_registered_seams_only() -> None:
     """负例：仅登记 daily_lists 与 realtime_collect 的测试缝。"""
     offenders: list[str] = []
     for path in APP.rglob("*.py"):
-        rel = str(path.relative_to(APP))
+        rel = path.relative_to(APP).as_posix()
         tree = _parse(path)
         if tree is None:
             continue
@@ -792,7 +793,7 @@ def test_a1s_s6_tree_app_clean_registered_probes_selfchecks() -> None:
             tree = _parse(path)
             if tree is None:
                 continue
-            rel = f"{prefix}/{path.relative_to(root)}"
+            rel = f"{prefix}/{path.relative_to(root).as_posix()}"
             for lineno, kind in _s6_hits(path, tree):
                 keys = {rel, f"{rel}:{lineno}"}
                 if keys & S6_REGISTERED or rel in S6_REGISTERED:
@@ -808,6 +809,7 @@ def test_a1s_s6_positive_dynamic_constructs_flagged() -> None:
         "__import__('requests')\n",
         "import importlib\n",
         "import importlib.util\n",
+        "importlib.import_module('synthetic')\n",
         "exec('x')\n",
         "eval('x')\n",
         "compile('x', 'n', 'eval')\n",

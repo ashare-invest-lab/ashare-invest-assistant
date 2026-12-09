@@ -5,7 +5,7 @@ import type { Time } from 'lightweight-charts';
 import { useCandidateSignals, useSecuritySignals, useTerminalMin1Bars } from '../../api/queries';
 import { useBarsWindow } from '../../api/marketQueries';
 import { chartStops, markerSignals } from './chartStops';
-import { securityTypeOf, type Gap, type Suggestion, type TerminalRow } from '../../api/types';
+import { securityTypeOf, type CachedTerminalRow, type Gap, type Suggestion } from '../../api/types';
 import { DataStatusTag } from '../../components/common';
 import { QuoteStreamFallback } from '../../components/QuoteStreamFallback';
 import { KlineChart } from '../../components/charts/KlineChart';
@@ -30,7 +30,7 @@ function min1EmptyText(gap?: Gap): string {
 }
 
 export function ChartPanel({ row, suggestion, tradeDate: serverTradeDate = null, serverTime, session, staleThresholdS }: {
-  row: TerminalRow | undefined;
+  row: CachedTerminalRow | undefined;
   suggestion: Suggestion | undefined;
   tradeDate?: string | null;
   serverTime?: string;

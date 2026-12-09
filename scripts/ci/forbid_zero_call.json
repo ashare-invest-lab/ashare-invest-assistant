@@ -1,0 +1,14 @@
+{
+    "keywords": [
+        "forbid", "not_call", "禁止", "no_http", "zero_call", "never_call", "no_call"
+    ],
+    "name_prefixes": ["test"],
+    "test_file_globs": ["test_*.py", "*_test.py"],
+    "call_attrs": ["assert_not_called", "assert_not_awaited", "assert_called_never", "assert_never_called"],
+    "count_attrs": ["call_count", "await_count"],
+    "bool_attrs": ["called", "awaited"],
+    "list_attrs": ["mock_calls", "call_args_list", "method_calls", "await_args_list"],
+    "subject_regex": "(?i)call|request|invoc|sent|hit|egress|http",
+    "helper_call_regex": "(?i)^_?assert_?(not|no|zero|never)_?(call|called|http|egress|request)",
+    "waiver_marker": "#\\s*gate11:\\s*allow\\s+理由\\s*[=＝]\\s*(.*)$"
+}

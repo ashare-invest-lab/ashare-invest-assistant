@@ -1,23 +1,12 @@
-"""串行依次运行全部探针：同一进程、同一 requests.Session、每个主机一条长连接、无并发、无子进程。
+"""离线运行能力探针：本地伪造服务、串行调用、无真实证书、无非回环网络。
 
-用法（证书只通过环境变量 MAIRUI_LICENCE 提供，详见 README.md）：
-  python run_all.py --dry-run            # 离线自检：本地伪造服务端，不出网、不用真实证书
-  python run_all.py                      # 真实运行全部探针
-  python run_all.py p01 p02              # 只运行指定前缀的探针
-  python run_all.py --check-egress       # 运行前用同一 Session 访问 myip.ipip.net 自检出口 IP 是否固定（默认关闭）
-  python run_all.py --skip-pro-host      # 跳过 pro 主机的 2 次调用，全程只连主 API 主机
-  python run_all.py --use-env-proxy      # 改为使用 HTTP(S)_PROXY/系统代理（默认 --no-env-proxy：忽略代理、本机直连）
+用法：
+  python run_all.py --dry-run            # 离线自检
+  python run_all.py --dry-run p01 p02    # 只运行指定前缀的探针
+  python p13_analyze.py results/dryrun/run-<ts>  # 离线重算 p13 分析
 
-T-B05 复测开关（缺省 = 原行为；调用次数见 README §6A）：
-  python run_all.py p11 --p11-only gap1 --gap1-codes 000001,600519,300750,688981,920000 \
-                    --ntp-file ntp_am_before.txt --ntp-file ntp_am_after.txt     # 复测 1：只跑 GAP1，5 只
-  python run_all.py p11 --p11-only gap6-history [--history-baseline <run_id 或样例目录>]   # 复测 3：2 次
-  python run_all.py p11 --p11-only gap6-nulls [--zt-codes 002001,603001]          # 复测 2：8 次
-  python run_all.py p12 --p12-only hslt                                           # 复测 4：1 次
-  python run_all.py p13 [--p13-restated 600525.SH]                                # T-R12/T-R12a ①–⑨：28 次（只点名运行）
-  python p13_analyze.py results/run-<ts>                                          # 离线重算 p13 分析（不联网）
-
-results/STOP 存在时拒绝真实调用；删除前请确认已等待 ≥60 秒且出口 IP 固定。
+真实厂商模式已退役。生产请求必须使用 app.ingest 的正式 fetcher 与 single_egress，
+本入口不再读取 MAIRUI_LICENCE、检查真实 STOP 或创建真实厂商会话。
 """
 from __future__ import annotations
 
@@ -61,39 +50,6 @@ def run_probes(mods: list) -> bool:
     return True
 
 
-# --------------------------------------------------------------------------- 真实运行
-def real_run(args) -> int:
-    if not os.environ.get("MAIRUI_LICENCE"):
-        print("MAIRUI_LICENCE 未设置。请按 README 在当前会话中设置后再运行（不要写进脚本）。")
-        return 2
-    if c.STOP_FILE.exists():
-        print("results/STOP 存在，拒绝调用。内容：", c.STOP_FILE.read_text(encoding="utf-8")[:200])
-        print("确认已等待 ≥60 秒、出口 IP 固定、证书未在别处使用后，手动删除 results/STOP 再运行。")
-        return 2
-    c.cooldown_if_needed()
-    ctx = c.init_run(dry_run=False, min_interval=args.min_interval, skip_pro_host=args.skip_pro_host,
-                     no_env_proxy=args.no_env_proxy, egress_url=args.egress_url)
-    print(f"运行目录：{ctx.run_dir}")
-    if args.check_egress:
-        print(f"出口 IP 自检：{ctx.egress_url}（与麦蕊调用同一 Session、同一代理设置；不访问麦蕊）")
-        stable, ips = c.check_egress_stable(args.egress_rounds)
-        if not stable:
-            print(f"出口 IP 不固定或无法确认 {ips}，拒绝运行（同一证书 60 秒内 >2 个 IP 会触发 103）。")
-            c.close_run()
-            return 3
-        print(f"出口 IP 固定：{ips[0]}")
-    t0 = time.monotonic()
-    ok = run_probes(select(args.probes))
-    summary = c.close_run()
-    summary["elapsed_s"] = round(time.monotonic() - t0, 1)
-    print("===== 汇总 =====")
-    print(json.dumps(summary, ensure_ascii=False, indent=1))
-    multi = {h: n for h, n in summary["max_connections_seen"].items() if n > 1 and not _is_egress_host(h)}
-    if multi:
-        print(f"警告：以下主机建立了多条 TCP 连接（服务端可能关闭了空闲连接），出口 IP 可能变化：{multi}")
-    return 0 if ok else 1
-
-
 def _is_egress_host(pool_key: str) -> bool:
     from urllib.parse import urlsplit
     e = urlsplit(c.ctx().egress_url)
@@ -117,17 +73,16 @@ class Tee(io.TextIOBase):
 
 def _snapshot_stop():
     p = c.STOP_FILE
-    return (p.exists(), p.stat().st_mtime if p.exists() else None,
-            p.read_bytes() if p.exists() else None)
+    info = p.stat() if p.exists() else None
+    return (info is not None, (info.st_size, info.st_mtime_ns) if info else None)
 
 
 def _scan_dir_for_licence(d: Path) -> int:
-    real = os.environ.get("MAIRUI_LICENCE", "")
     hits = 0
     for f in d.rglob("*"):
         if f.is_file():
             b = f.read_bytes()
-            if c.DRY_RUN_LICENCE.encode() in b or (real and real.encode("utf-8") in b):
+            if c.DRY_RUN_LICENCE.encode() in b:
                 hits += 1
     return hits
 
@@ -608,10 +563,10 @@ def dry_run(args) -> int:
               s1.get("proxy_mode", ""))
         check("串行：服务端同时处理中的请求数峰值 = 1", max(st_api.max_active, st_pro.max_active) <= 1,
               f"api={st_api.max_active} pro={st_pro.max_active}")
-        check("请求路径中证书均为假证书、真实证书从未发送",
-              st_api.bad_licence == 0 and st_pro.bad_licence == 0 and not (st_api.saw_real_licence or st_pro.saw_real_licence))
+        check("请求路径均使用合成标记",
+              st_api.bad_licence == 0 and st_pro.bad_licence == 0)
         n_files = sum(1 for f in ctx1.run_dir.rglob("*") if f.is_file())
-        check("输出文件不含证书（假证书/真实证书）", _scan_dir_for_licence(ctx1.run_dir) == 0, f"扫描 {n_files} 个文件")
+        check("输出文件不含合成标记", _scan_dir_for_licence(ctx1.run_dir) == 0, f"扫描 {n_files} 个文件")
         # ---- 阶段 1b：p11 盘后分支（强制视为盘后）→ 快照延迟项记“盘后无法测”，不发采样请求
         if "p11_gaps" in select(args.probes) and p11_gaps.ONLY in (None, "gap1"):
             p11_gaps.FORCE_SESSION = False
@@ -675,7 +630,7 @@ def dry_run(args) -> int:
         req_after_stop = st_api.requests
         blocked_ok = False
         try:
-            c.call("after_stop", "/hsstock/real/time/000001/{licence}")
+            c.call("after_stop", "/hsstock/real/time/999991/{licence}")
         except c.LimitHit:
             blocked_ok = True
         check("遇到 429/103 立即熔断并停止后续探针", ok2 is False and ctx2.stop_file.exists())
@@ -707,7 +662,7 @@ def dry_run(args) -> int:
                               no_env_proxy=True, egress_url=echo_url, tag="dryrun-proxy-default")
             api0, echo0, px0 = st_api.requests, st_echo.requests, st_proxy.requests
             for i in range(3):
-                c.call(f"direct_{i}", "/hsstock/real/time/000001/{licence}")
+                c.call(f"direct_{i}", "/hsstock/real/time/999991/{licence}")
             c.check_egress_stable(2)
             s3 = c.close_run()
             check("默认 --no-env-proxy：假代理端口收到 0 个请求，请求直达目标",
@@ -718,7 +673,7 @@ def dry_run(args) -> int:
                               no_env_proxy=False, egress_url=echo_url, tag="dryrun-proxy-env")
             api1, px1 = st_api.requests, st_proxy.requests
             for i in range(2):
-                c.call(f"via_proxy_{i}", "/hsstock/real/time/000001/{licence}")
+                c.call(f"via_proxy_{i}", "/hsstock/real/time/999991/{licence}")
             c.check_egress_stable(1)
             s4 = c.close_run()
             check("--use-env-proxy：请求改走代理（代理端口收到 3 个，目标收到 0 个）",
@@ -739,8 +694,7 @@ def dry_run(args) -> int:
             srv.server_close()
         guard.uninstall()
     out = tee.buf.getvalue()
-    real = os.environ.get("MAIRUI_LICENCE", "")
-    check("控制台输出不含证书", c.DRY_RUN_LICENCE not in out and not (real and real in out))
+    check("控制台输出不含证书", c.DRY_RUN_LICENCE not in out)
     check("无任何非回环出网尝试（DNS/connect 均被拦截记录）", not guard.blocked, f"blocked={guard.blocked[:5]}")
     check("真实 results/STOP 状态未改变", _snapshot_stop() == stop_before,
           "存在" if stop_before[0] else "不存在")
@@ -763,23 +717,20 @@ def cli(argv=None) -> int:
     c.setup_console()
     ap = argparse.ArgumentParser(description="麦蕊 API 能力探测（串行、单长连接）")
     ap.add_argument("probes", nargs="*", help="探针前缀过滤，如 p01 p02；缺省为全部")
-    ap.add_argument("--dry-run", action="store_true", help="离线自检：本地伪造服务端，不出网，不使用真实证书")
+    ap.add_argument("--dry-run", action="store_true", help="离线自检：本地伪造服务端，不出网，不使用真实证书；必需")
     ap.add_argument("--dry-interval", type=float, default=0.01, help="dry-run 调用间隔秒数（默认 0.01）")
-    ap.add_argument("--min-interval", type=float, default=None,
-                    help="真实运行调用间隔秒数（默认取 PROBE_MIN_INTERVAL 或 0.25）")
-    ap.add_argument("--check-egress", action="store_true",
-                    help="真实运行前自检出口 IP 是否固定（默认关闭；会访问公开 IP 回显服务）")
-    ap.add_argument("--egress-rounds", type=int, default=3)
-    ap.add_argument("--egress-url", default=c.EGRESS_URL, help="出口自检用的 IP 回显地址（默认 https://myip.ipip.net）")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--no-env-proxy", dest="no_env_proxy", action="store_true", default=True,
                    help="（默认）忽略 HTTP(S)_PROXY/ALL_PROXY 与系统代理，本机直连")
     g.add_argument("--use-env-proxy", dest="no_env_proxy", action="store_false",
-                   help="使用环境变量/系统代理（关闭 --no-env-proxy）")
+                   help="仅读取指向回环地址的 HTTP(S)_PROXY/ALL_PROXY")
     ap.add_argument("--skip-pro-host", action="store_true", help="跳过 pro 主机的调用（只用一个主机）")
     ap.add_argument("--skip-switch-matrix", action="store_true", help="dry-run 不跑 T-B05 开关矩阵（默认会跑）")
     add_switch_args(ap)
     args = ap.parse_args(argv)
+    if not args.dry_run:
+        print("真实探针已退役；请使用 --dry-run。生产请求必须走 app.ingest 单出口。")
+        return 2
     try:
         cfg = apply_switches(args)
     except ValueError as e:
@@ -787,7 +738,7 @@ def cli(argv=None) -> int:
         return 2
     if cfg:
         print("T-B05 开关：" + json.dumps(cfg, ensure_ascii=False))
-    return dry_run(args) if args.dry_run else real_run(args)
+    return dry_run(args)
 
 
 def add_switch_args(ap):

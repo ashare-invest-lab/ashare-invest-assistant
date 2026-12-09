@@ -555,16 +555,16 @@ def test_compose_sh_calls_ensure_before_docker_compose() -> None:
     assert code.index("DOCKER=(") < i_ensure, "ensure 要在 docker 命令确定之后（需要查库）"
     assert i_ensure < code.index("FILES=(-f"), "ensure 要在调用 docker compose 之前"
     # 强制分支：失败即中止；告警分支：检查模式
-    assert re.search(r'^\s*AIA_DOCKER=[^\n]*app-master-key-ensure\.sh"[^\n]*\|\| exit \$\? ;;', code, re.M), \
+    assert re.search(r'^\s*AIA_DOCKER=[^\n]*app-master-key-ensure\.sh"[^\n]*\|\| exit \$\?$', code, re.M), \
         "强制子命令上 ensure 失败必须中止"
     assert re.search(r'AIA_KEYCHECK_ONLY=1 [^\n]*app-master-key-ensure\.sh"[^\n]*\|\| rc=\$\?', code)
     # M2：文件已存在时也要做④的比对，所以不得包在“文件不存在”判断里
     assert not re.search(r'if \[ ! -e "\$secrets_dir/app_master_key" \]', code)
     # 评审 8cf9771 n1：只读白名单只告警，其余（含认不出的、空）一律强制
-    block = code[code.index('case "$sub" in'):]
-    warn = re.search(r"^\s*([a-z|]+)\)\s*$", block, re.M).group(1).split("|")
+    block = code[code.index('nonstart_sub() {'):]
+    warn = re.search(r"^\s*([a-z|]+)\) return 0 ;;$", block, re.M).group(1).split("|")
     assert set(warn) == WARN_ONLY
-    assert re.search(r"^\s*\*\)\s*$", block, re.M)
+    assert re.search(r"^\s*\*\) return 1 ;;$", block, re.M)
 
 
 WARN_ONLY = {"down", "ps", "logs", "stop", "kill", "rm", "exec", "config", "images", "top", "port", "events", "pause",
@@ -574,13 +574,14 @@ WARN_ONLY = {"down", "ps", "logs", "stop", "kill", "rm", "exec", "config", "imag
 def _dispatch(tmp: Path, args: list[str], rc: int) -> tuple[subprocess.CompletedProcess[str], str]:
     """只跑 compose.sh 的“子命令 → ensure 模式”分派段：ensure 换成记录 AIA_KEYCHECK_ONLY 并按 rc 退出的桩。"""
     text = COMPOSE_SH.read_text(encoding="utf-8")
-    seg = text[text.index("compose_subcmd() {"):text.index("FILES=(-f")]
+    parsing = text[text.index("compose_subcmd() {"):text.index("# TB-25：amount-evidence")]
+    dispatch = text[text.index("# APP_MASTER_KEY（T-O11；评审 M1）"):text.index("FILES=(-f")]
     root = tmp / "root"
     (root / "deploy/scripts").mkdir(parents=True, exist_ok=True)
     stub = root / "deploy/scripts/app-master-key-ensure.sh"
     stub.write_text(f'#!/bin/sh\necho "mode=${{AIA_KEYCHECK_ONLY:-enforce}}" > "{tmp}/mode"\nexit {rc}\n', encoding="utf-8")
     stub.chmod(0o755)
-    script = f'ROOT="{root}"; DOCKER=(docker); secrets_dir=/x; ENV_FILE=/x; prefix=p\n{seg}\necho CONTINUED\n'
+    script = f'ROOT="{root}"; DOCKER=(docker); secrets_dir=/x; ENV_FILE=/x; prefix=p\n{parsing}\n{dispatch}\necho CONTINUED\n'
     r = subprocess.run(["bash", "-c", script, "x", *args], capture_output=True, text=True)
     mode = (tmp / "mode").read_text(encoding="utf-8").strip()
     (tmp / "mode").unlink()

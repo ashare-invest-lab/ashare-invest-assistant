@@ -7,7 +7,8 @@ import socket
 import stat
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import asdict, replace
+from decimal import Decimal
 from functools import partial
 from threading import Barrier
 from types import SimpleNamespace
@@ -20,14 +21,14 @@ from app.db.tables.ops import ingest_request_log
 from app.db.tables.realtime import pipeline_runs
 from app.ingest import daily_bars as fetcher
 from app.ingest import daily_bars_consumer as consumer
-from app.ingest import egress
 from app.ingest import daily_reference_audit as reference
+from app.ingest import egress
 from app.ingest.daily_bars_multiday import MultidayBatch, missing_runs, schedule
 from app.ingest.daily_bars_plan import DailyBarsPlanError
+from app.marketdata.daily_bars import DailyBar, _replacement_audit
 from app.marketdata.daily_bars_outbox import enqueue
 from sqlalchemy import select, update
 from sqlalchemy.dialects.postgresql import insert
-
 from tests.backend.unit.test_daily_bars_gapfill import CODES, NOW, OWNER, world  # noqa: F401
 from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
 
@@ -246,12 +247,28 @@ def cell_source(w):
                                    daily_bars.c.close).where(daily_bars.c.code == CODES[0])).one()
 
 
+@pytest.mark.parametrize(("previous", "kind"), [
+    ("1.00", "replaced_mairui_same"), ("1.01", "replaced_mairui"),
+])
+def test_replacement_audit_uses_actual_sources(previous: str, kind: str) -> None:
+    price = Decimal("1.00")
+    bar = DailyBar("999991.SH", FIRST, "none", price, price, price, price, price,
+                   Decimal(100), Decimal(100), False)
+    row = dict(asdict(bar), source="mairui", close=Decimal(previous))
+    record, = _replacement_audit(bar, row, "fixture", "tdx_local")
+    assert record["kind"] == kind
+    assert record["existing_source"] == record["replaced_source"] == "mairui"
+    assert record["incoming_source"] == "tdx_local"
+
+
 def test_local_day_replaced_once_and_audited(local_cell):
     w, folder = local_cell
     assert queue(w, days=DAYS[:1]) == (1, 1, 1)
     assert tick(w) == 1
     events = [json.loads(line) for line in next(folder.glob("*.jsonl")).read_text().splitlines()]
     assert events[0]["kind"] == "replaced_tdx_local"
+    assert events[0]["replaced_source"] == events[0]["existing_source"] == "tdx_local"
+    assert events[0]["incoming_source"] == "mairui"
     assert events[-1]["kind"] == "replace_result" and events[-1]["value"] == "committed"
     assert len({event["replacement_id"] for event in events}) == 1
     assert cell_source(w) == ("mairui", w.grant.licence_id, 10)
@@ -570,7 +587,6 @@ def test_long_page_requires_explicit_cli_size_and_is_one_request(market, monkeyp
 def test_pending_high_priority_yields_with_no_history_request(market):
     from app.ingest import runtime
     from app.ingest.state import Priority
-
     from tests.backend.unit.test_daily_bars_gapfill import LICENCE
 
     w = market

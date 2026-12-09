@@ -45,3 +45,13 @@ c57843f1dc14b108a2a638e63504e6b85507f0cf:docs/strategies/T-R86/README.md:S7-stat
 
 # 历史日报的 missing() 把这一行的固定字符串写入缺口说明。定时扫描 47193310980 误判该业务标识。
 7e8c655cd702806ba922bd3bbc549b0ad73b1c5c:src/backend/app/reports/dimensions.py:generic-api-key:245
+
+# #898 SCAN-FP（编排者派单 12-08）：cddf001c docs/mairui/PLAN-CAPABILITIES.md 第 60 行（后续提交移到第 62 行，blame 来源仍为 cddf001c:60）
+#   为麦蕊公开页面链接后接仓内文档路径引用，S1-mairui-licence-url 的 \S+ 跨过非 URL 字符，把仓内文件名主干当作 licence。
+#   确认方式：本机环境变量 MAIRUI_LICENCE 真实值在进程内与该行做子串比较、并与规则末段比较，均不包含；行内无 licence/token 赋值形态（运维核对，见 reports/M1208-MR-01.md r4c）。
+#   只豁免引入提交 cddf001c 的这一指纹；不放宽规则。新增须 CODEOWNERS 评审。
+cddf001c5d06b26145df5c3ddaa4170ee61468a0:docs/mairui/PLAN-CAPABILITIES.md:S1-mairui-licence-url:60
+
+# 字段名 f.ann_risk_count_10d，云端定时 secret-scan run 48002392458。
+# T-O1208-GITLEAKS-HIST 编排者裁定按指纹加白、备份分支不删。
+ebdab403cc06ae3fb2c39457553d678c24251793:docs/reviews/cross-review-R1-R19.md:generic-api-key:385

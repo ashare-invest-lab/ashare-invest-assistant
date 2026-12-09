@@ -5,13 +5,15 @@ import { cachedQuoteWins, sameQuote, sameQuoteTime } from '../lib/quoteIdentity'
 import { hashKey, keepPreviousData, replaceEqualDeep, useInfiniteQuery, useMutation, useQuery, useQueryClient, type Query, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import { useStreamPolling } from '../app/streamContext';
 import { compareNotificationTime } from '../lib/notifications';
-import { advanceQuoteObservation, quoteFreshnessAt, quoteTime, withQuoteFreshness } from '../lib/quoteDisplay';
+import { isQuoteDecimal } from '../lib/quoteDecimal';
+import { advanceQuoteObservation, quoteFreshnessAt, quoteTime, withQuoteFreshness, zonedQuoteTime } from '../lib/quoteDisplay';
 import { recordTerminalSessionCheck } from '../lib/terminalSessionCheck';
 import { apiGet, apiPost, request, type QueryParams } from './client';
 import { isRoutePending } from './errorPolicy';
 import { min1PollInterval, readMin1Bars, USE_MIN1_API } from './min1Bars';
 import type {
-  BarsResponse, CandidateSignal, DailyReport, DailyReportListItem, HorizonAssessment, Me, NonExecutableReason, Notification, Paged, Portfolio,
+  BarsResponse, CachedTerminalResponse, CachedTodayResponse, CandidateSignal, DailyReport, DailyReportListItem,
+  HorizonAssessment, Me, NonExecutableReason, Notification, Paged, Portfolio,
   SignalEvent, Suggestion, SuggestionListItem, TerminalResponse, TerminalRow, TerminalScope, TodayResponse, UnreadCount,
 } from './types';
 import type { BarAdjust, BarFreq } from './enums';
@@ -121,6 +123,13 @@ async function readQuoteSnapshot<T extends QuoteSnapshot>(
       read.date = response.headers.get('Date');
     },
   });
+  // 304 复用的也是 HTTP 实体。只有 SSE 写入的缓存报价允许空价。
+  if (('rows' in snapshot) !== (path === '/terminal')) throw new Error('聚合行情响应与请求不匹配');
+  for (const { quote } of aggregateRows(snapshot)) {
+    if (quote != null && (typeof quote.price !== 'string' || !isQuoteDecimal(quote.price))) {
+      throw new Error('聚合行情响应中的价格必须为十进制字符串');
+    }
+  }
   if (read.revalidated) {
     const original = entityOwners.get(snapshot);
     if (original?.client !== client || original.generation !== read.generation || original.owner !== read.owner) {
@@ -161,6 +170,7 @@ function shareQuoteSnapshot(client: QueryClient, key: QueryKey, current: unknown
   const newEntity = !source?.confirmed || source.snapshot !== read.entity;
   const nextSource = newEntity ? recordAggregateSource(client, key, read.entity, true, read.owner) : source;
   const candidates = nextSource && snapshotCandidates(query, nextSource);
+  const owner = confirmedSessionUser(client);
   const merge = <T extends SnapshotRow>(items: T[]) => items.map(row => {
     const old = currentRows.get(row.security_code);
     const prior = beforeRows.get(row.security_code);
@@ -173,18 +183,24 @@ function shareQuoteSnapshot(client: QueryClient, key: QueryKey, current: unknown
     const retainedFinal = quote && final && quote.formal_close_at === quote.t && sameQuote(quote, final);
     const protect = (!old && candidate) || read.revalidated || changed || streamed || retainedFinal
       || (quote && row.quote && compareNotificationTime(quote.t, row.quote.t) > 0);
-    const authoritative = hasLicenceGap(snapshot) || ((newEntity || candidate) && formalClose(read.entity, row.quote))
+    const sameDay = quote && (fmtTime(quote.t).slice(0, 10) === snapshot.trade_date || (http && sameQuote(quote, http)) || retainedFinal);
+    // 旧外壳的正式终值也须尊重同一归属、已展示且严格更新的次日空价。
+    const keepEmptyPrice = !!owner && owner === read.owner && candidate?.owner === owner
+      && candidate.tradeDate > snapshot.trade_date && candidate.quote.price === null && old?.quote?.price === null
+      && sameQuote(old.quote, candidate.quote) && !!row.quote && zonedQuoteTime(row.quote.t) !== null
+      && compareNotificationTime(old.quote.t, row.quote.t) > 0;
+    const authoritative = hasLicenceGap(snapshot) || (!keepEmptyPrice && (newEntity || candidate) && formalClose(read.entity, row.quote))
       || (row.quote === null && row.data_status === 'unavailable'
         && (newEntity || !quote || restBlocksQuote(nextSource, row.security_code, quote.t)));
-    const sameDay = quote && (fmtTime(quote.t).slice(0, 10) === snapshot.trade_date || (http && sameQuote(quote, http)) || retainedFinal);
     const unnumberedCorrection = candidate && !candidate.canCorrect && row.quote
       && sameQuoteTime(candidate.quote.t, row.quote.t) && !sameQuote(candidate.quote, row.quote);
-    const useCached = quote && sameDay && protect && !authoritative && !unnumberedCorrection && cachedQuoteWins(quote, row.quote);
+    const useCached = quote && (sameDay || keepEmptyPrice) && protect && !authoritative
+      && !unnumberedCorrection && cachedQuoteWins(quote, row.quote);
     if (!useCached || (candidate && !sameQuote(quote, candidate.quote))) candidates?.delete(row.security_code);
     if (!useCached) return withQuoteFreshness(row, row.quote?.t, freshness);
     if (retainedFinal && nextSource) nextSource.finalQuotes.set(row.security_code, quote);
     const fallback = old && old.suggestion?.id === row.suggestion?.id ? old.data_as_of : row.data_as_of;
-    const next = projectWinningQuote(client, key, snapshot, nextSource, row, quote, { fallback });
+    const next = projectWinningQuote(client, key, snapshot, nextSource, row, quote, { fallback, liveStream: keepEmptyPrice });
     // 304 也可复用同一外壳内已有的 HTTP 报价组，包括它的可空截至。
     const keepAsOf = read.revalidated && !candidate && old && !old.suggestion && !row.suggestion;
     const result = keepAsOf && next.data_as_of !== old.data_as_of ? { ...next, data_as_of: old.data_as_of } : next;
@@ -200,7 +216,7 @@ export const useTerminal = (scope: TerminalScope) => {
   const client = useQueryClient();
   const polling = useStreamPolling();
   const key = qk.terminal(scope);
-  return useQuery({
+  return useQuery<CachedTerminalResponse>({
     queryKey: key,
     queryFn: ({ queryKey, signal }) => readQuoteSnapshot<TerminalResponse>(client, queryKey, '/terminal', { scope }, signal, scope),
     structuralSharing: (current, incoming) => shareQuoteSnapshot(client, key, current, incoming),
@@ -217,7 +233,7 @@ export const todayPollMs = (session: TodayResponse['session'] | undefined) => (s
 export const useToday = () => {
   const client = useQueryClient();
   const polling = useStreamPolling();
-  return useQuery({
+  return useQuery<CachedTodayResponse>({
     queryKey: qk.today,
     queryFn: ({ queryKey, signal }) => readQuoteSnapshot<TodayResponse>(client, queryKey, '/today', undefined, signal),
     structuralSharing: (current, incoming) => shareQuoteSnapshot(client, qk.today, current, incoming),
