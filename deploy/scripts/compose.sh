@@ -3,10 +3,12 @@
 #   deploy/scripts/compose.sh ps
 #   deploy/scripts/compose.sh logs -f ingest
 #   deploy/scripts/compose.sh down -v
-# AIA_PROFILE=dev（默认，叠加 docker-compose.dev.yml = 麦蕊回放模式）| live（只用基础文件；生产/live 要求 SESSION_COOKIE_SECURE=true）
+# AIA_PROFILE=dev（默认，叠加 docker-compose.dev.yml = 麦蕊回放模式）| live（不叠加 dev；生产/live 要求 SESSION_COOKIE_SECURE=true）
 #   deploy/scripts/compose.sh --resolve   # 只打印解析出的 项目名 / 卷前缀 / 后端镜像 / 密钥目录 及来源，不调用 docker
 #   deploy/scripts/compose.sh --get NAME  # 只输出一个解析结果（COMPOSE_PROJECT_NAME|AIA_VOLUME_PREFIX|AIA_BACKEND_IMAGE|AIA_SECRETS_DIR）
-#   deploy/scripts/compose.sh --print-overlay-files      # 只读自检：打印会附加的 base/dev 与覆盖层，不调用 docker；真实合成结果以 `compose.sh config` 为准
+#   deploy/scripts/compose.sh --print-overlay-files      # 只读打印层列表，缺 .env 时读 .env.example，不初始化，不调用 docker
+# AIA_DAILY_AMOUNT_UNIT_FILE 以 shell 已设值优先（空串关闭），未设才读 .env。非空时整栈附加 amount-evidence 层。
+# 证据路径或覆盖层无效时，启动类命令和 --print-overlay-files 拒绝；非启动白名单告警继续，覆盖层存在则仍附加。
 #   deploy/scripts/compose.sh --existing-only {--forward-existing|--restore-existing} EPOCH SHA256 [--stack-cwd] [-f 原叠加文件] <固定命令>
 #   限本机 dev 原栈，禁止补建、迁移和权限回退。摘要只核对身份，不能替代窗口、锁、停采与状态检查。
 #   跨版本维护须先核定两脚本的版本和完整性，cd 到已核定运行树，按绝对路径调用固定工具并传 --stack-cwd。
@@ -87,9 +89,9 @@ case "$(uname -s 2>/dev/null)" in
 esac
 
 if [ "$existing" = 1 ]; then
-  case "${1-}" in --get|--resolve) deny_existing "查询请单独调用" ;; esac
+  case "${1-}" in --get|--resolve|--print-overlay-files) deny_existing "查询请单独调用" ;; esac
   env_stamp="$(file_stamp "$ENV_FILE")" || deny_existing "缺少原配置或无法核实文件"
-elif [[ "${1-}" = --get || "${1-}" = --resolve ]]; then
+elif [[ "${1-}" = --get || "${1-}" = --resolve || "${1-}" = --print-overlay-files ]]; then
   if [[ ! -e "$ENV_FILE" && ! -L "$ENV_FILE" ]]; then
     ENV_FILE="$ENV_EXAMPLE"
     env_src=deploy/env/.env.example
@@ -101,55 +103,100 @@ elif [ ! -f "$ENV_FILE" ]; then
   chmod 600 "$ENV_FILE"
 fi
 
-# 读 .env 里某个键的最后一个赋值（不 source，不展开；去掉首尾空白和成对引号）
+# 读取最后一个赋值，不 source、不做变量插值。直接赋给调用方的变量，保留路径末尾换行。
 env_get() {
-  local v
-  v="$(sed -n "s/^[[:space:]]*$1[[:space:]]*=//p" "$ENV_FILE" | tail -n 1)" || return 2
-  v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
-  case "$v" in \"*\") v="${v:1:${#v}-2}" ;; \'*\') v="${v:1:${#v}-2}" ;; esac
-  printf '%s' "$v"
+  local assignment='^[[:blank:]]*(export[[:blank:]]+)?([a-zA-Z_][a-zA-Z0-9_.-]*)[[:blank:]]*([=:])(.*)$'
+  local double_quoted='^"(([^"\\]|\\.)*)"'
+  local single_quoted="^'(([^'\\\\]|\\\\.)*)'"
+  local escape='^([^\\]*)\\(.)(.*)$'
+  local line name raw value quote pattern decoded char
+  printf -v "$2" '%s' ''
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line=${line%$'\r'}
+    [[ "$line" =~ $assignment ]] || continue
+    name=${BASH_REMATCH[2]}
+    raw=${BASH_REMATCH[4]}
+    value=${raw#"${raw%%[![:blank:]]*}"}
+    quote=${value:0:1}
+    case "$quote" in
+      '"') pattern=$double_quoted ;;
+      "'") pattern=$single_quoted ;;
+      *)
+        [[ "$name" = "$1" ]] || continue
+        raw=${raw%%[[:blank:]]\#*}
+        raw=${raw#"${raw%%[![:blank:]]*}"}
+        printf -v "$2" '%s' "${raw%"${raw##*[![:blank:]]}"}"
+        continue ;;
+    esac
+    # 跨行引号里的 KEY=... 也是值的一部分。
+    while [[ ! "$value" =~ $pattern ]]; do
+      if ! IFS= read -r line && [[ -z "$line" ]]; then
+        [[ "$name" != "$1" ]] && return 0
+        echo "$1 的引号未闭合" >&2
+        return 2
+      fi
+      value+=$'\n'"${line%$'\r'}"
+    done
+    [[ "$name" = "$1" ]] || continue
+    value=${BASH_REMATCH[1]}
+    decoded=''
+    while [[ "$value" =~ $escape ]]; do
+      decoded+=${BASH_REMATCH[1]}
+      char=${BASH_REMATCH[2]}
+      value=${BASH_REMATCH[3]}
+      case "$quote$char" in
+        "''"|'""'|'"\') decoded+=$char ;;
+        '"n') decoded+=$'\n' ;;
+        '"r') decoded+=$'\r' ;;
+        '"t') decoded+=$'\t' ;;
+        *) decoded+="\\$char" ;;
+      esac
+    done
+    printf -v "$2" '%s' "$decoded$value"
+  done < "$ENV_FILE"
+  return 0
 }
 valid_name() { [[ "$1" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; }
 
 shell_project="${COMPOSE_PROJECT_NAME-}"
 shell_prefix="${AIA_VOLUME_PREFIX-}"
-project="$(env_get COMPOSE_PROJECT_NAME)"; project_src="$env_src"
+env_get COMPOSE_PROJECT_NAME project; project_src="$env_src"
 if [ -z "$project" ]; then
   base="$(basename "$ROOT" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_-' '-')"
   project="aia-${base%-}"; project_src="工作树目录名派生"
 fi
-valid_name "$project" || { echo "COMPOSE_PROJECT_NAME=$project 不合法（只能小写字母/数字/-/_，字母或数字开头）" >&2; exit 2; }
-prefix="$(env_get AIA_VOLUME_PREFIX)"; prefix_src="$env_src"
+valid_name "$project" || { echo "COMPOSE_PROJECT_NAME 不合法（只能小写字母/数字/-/_，字母或数字开头）" >&2; exit 2; }
+env_get AIA_VOLUME_PREFIX prefix; prefix_src="$env_src"
 [ -n "$prefix" ] || { prefix="$project"; prefix_src="= 项目名"; }
-valid_name "$prefix" || { echo "AIA_VOLUME_PREFIX=$prefix 不合法" >&2; exit 2; }
+valid_name "$prefix" || { echo "AIA_VOLUME_PREFIX 不合法" >&2; exit 2; }
 if [ -n "$shell_project" ] && [ "$shell_project" != "$project" ]; then
-  echo "警告：忽略 shell 中导出的 COMPOSE_PROJECT_NAME=$shell_project，使用 $project（$project_src）。" >&2
+  echo "警告：忽略 shell 中导出的 COMPOSE_PROJECT_NAME，使用 $project_src。" >&2
 fi
 if [ -n "$shell_prefix" ] && [ "$shell_prefix" != "$prefix" ]; then
-  echo "警告：忽略 shell 中导出的 AIA_VOLUME_PREFIX=$shell_prefix，使用 $prefix（$prefix_src）。" >&2
+  echo "警告：忽略 shell 中导出的 AIA_VOLUME_PREFIX，使用 $prefix_src。" >&2
 fi
 export COMPOSE_PROJECT_NAME="$project" AIA_VOLUME_PREFIX="$prefix"
 shell_secrets="${AIA_SECRETS_DIR-}"
-secrets_dir="$(env_get AIA_SECRETS_DIR)"; secrets_src="$env_src"
+env_get AIA_SECRETS_DIR secrets_dir; secrets_src="$env_src"
 if [ -z "$secrets_dir" ]; then
   secrets_dir="${XDG_CONFIG_HOME:-$HOME/.config}/aia/secrets/$prefix"; secrets_src="按卷前缀派生"
 fi
-case "$secrets_dir" in /*) ;; *) echo "AIA_SECRETS_DIR=$secrets_dir 必须是绝对路径" >&2; exit 2 ;; esac
-case "$secrets_dir/" in "$ROOT"/*) echo "AIA_SECRETS_DIR 不能在仓库里（$secrets_dir）" >&2; exit 2 ;; esac
+case "$secrets_dir" in /*) ;; *) echo "AIA_SECRETS_DIR 必须是绝对路径" >&2; exit 2 ;; esac
+case "$secrets_dir/" in "$ROOT"/*) echo "AIA_SECRETS_DIR 不能在仓库里" >&2; exit 2 ;; esac
 if [ -n "$shell_secrets" ] && [ "$shell_secrets" != "$secrets_dir" ]; then
-  echo "警告：忽略 shell 中导出的 AIA_SECRETS_DIR=$shell_secrets，使用 $secrets_dir（$secrets_src）。" >&2
+  echo "警告：忽略 shell 中导出的 AIA_SECRETS_DIR，使用 $secrets_src。" >&2
 fi
 export AIA_SECRETS_DIR="$secrets_dir"
 image_src="shell"
 if [ -z "${AIA_BACKEND_IMAGE-}" ]; then
-  AIA_BACKEND_IMAGE="$(env_get AIA_BACKEND_IMAGE)"
+  env_get AIA_BACKEND_IMAGE AIA_BACKEND_IMAGE
   if [ -n "$AIA_BACKEND_IMAGE" ]; then image_src="$env_src"
   else image_src="项目名派生"; AIA_BACKEND_IMAGE="aia-backend:$project"; fi
   export AIA_BACKEND_IMAGE
 fi
 fe_src="shell"
 if [ -z "${AIA_FRONTEND_IMAGE-}" ]; then
-  AIA_FRONTEND_IMAGE="$(env_get AIA_FRONTEND_IMAGE)"
+  env_get AIA_FRONTEND_IMAGE AIA_FRONTEND_IMAGE
   if [ -n "$AIA_FRONTEND_IMAGE" ]; then fe_src="$env_src"
   else fe_src="项目名派生"; AIA_FRONTEND_IMAGE="aia-frontend:$project"; fi
   export AIA_FRONTEND_IMAGE
@@ -167,38 +214,76 @@ if [ "${1-}" = "--get" ]; then
   exit 0
 fi
 
-# TB-25（#901-FIX）：仓库内可选覆盖层。只有一份：amount-evidence（api/worker 挂日线成交额单位证据文件）。
-# 开关 = 变量 AIA_DAILY_AMOUNT_UNIT_FILE（shell 或 deploy/env/.env 里设，宿主机上证据文件的绝对路径）：
-#   未设 → 不附加（dev 回放 / CI / 新机器默认）；已设 → 对所有子命令一律附加，不按子命令或服务名挑选，
-#   这样 `config`/`ps`/`up` 看到的层集合恒一致（不依赖对 docker 选项的解析）。
-# 麦蕊模式不在任何覆盖层里写死：只由 AIA_PROFILE（dev 叠加回放层）或 deploy/env/.env 的 MAIRUI_MODE 一处决定。
-# 与 dev 层、live 档的关系：覆盖层不改 depends_on（x-app-depends 仍含 db-roles）。
+# 子命令 = 跳过 compose 全局选项（及其值）后的第一个参数。
+compose_subcmd() {
+  local a skip=0
+  for a in "$@"; do
+    if [ "$skip" = 1 ]; then skip=0; continue; fi
+    case "$a" in
+      -f|--file|-p|--project-name|--profile|--env-file|--project-directory|--workdir|--ansi|--progress|--parallel) skip=1 ;;
+      --file=*|--project-name=*|--profile=*|--env-file=*|--project-directory=*|--workdir=*|--ansi=*|--progress=*|--parallel=*|-f?*|-p?*) ;;
+      --compatibility|--compatibility=*|--dry-run|--dry-run=*|--all-resources|--all-resources=*|--verbose|--no-ansi) ;;
+      -*|*[[:space:]]*) return 0 ;;  # 未知选项可能带值，无法确定子命令时从严处理。
+      *) printf '%s' "$a"; return ;;
+    esac
+  done
+}
+nonstart_sub() {
+  case "$1" in
+    down|ps|logs|stop|kill|rm|exec|config|images|top|port|events|pause|unpause|ls|version|cp|wait|stats|attach) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+if [[ "${1-}" = --print-overlay-files ]]; then
+  sub=--print-overlay-files
+else
+  sub="$(compose_subcmd "$@")"
+fi
+
+# TB-25：amount-evidence 层给 api/worker 挂日线成交额单位证据文件。
 AMOUNT_OVERRIDE="$ROOT/deploy/compose/docker-compose.amount-evidence.yml"
 
-# 解析覆盖层开关，结果写入数组 OVERLAY_ARGS（`-f 路径` 对，必须放在 base/dev 之后、子命令之前）。
-# 开关已开但路径不是绝对路径、证据文件或覆盖层文件缺失 → 报错退出，不静默丢层。
+overlay_problem() {
+  local path=$2 message
+  if [[ "$path" = *[[:cntrl:]]* ]]; then printf -v path '%q' "$path"; fi
+  printf -v message "$1" "$path"
+  if ! nonstart_sub "$sub"; then
+    echo "$message" >&2
+    exit 2
+  fi
+  echo "警告：$message；继续执行 $sub。" >&2
+}
+
+# 按 Compose 的优先级解析：shell 已设置（含空串）优先，未设才读 .env。空串关闭。
+# 将同一个非空值导出给 Compose，再在 base/dev 后追加 -f 路径。
 OVERLAY_ARGS=()
 resolve_overlays() {
-  OVERLAY_ARGS=()
   local unit_file="${AIA_DAILY_AMOUNT_UNIT_FILE-}"
-  [ -n "$unit_file" ] || unit_file="$(env_get AIA_DAILY_AMOUNT_UNIT_FILE)"
+  [ "${AIA_DAILY_AMOUNT_UNIT_FILE+x}" ] || env_get AIA_DAILY_AMOUNT_UNIT_FILE unit_file
   [ -n "$unit_file" ] || return 0
-  case "$unit_file" in /*) ;; *) echo "AIA_DAILY_AMOUNT_UNIT_FILE=$unit_file 必须是绝对路径" >&2; exit 2 ;; esac
-  [ -f "$unit_file" ] || { echo "AIA_DAILY_AMOUNT_UNIT_FILE 指向的文件不存在：$unit_file" >&2; exit 2; }
-  [ -f "$AMOUNT_OVERRIDE" ] || { echo "缺少覆盖层文件：$AMOUNT_OVERRIDE" >&2; exit 2; }
-  OVERLAY_ARGS=(-f "$AMOUNT_OVERRIDE")
+  export AIA_DAILY_AMOUNT_UNIT_FILE="$unit_file"
+  if [[ "$unit_file" != /* ]]; then
+    # 相对值也可能是误填的连接串，诊断只点名开关。
+    overlay_problem "%s 必须是绝对路径" AIA_DAILY_AMOUNT_UNIT_FILE
+  elif [ ! -f "$unit_file" ]; then
+    overlay_problem "AIA_DAILY_AMOUNT_UNIT_FILE 指向的文件不存在：%s" "$unit_file"
+  fi
+  if [ -f "$AMOUNT_OVERRIDE" ]; then
+    OVERLAY_ARGS=(-f "$AMOUNT_OVERRIDE")
+  else
+    overlay_problem "缺少覆盖层文件：%s" "$AMOUNT_OVERRIDE"
+  fi
 }
-# 在任何 docker 调用之前先解析并校验开关（开关配错 → 退出码 2，不碰 docker）；--existing-only 不附加覆盖层。
+# 在调用 Docker 前校验开关。--existing-only 由固定维护命令和原栈标签校验层集合。
 if [ "$existing" = 0 ]; then resolve_overlays; fi
 
-# 只读自检：打印本次会附加的 base/dev 与覆盖层文件，不调用 docker。
+# 只读自检：缺 .env 时读 .env.example，打印层列表；配置错误时退出 2。
 if [ "${1-}" = "--print-overlay-files" ]; then
-  shift
   base_files=("$ROOT/deploy/compose/docker-compose.yml")
   case "$PROFILE" in
     dev) base_files+=("$ROOT/deploy/compose/docker-compose.dev.yml") ;;
     live) ;;
-    *) echo "未知 AIA_PROFILE=$PROFILE（可选 dev|live）" >&2; exit 2 ;;
+    *) echo "未知 AIA_PROFILE（可选 dev|live）" >&2; exit 2 ;;
   esac
   printf 'FILES=%s\n' "${base_files[*]}"
   printf 'OVERLAYS=%s\n' "${OVERLAY_ARGS[1]-}"
@@ -250,7 +335,7 @@ if [ "$existing" = 1 ]; then
   # Redis 可以保留自另一工作树，只验证数据服务的原项目、实例和卷，绝不重建它。
   stack_stamp() {
     local services=(api worker beat signal-rt ingest postgres redis nginx)
-    local ids id svc row head layers app_layers mount tpl observed all_ids
+    local ids id svc row head layers original_layers app_layers original_extra mount tpl observed all_ids
     local status image started tag=- digest records=()
     local names=() rows=() count=0
     for svc in "${services[@]}"; do names+=("$project-$svc-1"); done
@@ -287,17 +372,24 @@ if [ "$existing" = 1 ]; then
       [[ "$row" = "$head"* ]] || return 1
       row=${row#"$head"}
       layers=${row%%|*}
+      # Compose 给每个新容器标记整套配置文件；只接受一次精确的末尾覆盖层。
+      original_layers=${layers%",$AMOUNT_OVERRIDE"}
+      [[ ",$original_layers," != *",$AMOUNT_OVERRIDE,"* ]] || return 1
       if [[ "$svc" = api ]]; then
         app_layers="$base,$dev"
-        if [[ "$target" = frontend && "$layers" = "$app_layers,/"* ]]; then
-          app_layers="$layers"
+        if [[ "$target" = frontend && "$original_layers" = "$app_layers,/"* ]]; then
+          original_extra=${original_layers#"$app_layers,"}
+          [[ "$original_extra" != *,* ]] || return 1
+          app_layers="$original_layers"
+        elif (( ${#extra[@]} )) && [[ "${extra[0]}" = "$AMOUNT_OVERRIDE" ]]; then
+          [[ "$layers" != "$original_layers" ]] || return 1
         elif (( ${#extra[@]} )); then
           app_layers+=",${extra[0]}"
         fi
       fi
       case "$svc" in
-        api|ingest) [[ "$layers" = "$app_layers" ]] || return 1 ;;
-        *) [[ "$layers" = "$base,$dev" ]] || return 1 ;;
+        api|ingest) [[ "$original_layers" = "$app_layers" ]] || return 1 ;;
+        *) [[ "$original_layers" = "$base,$dev" ]] || return 1 ;;
       esac
       case "$svc" in
         api|worker) mount="bind:false:$key|" ;;
@@ -325,8 +417,6 @@ elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
   running_key="$(docker inspect "${project}-api-1" --format '{{range .Mounts}}{{if eq .Destination "/run/secrets/app_master_key"}}{{.Source}}{{end}}{{end}}' 2>/dev/null || true)"
   if [ -n "$running_key" ] && [ "$(dirname "$running_key")" != "$secrets_dir" ]; then
     echo "错误：本次解析的密钥目录与运行中栈的来源不一致，已停止（未写任何文件）。" >&2
-    echo "  本次解析：$secrets_dir" >&2
-    echo "  运行栈：  $(dirname "$running_key")" >&2
     echo "  请在运行栈所属环境（通常是 WSL/root）内执行 compose.sh。" >&2
     exit 2
   fi
@@ -344,7 +434,7 @@ fi
 AIA_DB_API_PASSWORD="$(tr -d '\n' < "$secrets_dir/db_password_aia_api")"
 AIA_DB_INGEST_PASSWORD="$(tr -d '\n' < "$secrets_dir/db_password_aia_ingest")"
 [[ "$AIA_DB_API_PASSWORD" =~ ^[0-9a-f]{16,}$ && "$AIA_DB_INGEST_PASSWORD" =~ ^[0-9a-f]{16,}$ ]] \
-  || { echo "$secrets_dir/db_password_aia_{api,ingest} 格式不对（应为十六进制，见 db-role-passwords.sh）" >&2; exit 2; }
+  || { echo "db_password_aia_{api,ingest} 格式不对（应为十六进制，见 db-role-passwords.sh）" >&2; exit 2; }
 export AIA_DB_API_PASSWORD AIA_DB_INGEST_PASSWORD
 
 # daemon 没起来（机器重启后）或 docker.sock ACL 丢失（dockerd 被别处重启）时，自动修复一次（T-O08）。
@@ -369,19 +459,6 @@ fi
 # 评审 75c233b m2 / 8cf9771 n1：子命令按“不启动容器”的白名单分级——白名单里的（ps/logs/config/down/stop 等）只告警，
 # 以检查模式运行（不迁移、不生成），免得 .env 与文件不一致时连 down.sh 都被挡住；白名单以外一律强制（拒绝即退出），
 # 包括 up/run/create/start/restart/watch/scale、认不出的名字、取不到子命令，以及 compose 将来新增的子命令。
-# 子命令 = 跳过 compose 全局选项（及其值）后的第一个参数。
-compose_subcmd() {
-  local a skip=0
-  for a in "$@"; do
-    if [ "$skip" = 1 ]; then skip=0; continue; fi
-    case "$a" in
-      -f|--file|-p|--project-name|--profile|--env-file|--project-directory|--ansi|--progress|--parallel) skip=1 ;;
-      -*) ;;
-      *) printf '%s' "$a"; return ;;
-    esac
-  done
-}
-sub="$(compose_subcmd "$@")"
 if [ "${existing:-0}" = 1 ]; then
   # 额外参数可让不支持维护模式的旧版校验器在解析参数时就拒绝。
   "$tool_root/deploy/scripts/app-master-key-ensure.sh" --existing-only "$secrets_dir" "$ENV_FILE" "$prefix" 2>/dev/null \
@@ -390,22 +467,19 @@ if [ "${existing:-0}" = 1 ]; then
   [[ "$now" = "$original_stack" ]] || deny_existing "服务或挂载发生变化"
   now="$(file_stamp "${required[@]}")" || deny_existing "必需文件已不可核实"
   [[ "$now" = "$original_files" ]] || deny_existing "必需文件发生变化"
+elif nonstart_sub "$sub"; then
+  rc=0
+  AIA_KEYCHECK_ONLY=1 AIA_DOCKER="${DOCKER[*]}" "$ROOT/deploy/scripts/app-master-key-ensure.sh" "$secrets_dir" "$ENV_FILE" "$prefix" >&2 || rc=$?
+  [ "$rc" = 0 ] || echo "警告：app_master_key 检查未通过（退出码 $rc，原因见上）；“$sub” 不启动容器，继续执行；up/run/create/start/restart 等会被拒绝。" >&2
 else
-  case "$sub" in
-    down|ps|logs|stop|kill|rm|exec|config|images|top|port|events|pause|unpause|ls|version|cp|wait|stats|attach)
-      rc=0
-      AIA_KEYCHECK_ONLY=1 AIA_DOCKER="${DOCKER[*]}" "$ROOT/deploy/scripts/app-master-key-ensure.sh" "$secrets_dir" "$ENV_FILE" "$prefix" >&2 || rc=$?
-      [ "$rc" = 0 ] || echo "警告：app_master_key 检查未通过（退出码 $rc，原因见上）；“$sub” 不启动容器，继续执行；up/run/create/start/restart 等会被拒绝。" >&2 ;;
-    *)
-      AIA_DOCKER="${DOCKER[*]}" "$ROOT/deploy/scripts/app-master-key-ensure.sh" "$secrets_dir" "$ENV_FILE" "$prefix" >&2 || exit $? ;;
-  esac
+  AIA_DOCKER="${DOCKER[*]}" "$ROOT/deploy/scripts/app-master-key-ensure.sh" "$secrets_dir" "$ENV_FILE" "$prefix" >&2 || exit $?
 fi
 
 FILES=(-f "$ROOT/deploy/compose/docker-compose.yml")
 case "$PROFILE" in
   dev)  FILES+=(-f "$ROOT/deploy/compose/docker-compose.dev.yml") ;;
   live) ;;
-  *) echo "未知 AIA_PROFILE=$PROFILE（可选 dev|live）" >&2; exit 2 ;;
+  *) echo "未知 AIA_PROFILE（可选 dev|live）" >&2; exit 2 ;;
 esac
 
 if [[ "$existing" = 1 ]]; then check_age; fi

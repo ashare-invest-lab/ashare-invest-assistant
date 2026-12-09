@@ -8,8 +8,9 @@
 # - 从 compose config --services 及 restart/depends_on 判别服务（主机需 python3）：
 #   先按依赖顺序用 --exit-code-from 跑一次性任务（migrate → timescale-apply → db-roles，
 #   允许带起 postgres/redis），再对常驻服务用 --wait；任务非 0 立即停止并提示查看日志
-# - 可选覆盖层 amount-evidence 由 compose.sh 在 AIA_DAILY_AMOUNT_UNIT_FILE 已设时对所有子命令一律附加
-#   （up.sh 不检查覆盖层文件，缺文件由 compose.sh 报错）；麦蕊模式不在覆盖层里，只由 AIA_PROFILE / .env 决定。
+# - amount-evidence 开关以 shell 已设的 AIA_DAILY_AMOUNT_UNIT_FILE 优先（空串关闭），未设才读 .env。
+#   开启后路径无效或文件缺失时，compose.sh 的 config/ps 告警继续，up 拒绝启动；覆盖层存在时仍用于 config/ps。
+#   compose.sh --print-overlay-files 只读校验，缺 .env 时读 .env.example。麦蕊模式由 AIA_PROFILE / .env 决定。
 # - 额外 up 参数继续透传；服务名限定启动范围（含依赖），--no-deps 则只启动显式指定的服务。
 #   -d/--wait/--wait-timeout、--scale 与日志服务选择参数只用于常驻阶段；
 #   构建/拉取等参数用于两阶段，AIA_UP_BUILD=0 对两阶段均生效。

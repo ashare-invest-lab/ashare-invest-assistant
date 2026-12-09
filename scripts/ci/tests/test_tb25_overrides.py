@@ -21,13 +21,21 @@ AMOUNT = "docker-compose.amount-evidence.yml"
 SWITCH = "AIA_DAILY_AMOUNT_UNIT_FILE"
 EVIDENCE_ENV = "DAILY_AMOUNT_UNIT_EVIDENCE"
 EVIDENCE_TARGET = "/run/aia-daily-amount-unit.json"
+LIMITS_TARGET = "/etc/nginx/aia-limits.conf"
 
 STUB = r"""#!/bin/bash
 set -eu
 printf '%s\n' "${1-}" >> "$DOCKER_CALLS"
 case "$1" in
   info|inspect) ;;
-  compose) printf '%s\0' "$@" > "$DOCKER_ARGV" ;;
+  compose)
+    printf '%s\0' "$@" > "$DOCKER_ARGV"
+    printf '%s\0' "${AIA_DAILY_AMOUNT_UNIT_FILE-<unset>}" "$COMPOSE_PROJECT_NAME" "$AIA_VOLUME_PREFIX" \
+      "$AIA_SECRETS_DIR" "$AIA_BACKEND_IMAGE" "$AIA_FRONTEND_IMAGE" > "$DOCKER_ENV"
+    if [[ -n "${REAL_CONFIG_DOCKER-}" ]]; then
+      [[ "${*: -3}" == 'config --format json' ]] || exit 99
+      exec "$REAL_CONFIG_DOCKER" "$@"
+    fi ;;
   *) exit 99 ;;
 esac
 """
@@ -86,6 +94,7 @@ def _run_wrapper(
             "PATH": f"{tmp_path / 'bin'}{os.pathsep}{os.defpath}",
             "DOCKER_CALLS": str(tmp_path / "docker-calls"),
             "DOCKER_ARGV": str(tmp_path / "docker-argv"),
+            "DOCKER_ENV": str(tmp_path / "docker-env"),
             "AIA_PROFILE": profile,
             **variables,
         },
@@ -106,6 +115,10 @@ def _compose_files(directory: Path, profile: str, enabled: bool) -> list[Path]:
 
 def _file_flags(files: list[Path]) -> list[str]:
     return [arg for path in files for arg in ("-f", str(path))]
+
+
+def _docker_record(stack: Path, name: str) -> list[str]:
+    return (stack.parent / name).read_text(encoding="utf-8").split("\0")[:-1]
 
 
 @pytest.mark.parametrize("profile", ["dev", "live"])
@@ -130,42 +143,115 @@ def test_overlay_layers_in_forwarded_argv(
     assert result.returncode == 0, result.stderr
 
     directory = fake_stack / COMPOSE_DIR
-    argv = (fake_stack.parent / "docker-argv").read_text(encoding="utf-8").split("\0")
+    argv = _docker_record(fake_stack, "docker-argv")
     assert argv == [
         "compose", "-p", "tb25-fixture",
         "--project-directory", str(directory),
         "--env-file", str(fake_stack / "deploy/env/.env"),
         *_file_flags(_compose_files(directory, profile, enabled)),
-        *args, "",
+        *args,
     ]
 
 
-def test_switch_can_be_read_from_fixture_env(fake_stack: Path, evidence_file: Path) -> None:
-    with (fake_stack / "deploy/env/.env").open("a", encoding="utf-8") as env_file:
-        env_file.write(f'{SWITCH}="{evidence_file}"\n')
-
-    result = _run_wrapper(fake_stack, "live", "ps", "--format", "json")
-    assert result.returncode == 0, result.stderr
-    argv = (fake_stack.parent / "docker-argv").read_text(encoding="utf-8").split("\0")
-    assert argv[-6:] == ["-f", str(fake_stack / COMPOSE_DIR / AMOUNT), "ps", "--format", "json", ""]
-
-
-@pytest.mark.parametrize("profile", ["dev", "live"])
-@pytest.mark.parametrize("invalid", ["relative", "missing"])
-def test_bad_evidence_path_stops_before_docker(
-    fake_stack: Path, evidence_file: Path, profile: str, invalid: str
+@pytest.mark.parametrize("quote", ["", "'", '"'], ids=["unquoted", "single-quoted", "double-quoted"])
+@pytest.mark.parametrize("shell_value", [None, "", "other"], ids=["unset", "empty", "nonempty"])
+def test_switch_precedence_and_normalization(
+    fake_stack: Path, evidence_file: Path, quote: str, shell_value: str | None
 ) -> None:
-    if invalid == "relative":
-        path = evidence_file.name
-        diagnostic = "绝对路径"
-    else:
-        path = str(evidence_file.with_name("missing.json"))
-        diagnostic = "不存在"
+    # A nonempty-only shell test reopens the layer for an empty override; missing export or stripping every # corrupts interpolation.
+    evidence_file = evidence_file.rename(evidence_file.with_name("synthetic#amount evidence.json"))
+    other = evidence_file.with_name("other.json")
+    other.write_text("{}\n", encoding="utf-8")
+    with (fake_stack / "deploy/env/.env").open("a", encoding="utf-8") as env_file:
+        env_file.write(f"{SWITCH}={quote}{evidence_file}{quote}\t# evidence fixture\n")
+    variables = {} if shell_value is None else {SWITCH: str(other) if shell_value else ""}
+    expected = variables.get(SWITCH, str(evidence_file))
+    args = ("ps", "-q", "postgres")
+    result = _run_wrapper(fake_stack, "live", *args, **variables)
+    assert result.returncode == 0, result.stderr
+    assert _docker_record(fake_stack, "docker-argv")[7:] == [
+        *_file_flags(_compose_files(fake_stack / COMPOSE_DIR, "live", bool(expected))), *args,
+    ]
+    assert _docker_record(fake_stack, "docker-env")[0] == expected
 
-    result = _run_wrapper(fake_stack, profile, "up", "api", **{SWITCH: path})
+
+def test_shared_dotenv_keys_ignore_trailing_comments(fake_stack: Path) -> None:
+    # Parsing the raw right-hand side leaks comments into project/volume names, secret paths or image tags.
+    secrets_dir = fake_stack.parent / "placeholders"
+    (fake_stack / "deploy/env/.env").write_text(
+        "COMPOSE_PROJECT_NAME=comment-project # comment\n"
+        "AIA_VOLUME_PREFIX='comment-volume' # comment\n"
+        f'AIA_SECRETS_DIR="{secrets_dir}" # comment\n'
+        "AIA_BACKEND_IMAGE=synthetic-backend:fixture # comment\n"
+        "AIA_FRONTEND_IMAGE='synthetic-frontend:fixture' # comment\n",
+        encoding="utf-8",
+    )
+    result = _run_wrapper(fake_stack, "live", "config")
+    assert result.returncode == 0, result.stderr
+    assert _docker_record(fake_stack, "docker-argv")[1:3] == ["-p", "comment-project"]
+    assert _docker_record(fake_stack, "docker-env")[1:] == [
+        "comment-project", "comment-volume", str(secrets_dir), "synthetic-backend:fixture", "synthetic-frontend:fixture",
+    ]
+
+
+@pytest.mark.parametrize("value", ['"" # off', "'' # off", " # off"])
+def test_empty_dotenv_switch_with_comment_is_off(fake_stack: Path, value: str) -> None:
+    # Keeping the trailing comment would turn a disabled switch into a relative evidence path.
+    with (fake_stack / "deploy/env/.env").open("a", encoding="utf-8") as env_file:
+        env_file.write(f"{SWITCH}={value}\n")
+    result = _run_wrapper(fake_stack, "live", "up", "nginx")
+    assert result.returncode == 0, result.stderr
+    assert _docker_record(fake_stack, "docker-argv")[7:] == [
+        "-f", str(fake_stack / COMPOSE_DIR / BASE), "up", "nginx",
+    ]
+
+
+def _invalid_overlay(stack: Path, evidence: Path, invalid: str) -> tuple[str, str]:
+    if invalid == "relative":
+        return evidence.name, f"{SWITCH} 必须是绝对路径"
+    if invalid == "missing-evidence":
+        missing = evidence.with_name("missing.json")
+        return str(missing), f"{SWITCH} 指向的文件不存在：{missing}"
+    overlay = stack / COMPOSE_DIR / AMOUNT
+    overlay.unlink()
+    return str(evidence), f"缺少覆盖层文件：{overlay}"
+
+
+@pytest.mark.parametrize("invalid", ["relative", "missing-evidence", "missing-yml"])
+@pytest.mark.parametrize("args", [
+    ("up", "nginx"), ("run", "--rm", "ingest"), ("start",), ("restart", "api"), ("create",), ("build",), ("pull",),
+    ("--unknown-option", "ps", "up"), ("ps\n",), ("-f", "ps", "up"),
+    ("--profile", "ps", "up", "worker"), ("--workdir", "ps", "up"),
+    ("unknown",), (), ("--profile", "ps"), ("--print-overlay-files", "ps"),
+])
+def test_invalid_overlay_blocks_starting_commands_before_docker(
+    fake_stack: Path, evidence_file: Path, invalid: str, args: tuple[str, ...]
+) -> None:
+    # Always warning, allowing unaffected services to start, or reading a global option's value as the subcommand would reach Docker.
+    path, diagnostic = _invalid_overlay(fake_stack, evidence_file, invalid)
+    result = _run_wrapper(fake_stack, "live", *args, **{SWITCH: path})
     assert result.returncode == 2, result.stderr
-    assert not (fake_stack.parent / "docker-calls").exists(), "invalid evidence path reached Docker"
-    assert SWITCH in result.stderr and diagnostic in result.stderr
+    assert not (fake_stack.parent / "docker-calls").exists()
+    assert diagnostic in result.stderr
+
+
+@pytest.mark.parametrize("invalid", ["relative", "missing-evidence", "missing-yml"])
+@pytest.mark.parametrize("args", [
+    ("-f", "x", "ps"), ("--profile", "*", "down"), ("--no-ansi", "ps"), ("--dry-run=false", "ps"), ("ps", "-q", "postgres"), ("down",), ("stop", "worker"), ("logs", "-f", "api"),
+    ("config", "--services"), ("--profile", "*", "config", "--format", "json"),
+])
+def test_invalid_overlay_warns_and_forwards_nonstarting_commands(
+    fake_stack: Path, evidence_file: Path, invalid: str, args: tuple[str, ...]
+) -> None:
+    # Rejecting every command strands running stacks; dropping a present overlay changes the forwarded layer set.
+    path, diagnostic = _invalid_overlay(fake_stack, evidence_file, invalid)
+    result = _run_wrapper(fake_stack, "dev", *args, **{SWITCH: path})
+    assert result.returncode == 0, result.stderr
+    assert f"警告：{diagnostic}" in result.stderr
+    assert _docker_record(fake_stack, "docker-argv")[7:] == [
+        *_file_flags(_compose_files(fake_stack / COMPOSE_DIR, "dev", invalid != "missing-yml")), *args,
+    ]
+    assert _docker_record(fake_stack, "docker-env")[0] == path
 
 
 @pytest.mark.parametrize("enabled", [False, True], ids=["off", "on"])
@@ -190,12 +276,34 @@ def test_print_overlay_files(
     fake_stack: Path, evidence_file: Path, profile: str, enabled: bool
 ) -> None:
     variables = {SWITCH: str(evidence_file)} if enabled else {}
+    config = fake_stack / "deploy/env/.env"
+    config.chmod(0o644)
+    before = config.stat().st_ctime_ns
     result = _run_wrapper(fake_stack, profile, "--print-overlay-files", **variables)
+    assert config.stat().st_ctime_ns == before
     assert result.returncode == 0, result.stderr
     directory = fake_stack / COMPOSE_DIR
     expected_files = " ".join(map(str, _compose_files(directory, profile, False)))
     expected_overlay = str(directory / AMOUNT) if enabled else ""
     assert result.stdout.splitlines() == [f"FILES={expected_files}", f"OVERLAYS={expected_overlay}"]
+    assert not (fake_stack.parent / "docker-calls").exists()
+
+
+def test_print_overlay_files_uses_example_without_initializing(fake_stack: Path, evidence_file: Path) -> None:
+    # Copying .env.example and chmod'ing it before printing creates a file in the read-only path.
+    env_file = fake_stack / "deploy/env/.env"
+    example = env_file.with_name(".env.example")
+    env_file.unlink()
+    example.write_text(f'{SWITCH}="{evidence_file}" # fixture\n', encoding="utf-8")
+    example.chmod(0o644)
+    before = example.stat()
+    env_dir_ctime = example.parent.stat().st_ctime_ns
+    result = _run_wrapper(fake_stack, "live", "--print-overlay-files")
+    assert result.returncode == 0, result.stderr
+    assert f"OVERLAYS={fake_stack / COMPOSE_DIR / AMOUNT}" in result.stdout.splitlines()
+    assert not env_file.exists()
+    assert example.parent.stat().st_ctime_ns == env_dir_ctime
+    assert example.stat().st_ctime_ns == before.st_ctime_ns
     assert not (fake_stack.parent / "docker-calls").exists()
 
 
@@ -228,6 +336,31 @@ def docker_cli(tmp_path_factory: pytest.TempPathFactory) -> str:
     return docker
 
 
+@pytest.mark.parametrize("case", ["unset-uses-dotenv", "empty-disables", "missing-evidence-warns"])
+def test_wrapper_switch_precedence_with_real_config(
+    fake_stack: Path, evidence_file: Path, docker_cli: str, case: str,
+) -> None:
+    # Attaching the amount layer despite an empty shell override makes real Compose fail its :? interpolation.
+    for name in (BASE, AMOUNT):
+        shutil.copyfile(REPO / COMPOSE_DIR / name, fake_stack / COMPOSE_DIR / name)
+    with (fake_stack / "deploy/env/.env").open("a", encoding="utf-8") as env_file:
+        env_file.write(f'{SWITCH}="{evidence_file}" # fixture\nPOSTGRES_PASSWORD=placeholder\n')
+    if case == "missing-evidence-warns":
+        evidence_file.unlink()
+    variables = {SWITCH: ""} if case == "empty-disables" else {}
+    result = _run_wrapper(
+        fake_stack, "live", "config", "--format", "json",
+        REAL_CONFIG_DOCKER=docker_cli, DOCKER_CONFIG=str(fake_stack.parent / "docker-config"), **variables,
+    )
+    assert result.returncode == 0, result.stderr
+    if case == "missing-evidence-warns":
+        assert f"警告：{SWITCH} 指向的文件不存在：{evidence_file}" in result.stderr
+    services = json.loads(result.stdout)["services"]
+    for service in ("api", "worker"):
+        sources = [mount["source"] for mount in services[service]["volumes"] if mount["target"] == EVIDENCE_TARGET]
+        assert sources == ([] if case == "empty-disables" else [str(evidence_file)])
+
+
 @pytest.mark.parametrize("profile", ["dev", "live"])
 @pytest.mark.parametrize("enabled", [False, True], ids=["off", "on"])
 @pytest.mark.parametrize("mairui_mode", [None, "live"], ids=["default-mode", "explicit-live-mode"])
@@ -246,11 +379,12 @@ def test_rendered_compose(
     }
     if enabled:
         env[SWITCH] = str(evidence_file)
-    if mairui_mode is not None:
-        env["MAIRUI_MODE"] = mairui_mode
+    env_file = tmp_path / ".env"
+    mode_config = f"MAIRUI_MODE={mairui_mode}\nREALTIME_QUOTES_SOURCE=mairui\n" if mairui_mode else ""
+    env_file.write_text(mode_config, encoding="utf-8")
     files = _compose_files(REPO / COMPOSE_DIR, profile, enabled)
     result = subprocess.run(
-        [docker_cli, "compose", *_file_flags(files), "--profile", "*", "config", "--format", "json"],
+        [docker_cli, "compose", "--env-file", str(env_file), *_file_flags(files), "--profile", "*", "config", "--format", "json"],
         cwd=tmp_path,
         env=env,
         capture_output=True,
@@ -279,8 +413,20 @@ def test_rendered_compose(
             assert EVIDENCE_ENV not in environment, name
             assert mounts == [], (name, mounts)
 
+    # An added gateway mount could replace the limit file only with the amount layer enabled.
+    limits_file = "limits.dev.conf" if profile == "dev" else "limits.conf"
+    limits_mounts = [mount for mount in services["nginx"]["volumes"] if mount["target"] == LIMITS_TARGET]
+    assert len(limits_mounts) == 1
+    assert limits_mounts[0]["source"] == str(REPO / "deploy/nginx" / limits_file)
+    assert limits_mounts[0]["read_only"] is True
+
+    # A missing api key, a hard-coded base value or a dev interpolation would diverge from ingest.
     expected_mode = "live" if profile == "live" and mairui_mode == "live" else "replay"
-    assert services["ingest"]["environment"]["MAIRUI_MODE"] == expected_mode
+    expected_source = "mairui" if mairui_mode == "live" else "off"
+    for name in ("api", "ingest"):
+        environment = services[name]["environment"]
+        assert environment["MAIRUI_MODE"] == expected_mode, name
+        assert environment["REALTIME_QUOTES_SOURCE"] == expected_source, name
     for name in ("api", "worker", "ingest"):
         assert services[name]["depends_on"]["db-roles"]["condition"] == "service_completed_successfully", name
     for name, service in services.items():
@@ -299,3 +445,68 @@ def test_amount_overlay_text_has_no_mode_or_host_overrides() -> None:
 
 def test_d1_overlay_removed() -> None:
     assert not (REPO / COMPOSE_DIR / "docker-compose.d1-override.yml").exists()
+
+
+@pytest.mark.parametrize("assignment,filename", [
+    ("export {key}='{path}' # fixture", "exported # path"),
+    ('{key}="{path}" # fixture', 'double"quote'),
+    ("{key}='{path}' # fixture", "single'quote"),
+    ("{key}='{path}' # fixture", "two\nlines\n"),
+])
+def test_dotenv_evidence_filename(fake_stack: Path, assignment: str, filename: str) -> None:
+    # A line-based grep or retaining the quote escape selects a different bind source.
+    path = fake_stack.parent / filename
+    path.touch()
+    encoded = str(path).replace('"', r'\"').replace("'", r"\'")
+    with (fake_stack / "deploy/env/.env").open("a") as config:
+        config.write(assignment.format(key=SWITCH, path=encoded) + "\n")
+    result = _run_wrapper(fake_stack, "live", "up", "api")
+    assert result.returncode == 0, result.stderr
+    assert str(fake_stack / COMPOSE_DIR / AMOUNT) in _docker_record(fake_stack, "docker-argv")
+    assert _docker_record(fake_stack, "docker-env")[0] == str(path)
+
+
+def test_assignment_inside_multiline_value_is_data(fake_stack: Path) -> None:
+    with (fake_stack / "deploy/env/.env").open("a") as config:
+        config.write(f"FIXTURE_DESCRIPTION='first line\n{SWITCH}=unrelated-fixture-text\nlast line'\n")
+    result = _run_wrapper(fake_stack, "live", "--print-overlay-files")
+    assert result.returncode == 0
+    assert "OVERLAYS=" in result.stdout.splitlines()
+    assert "unrelated-fixture-text" not in result.stderr
+
+
+def test_shell_filename_is_literal(fake_stack: Path) -> None:
+    path = fake_stack.parent / "literal ; $HOME [*] #\nnext line"
+    path.touch()
+    result = _run_wrapper(fake_stack, "dev", "up", **{SWITCH: str(path)})
+    assert result.returncode == 0, result.stderr
+    assert _docker_record(fake_stack, "docker-env")[0] == str(path)
+    assert _docker_record(fake_stack, "docker-argv")[-3:] == ["-f", str(fake_stack / COMPOSE_DIR / AMOUNT), "up"]
+
+
+@pytest.mark.parametrize("key", ["COMPOSE_PROJECT_NAME", "AIA_VOLUME_PREFIX", "AIA_SECRETS_DIR"])
+def test_invalid_setting_diagnostic_only_names_the_key(fake_stack: Path, key: str) -> None:
+    with (fake_stack / "deploy/env/.env").open("a") as config:
+        config.write(f"{key}='unrelated fixture value' # fixture\n")
+    result = _run_wrapper(fake_stack, "dev", "--print-overlay-files")
+    assert result.returncode == 2
+    assert key in result.stderr and "unrelated fixture value" not in result.stderr
+
+
+def test_missing_multiline_filename_has_one_diagnostic(fake_stack: Path) -> None:
+    path = str(fake_stack.parent / "missing\nfixture")
+    result = _run_wrapper(fake_stack, "live", "up", **{SWITCH: path})
+    assert result.returncode == 2
+    assert len(result.stderr.splitlines()) == 1 and SWITCH in result.stderr
+    assert not (fake_stack.parent / "docker-calls").exists()
+
+
+@pytest.mark.parametrize("command,expected_rc", [("up", 2), ("ps", 0)])
+def test_non_path_switch_value_stays_out_of_diagnostics(fake_stack: Path, command: str, expected_rc: int) -> None:
+    # A misplaced connection string is not an evidence pathname.
+    marker = "fixture://unrelated-setting.invalid/example"
+    with (fake_stack / "deploy/env/.env").open("a") as config:
+        config.write(f"{SWITCH}={marker}\n")
+    result = _run_wrapper(fake_stack, "dev", command)
+    assert result.returncode == expected_rc and SWITCH in result.stderr
+    assert marker not in result.stderr

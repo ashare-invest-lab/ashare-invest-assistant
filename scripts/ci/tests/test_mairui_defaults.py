@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 import check_mairui_defaults as cmd
 from conftest import REPO, write
 
@@ -13,8 +15,25 @@ def test_repo_defaults_are_safe() -> None:
 
 
 def baseline(repo: Path) -> None:
-    write(repo, "deploy/compose/docker-compose.yml", "services:\n  ingest:\n    environment:\n      MAIRUI_MODE: ${MAIRUI_MODE:-replay}\n      DAILY_BARS_SOURCE: off\n")
-    write(repo, "deploy/compose/docker-compose.dev.yml", "services:\n  ingest:\n    environment:\n      MAIRUI_MODE: replay\n")
+    write(repo, cmd.BASE_COMPOSE.as_posix(), """services:
+  api:
+    environment:
+      MAIRUI_MODE: ${MAIRUI_MODE:-replay}
+      REALTIME_QUOTES_SOURCE: ${REALTIME_QUOTES_SOURCE:-off}
+  ingest:
+    environment:
+      MAIRUI_MODE: ${MAIRUI_MODE:-replay}
+      REALTIME_QUOTES_SOURCE: ${REALTIME_QUOTES_SOURCE:-off}
+      DAILY_BARS_SOURCE: off
+""")
+    write(repo, cmd.DEV_COMPOSE.as_posix(), """services:
+  api:
+    environment:
+      MAIRUI_MODE: replay
+  ingest:
+    environment:
+      MAIRUI_MODE: replay
+""")
     write(repo, "deploy/env/.env.example", "MAIRUI_MODE=replay\nDAILY_BARS_SOURCE=off\n")
     write(
         repo,
@@ -64,13 +83,44 @@ def test_list_live_interpolation_is_rejected(tmp_path: Path) -> None:
     assert any("docker-compose.yml:ingest/MAIRUI_MODE" in error for error in cmd.check(tmp_path))
 
 
-def test_dev_ingest_is_required_and_replay(tmp_path: Path) -> None:
+@pytest.mark.parametrize("service", ["api", "ingest"])
+@pytest.mark.parametrize("mode", [None, "live", "${MAIRUI_MODE:-replay}"])
+def test_dev_mode_requires_literal_replay(tmp_path: Path, service: str, mode: str | None) -> None:
     baseline(tmp_path)
-    write(tmp_path, "deploy/compose/docker-compose.dev.yml", "services:\n  api:\n    environment: {}\n")
-    errors = cmd.check(tmp_path)
-    assert any("docker-compose.dev.yml:ingest/MAIRUI_MODE" in error for error in errors)
-    write(tmp_path, "deploy/compose/docker-compose.dev.yml", "services:\n  ingest:\n    environment:\n      MAIRUI_MODE: ${MAIRUI_MODE:-replay}\n")
-    assert any("docker-compose.dev.yml:ingest/MAIRUI_MODE" in error for error in cmd.check(tmp_path))
+    # Looking only at ingest, accepting a missing setting or allowing a replay fallback would let dev api use live mode.
+    path = tmp_path / cmd.DEV_COMPOSE
+    original = f"  {service}:\n    environment:\n      MAIRUI_MODE: replay\n"
+    replacement = "" if mode is None else original.replace("replay\n", f"{mode}\n")
+    path.write_text(path.read_text(encoding="utf-8").replace(original, replacement), encoding="utf-8")
+    assert any(f"docker-compose.dev.yml:{service}/MAIRUI_MODE" in error for error in cmd.check(tmp_path))
+
+
+@pytest.mark.parametrize("service", ["api", "ingest"])
+@pytest.mark.parametrize("key,default,value", [
+    ("MAIRUI_MODE", "replay", None),
+    ("MAIRUI_MODE", "replay", "${MAIRUI_MODE:-live}"),
+    ("MAIRUI_MODE", "replay", "replay"),
+    ("REALTIME_QUOTES_SOURCE", "off", None),
+    ("REALTIME_QUOTES_SOURCE", "off", "${REALTIME_QUOTES_SOURCE:-mairui}"),
+    ("REALTIME_QUOTES_SOURCE", "off", "off"),
+])
+def test_base_requires_interpolated_defaults(
+    tmp_path: Path, service: str, key: str, default: str, value: str | None,
+) -> None:
+    baseline(tmp_path)
+    # A presence-only check misses open defaults; a literal-only fallback prevents .env from controlling live.
+    path = tmp_path / cmd.BASE_COMPOSE
+    before, definition = path.read_text(encoding="utf-8").split(f"  {service}:\n", 1)
+    original = f"      {key}: ${{{key}:-{default}}}\n"
+    replacement = "" if value is None else f"      {key}: {value}\n"
+    path.write_text(before + f"  {service}:\n" + definition.replace(original, replacement, 1), encoding="utf-8")
+    assert any(f"docker-compose.yml:{service}/{key}" in error for error in cmd.check(tmp_path))
+
+
+def _add_api_environment(repo: Path, entries: str) -> None:
+    path = repo / cmd.BASE_COMPOSE
+    marker = "  api:\n    environment:\n"
+    path.write_text(path.read_text(encoding="utf-8").replace(marker, marker + entries, 1), encoding="utf-8")
 
 
 def test_source_live_interpolation_is_rejected(tmp_path: Path) -> None:
@@ -178,13 +228,13 @@ def test_new_switch_live_is_rejected(tmp_path: Path) -> None:
 
 def test_new_switch_off_is_accepted(tmp_path: Path) -> None:
     baseline(tmp_path)
-    write(tmp_path, "deploy/compose/docker-compose.yml", "services:\n  api:\n    environment:\n      MAIRUI_QUOTES_ENABLED: ${MAIRUI_QUOTES_ENABLED:-off}\n      INTRADAY_QUOTES_ENABLED: false\n      PRICES_SOURCE: replay\n")
+    _add_api_environment(tmp_path, "      MAIRUI_QUOTES_ENABLED: ${MAIRUI_QUOTES_ENABLED:-off}\n      INTRADAY_QUOTES_ENABLED: false\n      PRICES_SOURCE: replay\n")
     assert cmd.check(tmp_path) == []
 
 
 def test_non_switch_mairui_key_is_exempt(tmp_path: Path) -> None:
     baseline(tmp_path)
-    write(tmp_path, "deploy/compose/docker-compose.yml", "services:\n  api:\n    environment:\n      MAIRUI_QUOTES_URL: https://example.invalid\n      MAIRUI_QUOTES_TIMEOUT_S: 30\n      MAIRUI_QUOTES_TOKEN_FILE: /run/secrets/token\n")
+    _add_api_environment(tmp_path, "      MAIRUI_QUOTES_URL: https://example.invalid\n      MAIRUI_QUOTES_TIMEOUT_S: 30\n      MAIRUI_QUOTES_TOKEN_FILE: /run/secrets/token\n")
     assert cmd.check(tmp_path) == []
 
 
@@ -214,7 +264,7 @@ def test_inherited_switch_values_are_rejected(tmp_path: Path) -> None:
 
 def test_empty_fallback_interpolation_is_accepted(tmp_path: Path) -> None:
     baseline(tmp_path)
-    write(tmp_path, "deploy/compose/docker-compose.yml", "services:\n  api:\n    environment:\n      MAIRUI_QUOTES_ENABLED: ${MAIRUI_QUOTES_ENABLED:-}\n")
+    _add_api_environment(tmp_path, "      MAIRUI_QUOTES_ENABLED: ${MAIRUI_QUOTES_ENABLED:-}\n")
     assert cmd.check(tmp_path) == []
 
 
@@ -284,4 +334,19 @@ class Settings:
     daily_bars_source: Literal['off', 'mairui'] = Field(default='off')
 """,
     )
+    assert cmd.check(tmp_path) == []
+
+
+@pytest.mark.parametrize("setting", ["export MAIRUI_MODE=live", "MAIRUI_MODE: live", "export REALTIME_QUOTES_SOURCE=mairui"])
+def test_env_example_compose_assignment_forms(tmp_path: Path, setting: str) -> None:
+    baseline(tmp_path)
+    with (tmp_path / cmd.ENV_EXAMPLE).open("a") as example:
+        example.write(setting + "\n")
+    key = "REALTIME_QUOTES_SOURCE" if "SOURCE" in setting else "MAIRUI_MODE"
+    assert any(f".env.example:{key}" in e for e in cmd.check(tmp_path))
+
+
+def test_safe_env_example_comments(tmp_path: Path) -> None:
+    baseline(tmp_path)
+    write(tmp_path, str(cmd.ENV_EXAMPLE), "export MAIRUI_MODE='replay' # fixture\nREALTIME_QUOTES_SOURCE=off # fixture\n")
     assert cmd.check(tmp_path) == []

@@ -309,7 +309,50 @@ def test_registered_amount_overlay_cannot_override_nginx(gw_repo: Path, field: s
     write(gw_repo, AMOUNT_OVERLAY, f"services:\n  nginx:\n{body}")
     errors = cgl.check_dynamic_upstream(gw_repo)
     assert any(f"{AMOUNT_OVERLAY}: 叠加文件不得覆盖 nginx {field}" in error for error in errors), errors
+    assert any(f"{AMOUNT_OVERLAY}: services/nginx" in error and field in error for error in errors), errors
     assert not any("只允许" in error for error in errors), errors
+
+
+@pytest.mark.parametrize("field,value", [
+    ("volumes", "[../nginx/limits.dev.conf:/etc/nginx/aia-limits.conf:ro]"),
+    ("ports", '["9000:80"]'), ("environment", "{EXAMPLE: sample}"), ("command", "[example]"),
+    ("entrypoint", "[example]"), ("image", "example:fixture"), ("networks", "[aia_edge]"),
+    ("depends_on", "[api]"), ("extra_hosts", '["example.invalid:192.0.2.1"]'),
+    ("configs", "[example]"), ("tmpfs", "[/tmp]"),
+])
+def test_registered_amount_overlay_rejects_any_nginx_field(gw_repo: Path, field: str, value: str) -> None:
+    # Checking only the literal nginx volumes string or the old DNS/health fields would miss other overrides.
+    write(gw_repo, AMOUNT_OVERLAY, f"services:\n  nginx:\n    {field}: {value}\n")
+    errors = cgl.check_dynamic_upstream(gw_repo)
+    assert any(f"{AMOUNT_OVERLAY}: services/nginx" in e and f"键：{field}" in e for e in errors), errors
+
+
+@pytest.mark.parametrize("body,diagnostic", [
+    ("services: {nginx: {}}", "services/nginx"),
+    ("services: {ingest: {logging: {}}}", "services/ingest"),
+    ("services: {api: {ports: []}}", "services/api/ports"),
+    ("services: {worker: {environment: {OTHER: example}}}", "services/worker/environment/OTHER"),
+    ("services: {api: {environment: [OTHER=example]}}", "services/api/environment/OTHER"),
+    ("services: {worker: {volumes: ['../fixture:/unexpected:ro']}}", "services/worker/volumes: 挂载目标 '/unexpected'"),
+    ("services: {api: {volumes: [{type: bind, source: ../fixture, target: /unexpected}]}}", "services/api/volumes: 挂载目标 '/unexpected'"),
+    ("include: [elsewhere.yml]\nservices: {}", "顶层键 include"),
+    ("networks: {other: {}}\nservices: {}", "顶层键 networks"),
+    ("services: {api: {volumes: !override []}}", "!override"),
+])
+def test_registered_amount_overlay_rejects_undeclared_content(gw_repo: Path, body: str, diagnostic: str) -> None:
+    # A service-only allowlist would let app keys, nested settings and top-level Compose directives bypass the check.
+    write(gw_repo, AMOUNT_OVERLAY, body + "\n")
+    errors = cgl.check_dynamic_upstream(gw_repo)
+    assert any(e.startswith(f"{AMOUNT_OVERLAY}: ") and diagnostic in e for e in errors), errors
+
+
+def test_registered_amount_overlay_allows_compose_list_syntax(gw_repo: Path) -> None:
+    write(gw_repo, AMOUNT_OVERLAY, """services:
+  worker:
+    environment: [DAILY_AMOUNT_UNIT_EVIDENCE=/run/aia-daily-amount-unit.json]
+    volumes: [../fixture:/run/aia-daily-amount-unit.json:ro]
+""")
+    assert cgl.check_dynamic_upstream(gw_repo) == []
 
 
 def test_unregistered_overlay_rejected_alongside_registered_overlay(gw_repo: Path) -> None:
@@ -473,3 +516,38 @@ def test_server_level_connect_timeout_on_same_line_counts(gw_repo: Path) -> None
     _sub(gw_repo, cgl.NGINX_CONF, "    large_client_header_buffers 4 8k;\n",
          "    large_client_header_buffers 4 8k; proxy_connect_timeout 3s;\n")
     assert cgl.check_connect_timeout(gw_repo) == []
+
+
+@pytest.mark.parametrize("tag", ["!reset", "!override"])
+def test_registered_amount_overlay_checks_tags_before_yaml_merge(gw_repo: Path, tag: str) -> None:
+    # PyYAML flattens a tagged merge operand before calling its tag constructor.
+    write(gw_repo, AMOUNT_OVERLAY, f"services: {{api: {{<<: {tag} {{logging: {{}}}}}}}}\n")
+    errors = cgl.check_dynamic_upstream(gw_repo)
+    assert any(AMOUNT_OVERLAY in e and tag in e for e in errors)
+
+
+@pytest.mark.parametrize("body,diagnostic", [
+    ("x-fields: &fields {extends: example}\nservices: {api: {<<: *fields}}", "services/api/extends"),
+    ("x-service: &svc {nginx: {image: fixture}}\nservices: {<<: *svc}", "services/nginx"),
+    ("x-vars: &vars {OTHER: fixture}\nservices: {worker: {environment: *vars}}", "services/worker/environment/OTHER"),
+    ("x-fields: &fields {logging: {}}\nservices: {api: {<<: *fields}}", None),
+])
+def test_registered_amount_overlay_checks_merged_fields(gw_repo: Path, body: str, diagnostic: str | None) -> None:
+    write(gw_repo, AMOUNT_OVERLAY, body + "\n")
+    errors = cgl.check_dynamic_upstream(gw_repo)
+    if diagnostic is None:
+        assert not errors
+    else:
+        assert any(AMOUNT_OVERLAY in e and diagnostic in e for e in errors)
+
+
+@pytest.mark.parametrize("target,allowed", [("/run/aia-daily-amount-unit.json", True), ("/other", False)])
+def test_registered_amount_overlay_short_bind_with_source_default(gw_repo: Path, target: str, allowed: bool) -> None:
+    # The colon in the Compose variable default is inside the source field.
+    mount = "${FIXTURE_DIR:-./fixture}:" + target + ":ro"
+    write(gw_repo, AMOUNT_OVERLAY, f"services:\n  api:\n    volumes: ['{mount}']\n")
+    errors = cgl.check_dynamic_upstream(gw_repo)
+    if allowed:
+        assert not errors
+    else:
+        assert any("services/api/volumes" in e and target in e for e in errors)

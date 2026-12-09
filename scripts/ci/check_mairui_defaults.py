@@ -21,6 +21,7 @@ except ImportError:  # pragma: no cover
 
 
 COMPOSE_DIR = Path("deploy/compose")
+BASE_COMPOSE = COMPOSE_DIR / "docker-compose.yml"
 DEV_COMPOSE = COMPOSE_DIR / "docker-compose.dev.yml"
 ENV_EXAMPLE = Path("deploy/env/.env.example")
 WORKFLOW_DIR = Path(".github/workflows")
@@ -124,20 +125,17 @@ def _check_compose_file(path: Path, repo: Path, errs: list[str]) -> dict | None:
     return document
 
 
-def _check_dev_ingest(repo: Path, document: dict | None, errs: list[str]) -> None:
-    rel = DEV_COMPOSE.as_posix()
-    where = f"{rel}:ingest/{MODE}"
-    if document is None:
+def _check_service_defaults(rel: Path, document: dict | None, expected: dict[str, str], errs: list[str]) -> None:
+    services = document.get("services") if document is not None else None
+    if not isinstance(services, dict):
         return
-    services = document.get("services")
-    ingest = services.get("ingest") if isinstance(services, dict) else None
-    if not isinstance(ingest, dict):
-        errs.append(f"{where}: dev compose 必须存在 ingest 服务，且 MAIRUI_MODE 必须为字面量 replay")
-        return
-    values = [value for key, value in _environment_items(ingest.get("environment")) if _allowed_key(key) == MODE]
-    if values != ["replay"]:
-        found = values[0] if values else None
-        errs.append(f"{where}: dev compose 必须为字面量 replay（发现 {found!r}）")
+    for name in ("api", "ingest"):
+        service = services.get(name)
+        environment = list(_environment_items(service.get("environment"))) if isinstance(service, dict) else []
+        for key, want in expected.items():
+            values = [value for raw_key, value in environment if raw_key == key]
+            if values != [want]:
+                errs.append(f"{rel.as_posix()}:{name}/{key}: 必须设置一次 {want}")
 
 
 def _check_env_example(repo: Path, errs: list[str]) -> None:
@@ -156,22 +154,26 @@ def _check_env_example(repo: Path, errs: list[str]) -> None:
         stripped = line.strip()
         if not stripped or stripped.startswith("#"):
             continue
-        key, separator, value = stripped.partition("=")
-        key = key.strip()
+        assignment = re.fullmatch(r"(?:export[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*(?:=|:)[ \t]*(.*)", stripped)
+        if not assignment:
+            continue
+        key, raw = assignment.groups()
+        # 这里只接受安全的字面值；引号内的 # 保留，行尾注释不属于值。
+        value = raw.partition(" #")[0].strip()
+        if raw.startswith(('"', "'")):
+            quoted = re.fullmatch(r"""(["'])(.*?)\1[ \t]*(?:#.*)?""", raw)
+            value = quoted[2] if quoted else raw
         normalized = _allowed_key(key)
-        if separator and normalized in ALLOWED:
-            value = value.strip()
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-                value = value[1:-1]
+        if normalized in ALLOWED:
             values.setdefault(normalized, []).append(value)
-        elif separator and _is_generic_switch(key) and not _is_closed_value(value.strip()):
+        elif _is_generic_switch(key) and not _is_closed_value(value.strip()):
             errs.append(f"{rel}:{key}：默认必须关闭")
     if MODE not in values:
         errs.append(f"{rel}:{MODE}: 必须有一行 MAIRUI_MODE=replay")
-    for bad in [v for v in values.get(MODE, []) if v != "replay"]:
-        errs.append(f"{rel}:{MODE}: 值必须为 replay（发现 {bad!r}）")
-    for bad in [v for v in values.get(SOURCE, []) if v != "off"]:
-        errs.append(f"{rel}:{SOURCE}: 值必须为 off（发现 {bad!r}）")
+    if any(v != "replay" for v in values.get(MODE, [])):
+        errs.append(f"{rel}:{MODE}: 值必须为 replay")
+    if any(v != "off" for v in values.get(SOURCE, [])):
+        errs.append(f"{rel}:{SOURCE}: 值必须为 off")
 
 
 def _check_workflow_environment(
@@ -312,10 +314,13 @@ def check(repo: Path) -> list[str]:
             errs.append(f"{COMPOSE_DIR.as_posix()}:services/{MODE}: 没有 *.yml 或 *.yaml compose 文件")
         for path in files:
             documents[path.relative_to(repo)] = _check_compose_file(path, repo, errs)
-    dev_document = documents.get(DEV_COMPOSE)
-    if not (repo / DEV_COMPOSE).is_file():
-        errs.append(f"{DEV_COMPOSE.as_posix()}:ingest/{MODE}: 缺少 dev compose 文件")
-    _check_dev_ingest(repo, dev_document, errs)
+    for rel, expected in (
+        (BASE_COMPOSE, {MODE: "${MAIRUI_MODE:-replay}", "REALTIME_QUOTES_SOURCE": "${REALTIME_QUOTES_SOURCE:-off}"}),
+        (DEV_COMPOSE, {MODE: "replay"}),
+    ):
+        if rel not in documents:
+            errs.append(f"{rel.as_posix()}:services/{MODE}: 缺少 compose 文件")
+        _check_service_defaults(rel, documents.get(rel), expected, errs)
     _check_env_example(repo, errs)
     _check_workflows(repo, errs)
     _check_config(repo, errs)

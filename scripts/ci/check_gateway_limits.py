@@ -32,7 +32,7 @@
      任何 compose 文件都不得给 nginx 设 network_mode（host 网络不经内嵌 DNS，改用宿主解析）或 extends；
      !reset / !override 写法明确报错（会绕过这里的合并检查）；
      deploy/compose 下除基础与 dev 外的 compose 文件（如 docker compose 会自动加载的 docker-compose.override.yml）
-     一律报错，同时按叠加文件规则检查。
+     仅允许登记的可选层，按登记的服务、字段及挂载目标校验。其余文件报错，同时按叠加文件规则检查。
      （T-A04 ⑥⑦，plan“网关上游连接超时”）nginx.conf 每个 server 块都必须在 server 级写 proxy_connect_timeout 且 ≤ 5s，
      任何位置（http / location）的 proxy_connect_timeout 也不得 > 5s；error_page 502、504 各指向 internal 的 URI location，
      return 对应状态码、JSON 信封含 code / request_id、X-Request-Id 头、Cache-Control private, no-store。
@@ -135,8 +135,15 @@ LIMITS_PROD = "deploy/nginx/limits.conf"
 LIMITS_DEV = "deploy/nginx/limits.dev.conf"
 COMPOSE_BASE = "deploy/compose/docker-compose.yml"
 COMPOSE_DEV = "deploy/compose/docker-compose.dev.yml"
-# 登记在册的可选覆盖层（只由 compose.sh 显式 -f 附加，不会被 docker compose 自动加载；仍按「叠加文件」规则检查 nginx）。
-COMPOSE_OVERLAYS = ("deploy/compose/docker-compose.amount-evidence.yml",)
+# 可选覆盖层的服务和字段白名单。environment 按变量名，volumes 按容器内挂载点收口。
+AMOUNT_EVIDENCE_FIELDS = {
+    "logging": None,
+    "environment": frozenset({"DAILY_AMOUNT_UNIT_EVIDENCE"}),
+    "volumes": frozenset({"/run/aia-daily-amount-unit.json"}),
+}
+COMPOSE_OVERLAYS = {
+    "deploy/compose/docker-compose.amount-evidence.yml": dict.fromkeys(("api", "worker"), AMOUNT_EVIDENCE_FIELDS),
+}
 LIMITS_TARGET = "/etc/nginx/aia-limits.conf"
 ZONES = ("aia_api", "aia_auth", "aia_import", "aia_search")
 ZONE_KEY = {"aia_api": "$binary_remote_addr", "aia_auth": "$binary_remote_addr", "aia_import": "$aia_import_key",
@@ -276,20 +283,19 @@ SHORT_UPSTREAM_RE = re.compile(r"^[a-z][a-z0-9_-]*:\d+$")
 
 
 class _ComposeLoader(yaml.SafeLoader):
-    """safe_load + 把 compose 的 !reset / !override 标签变成明确的报错（而不是 ConstructorError 崩溃）。"""
+    """在 SafeLoader 展开 YAML 合并键之前检查节点标签。"""
 
-
-def _tag_refused(loader: yaml.SafeLoader, suffix: str, node: yaml.Node):  # noqa: ARG001
-    raise _TagRefused(f"!{suffix}", node.start_mark.line + 1)
+    def compose_node(self, parent, index):
+        node = super().compose_node(parent, index)
+        if node.tag.startswith("!"):
+            raise _TagRefused(node.tag, node.start_mark.line + 1)
+        return node
 
 
 class _TagRefused(Exception):
     def __init__(self, tag: str, line: int) -> None:
         super().__init__(tag, line)
         self.tag, self.line = tag, line
-
-
-_ComposeLoader.add_multi_constructor("!", _tag_refused)
 
 
 def load_compose(repo: Path, rel: str) -> tuple[dict | None, str | None]:
@@ -315,6 +321,69 @@ def extra_compose_files(repo: Path) -> list[str]:
     known = {Path(COMPOSE_BASE).name, Path(COMPOSE_DEV).name, *(Path(o).name for o in COMPOSE_OVERLAYS)}
     return sorted(f"{COMPOSE_DIR}/{f.name}" for f in d.iterdir()
                   if f.is_file() and f.suffix in (".yml", ".yaml") and f.name not in known)
+
+
+def _mount_target(mount: object) -> str | None:
+    if isinstance(mount, dict):
+        target = mount.get("target")
+        return target if isinstance(target, str) else None
+    if isinstance(mount, str):
+        if re.match(r"^[a-zA-Z]:[\\/]", mount):
+            mount = mount[2:]
+        # 替换插值占位符后再分隔；动态目标不会等于已登记的字面路径。
+        mount = mount.replace("$$", "_")
+        while "${" in mount:
+            mount, count = re.subn(r"\$\{[^{}]*}", "_", mount)
+            if not count:
+                return None
+        fields = mount.split(":")
+        if len(fields) <= 3:
+            return fields[0] if len(fields) == 1 else fields[1]
+    return None
+
+
+def _check_overlay(rel: str, doc: dict, errs: list[str]) -> None:
+    allowed_services = COMPOSE_OVERLAYS[rel]
+    for key in doc:
+        if key != "services" and not (isinstance(key, str) and key.startswith("x-")):
+            errs.append(f"{rel}: 顶层键 {key} 未登记")
+    services = doc.get("services", {})
+    if not isinstance(services, dict):
+        errs.append(f"{rel}: services 必须是映射")
+        return
+    for service, definition in services.items():
+        where = f"{rel}: services/{service}"
+        if service not in allowed_services:
+            keys = ", ".join(map(str, definition)) if isinstance(definition, dict) else ""
+            errs.append(f"{where}: 服务未登记（键：{keys or '无'}）")
+            continue
+        if not isinstance(definition, dict):
+            errs.append(f"{where}: 服务定义必须是映射")
+            continue
+        allowed_fields = allowed_services[service]
+        for key, value in definition.items():
+            field = f"{where}/{key}"
+            if key not in allowed_fields:
+                errs.append(f"{field}: 服务键未登记")
+            elif key == "environment":
+                if isinstance(value, dict):
+                    names = list(value)
+                elif isinstance(value, list) and all(isinstance(item, str) for item in value):
+                    names = [item.partition("=")[0] for item in value]
+                else:
+                    errs.append(f"{field}: 必须是环境变量映射或列表")
+                    continue
+                for name in names:
+                    if name not in allowed_fields[key]:
+                        errs.append(f"{field}/{name}: 环境变量未登记")
+            elif key == "volumes":
+                if not isinstance(value, list):
+                    errs.append(f"{field}: 必须是挂载列表")
+                    continue
+                for mount in value:
+                    target = _mount_target(mount)
+                    if target not in allowed_fields[key]:
+                        errs.append(f"{field}: 挂载目标 {target!r} 未登记")
 
 
 def check_dynamic_upstream(repo: Path) -> list[str]:
@@ -374,7 +443,10 @@ def check_dynamic_upstream(repo: Path) -> list[str]:
         if err:
             errors.append(err)
             continue
-        nginx = (doc.get("services") or {}).get("nginx") or {}
+        if rel in COMPOSE_OVERLAYS:
+            _check_overlay(rel, doc, errors)
+        services = doc.get("services")
+        nginx = services.get("nginx") if isinstance(services, dict) else None
         if not isinstance(nginx, dict):
             nginx = {}
         hc = nginx.get("healthcheck")

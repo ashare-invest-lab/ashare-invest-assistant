@@ -1,7 +1,9 @@
 # TB-25：amount-evidence 覆盖层入库（可选层，默认不附加）。
 # 作用：给 api/worker 挂只读的日线成交额单位证据文件，容器内路径 /run/aia-daily-amount-unit.json。
-# 开关：compose.sh 仅在变量 AIA_DAILY_AMOUNT_UNIT_FILE 已设时才 -f 附加本文件（shell 或 deploy/env/.env）；
-#   变量值 = 宿主机上证据文件的绝对路径，由部署机自己设，不入库任何真实路径或私有数据。
+# 开关：shell 已设的 AIA_DAILY_AMOUNT_UNIT_FILE 优先（空串关闭），未设才读 deploy/env/.env。
+#   非空值由 compose.sh 导出并用于插值，应为宿主机证据文件的绝对路径。
+#   路径无效或文件缺失时，启动类命令和 --print-overlay-files 拒绝；非启动白名单告警，存在的覆盖层仍附加。
+#   --print-overlay-files 仅读配置，缺 .env 时使用 .env.example。
 # 来源：仓库外旧手工层（amount-evidence-env.compose.yml）的服务集 api/worker、变量名 DAILY_AMOUNT_UNIT_EVIDENCE、
 #   目标路径 /run/aia-daily-amount-unit.json、read_only 均来自 TB-25 原 PR 的文件注释；手工层原文不在 box 上，
 #   逐项等价 = 未验证（见 reports/T-901-FIX-运维.md B3/B7）。
@@ -15,7 +17,7 @@ x-logging: &default-logging
 
 x-daily-amount-unit: &daily-amount-unit
   type: bind
-  source: ${AIA_DAILY_AMOUNT_UNIT_FILE:?只有 compose.sh 在设置了 AIA_DAILY_AMOUNT_UNIT_FILE 时才会附加本文件}
+  source: ${AIA_DAILY_AMOUNT_UNIT_FILE:?附加本层需要非空的证据文件路径}
   target: /run/aia-daily-amount-unit.json
   read_only: true
   bind:

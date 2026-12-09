@@ -1,5 +1,5 @@
 # 本地开发叠加层（deploy/scripts/up.sh 默认叠加）：
-#   1) 麦蕊回放模式：ingest 强制 MAIRUI_MODE=replay。compose 不向任何容器传全站证书变量（T-O09），
+#   1) 麦蕊回放模式：api 和 ingest 强制 MAIRUI_MODE=replay。compose 不向任何容器传全站证书变量（T-O09），
 #      所以即使开发者 shell 里临时设置了真实证书（本机实测用），本地容器也拿不到（plan §2.1A/§2.1B）。
 #      回放数据读 tests/fixtures（只读挂载），录制的麦蕊样本约定放在 tests/fixtures/mairui/。
 #   2) 热重载：把源码只读挂载进容器（覆盖镜像内 /app/src/backend；依赖在镜像 /opt/venv，不受影响）。
@@ -39,6 +39,7 @@ services:
               "--reload", "--reload-dir", "/app/src/backend/app"]
     environment:
       <<: *dev-env
+      MAIRUI_MODE: replay
     volumes:
       - ../../src/backend:/app/src/backend:ro
       - ../../config:/app/config:ro
