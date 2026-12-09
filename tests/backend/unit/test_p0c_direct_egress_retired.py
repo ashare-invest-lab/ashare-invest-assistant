@@ -10,7 +10,7 @@ import sys
 from collections import UserDict
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -101,7 +101,7 @@ def test_invalid_target_clears_previous_context_before_setup(
             action()
     assert list(tmp_path.iterdir()) == before
     make.assert_called_once()
-    transport.request.assert_not_called()
+    assert transport.mock_calls == []
 
 
 @pytest.mark.parametrize("name", ["HTTP_PROXY", "https_proxy", "ALL_PROXY"])
@@ -168,7 +168,7 @@ def test_send_boundary(monkeypatch, tmp_path, operation, change):
     else:
         with pytest.raises(common.LimitHit):
             send()
-        session.request.assert_not_called()
+        assert session.mock_calls == []
         assert not ctx.call_log.exists()
 
 
@@ -183,7 +183,7 @@ def test_call_validates_composed_url_before_dispatch(monkeypatch, tmp_path, base
     ctx = common.init_run(dry_run=True, base=base, pro_base=base, egress_url=base)
     with pytest.raises(common.LimitHit, match="回环"):
         common.call("synthetic", "@upstream.invalid/{licence}")
-    session.request.assert_not_called()
+    assert session.mock_calls == []
     assert not ctx.call_log.exists()
 
 
@@ -238,13 +238,15 @@ def test_more_specific_mount_requires_loopback_adapter(scheme):
 
     prefix = f"{scheme}://127.0.0.1/"
     prepared = requests.Request("GET", prefix).prepare()
-    adapter = Mock(send=_must_not_run)
+    adapter = Mock()
+    adapter.send.side_effect = _must_not_run
     with common.make_session() as session:
         session.mount(prefix, adapter)
         with pytest.raises(common.LimitHit, match="回环"):
             session.get_adapter(prefix)
         with pytest.raises(common.LimitHit, match="回环"):
             session.send(prepared)
+    adapter.send.assert_not_called()
 
 
 def test_dry_run_completes_with_real_licence_unreadable(monkeypatch, tmp_path):
@@ -303,19 +305,29 @@ def test_tb140_entries_refuse_without_io(monkeypatch, tmp_path, capsys, state):
     if state == "interrupted":
         paths["stop_path"].touch()
     before = {p: p.read_bytes() for p in tmp_path.iterdir()}
+    sess = Mock(spec_set=["get", "post", "request", "send"])
+    for name in ("get", "post", "request", "send"):
+        getattr(sess, name).side_effect = _must_not_run
+    env_reads = (
+        "get", "__getitem__", "__contains__", "__iter__", "__len__", "__bool__",
+        "keys", "items", "values", "copy",
+    )
+    environ = MagicMock(spec_set=list(env_reads))
+    for name in env_reads:
+        getattr(environ, name).side_effect = _must_not_run
     with monkeypatch.context() as guarded:
         for name in ("open", "read_text", "mkdir", "unlink", "exists", "stat"):
             guarded.setattr(Path, name, _must_not_run)
         guarded.setattr(os, "open", _must_not_run)
         guarded.setattr(os, "getenv", _must_not_run)
-        guarded.setattr(os, "environ", Mock())
+        guarded.setattr(os, "environ", environ)
         for module in (daily, backfill, supervisor):
             assert module.main([]) == 1
         for _ in range(2):
             for action in (
                 daily.session,
                 daily.write_secret,
-                lambda: daily.call(Mock(), ledger, "", "history", "/"),
+                lambda: daily.call(sess, ledger, "", "history", "/"),
                 backfill.open_connection,
                 lambda: backfill.Backfill(**paths),
                 lambda: object.__new__(backfill.Backfill).call_history(
@@ -331,7 +343,12 @@ def test_tb140_entries_refuse_without_io(monkeypatch, tmp_path, capsys, state):
                     backfill.Halt, match="^retired_use_formal_daily_bars$"
                 ):
                     action()
-        os.environ.get.assert_not_called()
+    # 错误实现『先 sess.get 发一次再 raise Halt』会在 sess.get 桩处抛错或在 assert_not_called 失败
+    sess.get.assert_not_called()
+    sess.post.assert_not_called()
+    sess.request.assert_not_called()
+    sess.send.assert_not_called()
+    assert environ.mock_calls == []
     assert capsys.readouterr().out.splitlines() == ["retired_use_formal_daily_bars"] * 3
     assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
     assert ledger == json.loads(paths["counter_path"].read_text())
@@ -391,17 +408,23 @@ def test_history_fixtures_refuse_ordinary_marker_path_and_require_fake_io(tmp_pa
         backfill.run_batch(**paths)
     with pytest.raises(TypeError, match="db_connect"):
         supervisor.run_supervised(**paths, connection_factory=_must_not_run)
+    conn = Mock(spec_set=["request"])
+    conn.request.side_effect = _must_not_run
+    wire = Mock(spec_set=["get"])
+    wire.get.side_effect = _must_not_run
     for operation in (
         lambda: backfill.run_batch(**paths, connection_factory=_must_not_run),
         lambda: supervisor.run_supervised(**paths, db_connect=_must_not_run,
                                           connection_factory=_must_not_run),
-        lambda: backfill.request_once(Mock(request=_must_not_run), "/"),
-        lambda: daily.run_history(wire=Mock(get=_must_not_run), read_placeholder=_must_not_run,
+        lambda: backfill.request_once(conn, "/"),
+        lambda: daily.run_history(wire=wire, read_placeholder=_must_not_run,
                                   root=tmp_path, ledger=paths["counter_path"],
                                   codes_file=paths["codes_file"], st=None, et=None),
     ):
         with pytest.raises(RuntimeError, match="当前测试的临时目录"):
             operation()
+    conn.request.assert_not_called()
+    wire.get.assert_not_called()
     assert list(tmp_path.iterdir()) == [marker]
 
 
