@@ -208,7 +208,8 @@ def test_empty_dotenv_switch_with_comment_is_off(fake_stack: Path, value: str) -
 
 def _invalid_overlay(stack: Path, evidence: Path, invalid: str) -> tuple[str, str]:
     if invalid == "relative":
-        return evidence.name, f"{SWITCH} 必须是绝对路径"
+        # 故意用启动词命名证据，以捕获把开关值也纳入参数匹配的实现。
+        return evidence.rename(evidence.with_name("up")).name, f"{SWITCH} 必须是绝对路径"
     if invalid == "missing-evidence":
         missing = evidence.with_name("missing.json")
         return str(missing), f"{SWITCH} 指向的文件不存在：{missing}"
@@ -220,12 +221,12 @@ def _invalid_overlay(stack: Path, evidence: Path, invalid: str) -> tuple[str, st
 @pytest.mark.parametrize("invalid", ["relative", "missing-evidence", "missing-yml"])
 @pytest.mark.parametrize("args", [
     ("up", "nginx"),  # 按服务判断，误放未挂证据的 nginx 启动。
-    ("start",),  # 把 start 从启动类白名单漏掉。
-    ("restart", "api"),  # 把 restart 从启动类白名单漏掉。
+    ("start",),  # 只拦 up 会漏掉 start。
+    ("restart", "api"),  # 只拦创建容器的词会漏掉 restart。
     ("run", "--rm", "ingest"),  # 把一次性 run 当成维护命令。
     ("create",),  # 只拦直接启动容器的命令，漏掉 create。
-    ("scale", "worker=2"),  # 把 scale 从启动类白名单漏掉。
-    ("watch",),  # 把 watch 从启动类白名单漏掉。
+    ("scale", "worker=2"),  # 把 scale 当成仅修改配置的命令。
+    ("watch",),  # 把 watch 当成只读监控命令。
     ("-f", "ps", "up"),  # 把 -f 的文件名 ps 当成子命令。
     ("--file", "ps", "up"),  # 把 --file 的文件名 ps 当成子命令。
     ("-p", "ps", "up"),  # 把 -p 的项目名 ps 当成子命令。
@@ -236,8 +237,27 @@ def _invalid_overlay(stack: Path, evidence: Path, invalid: str) -> tuple[str, st
     ("--ansi", "never", "up"),  # 把 --ansi 的值 never 当成子命令。
     ("--progress", "plain", "up"),  # 把 --progress 的值 plain 当成子命令。
     ("--parallel", "2", "up"),  # 把 --parallel 的值 2 当成子命令。
+    ("--help=false", "up"),  # 把 --help=false 当成未知选项就停止扫描。
+    ("up", "--help=false"),  # 看到 --help 前缀就放行整个调用。
+    ("--version=false", "up"),  # 把 --version=false 当成带值选项而跳过 up。
+    ("up", "--version=false"),  # 看到 --version 前缀就放行整个调用。
+    ("-h=false", "up"),  # 遇到未识别的 -h=false 就返回空子命令。
+    ("up", "-h=false"),  # 把任意位置的 -h=false 当成帮助请求放行。
+    ("-v=false", "up"),  # 把 -v=false 当成带值选项而跳过 up。
+    ("up", "-v=false"),  # 把任意位置的 -v=false 当成版本请求放行。
+    ("--help=false", "watch"),  # 只为 up 特判 --help=false 会漏掉 watch。
+    ("--help=false", "scale", "api=1"),  # 只为 up 特判 --help=false 会漏掉 scale。
+    ("--dry-run", "--help=false", "up", "--no-start"),  # 把 dry-run 或 no-start 当成豁免。
+    ("-f", "x", "--version=false", "up"),  # 跳过 -f x 后遇到未知选项就停止扫描。
+    ("--ansi", "never", "--help=false", "restart"),  # 跳过 --ansi never 后误判为帮助请求。
+    ("--help", "up"),  # 把裸 --help 当成豁免。
+    ("ps", "up"),  # 只看第一个非选项参数会漏掉后面的 up。
+    ("--file", "up", "ps"),  # 跳过 --file 的值会漏掉作为值出现的 up。
+    ("--unknown-option", "ps", "up"),  # 在未知选项处停止会漏掉后面的 up。
+    ("--unknown-option", "-f", "ps", "up"),  # 因未知选项而跳过余下参数会漏掉 up。
+    ("--print-overlay-files", "up"),  # 让层列表入口跳过检查会漏掉 up。
 ])
-def test_invalid_overlay_blocks_starting_commands_before_docker(
+def test_invalid_overlay_blocks_start_words_before_docker(
     fake_stack: Path, evidence_file: Path, invalid: str, args: tuple[str, ...]
 ) -> None:
     path, diagnostic = _invalid_overlay(fake_stack, evidence_file, invalid)
@@ -245,6 +265,7 @@ def test_invalid_overlay_blocks_starting_commands_before_docker(
     assert result.returncode == 2, result.stderr
     assert not (fake_stack.parent / "docker-calls").exists()
     assert diagnostic in result.stderr
+    assert result.stdout == ""
 
 
 @pytest.mark.parametrize("invalid", ["relative", "missing-evidence", "missing-yml"])
@@ -254,16 +275,23 @@ def test_invalid_overlay_blocks_starting_commands_before_docker(
     ("pull",),  # 把拉取镜像的 pull 当成启动命令。
     ("help",),  # 沿用非启动白名单会误拦 help。
     ("--help",),  # 子命令为空时一律拒绝会误拦 --help。
+    ("--help=false",),  # 一律拒绝未经识别的选项会误拦 --help=false。
+    ("--version=false",),  # 要求选项后必须有子命令会误拦 --version=false。
     (),  # 把无参数调用当成启动命令。
     ("down",),  # 缺证据时无条件拒绝会妨碍撤下运行栈。
     ("stop", "worker"),  # 把 stop 当成启动命令会妨碍停止 worker。
     ("ps", "-q", "postgres"),  # 缺证据时无条件拒绝会妨碍查询 Postgres 状态。
     ("logs", "-f", "api"),  # 把 logs 的 -f 当成全局选项并改写参数会破坏日志查看。
     ("config", "--services"),  # 缺证据时无条件拒绝会妨碍查询服务列表。
+    ("update",),  # 子串匹配会把 update 中的 up 误拦。
+    ("startup",),  # 前缀匹配会把 startup 当成 start 误拦。
+    ("--up",),  # 去掉前导连字符会把 --up 当成 up 误拦。
+    ("up=1",),  # 按等号切分会把 up=1 当成 up 误拦。
+    ("ps", "name up"),  # 把一个参数按空格拆开会误拦其中的 up。
+    ("ps", "up\n"),  # 去掉尾部空白会把含换行的参数当成 up 误拦。
     ("unknown",),  # 把未知子命令从严处理为拦。
     ("ps\n",),  # 把含空白、无法识别的参数从严处理为拦。
-    ("--unknown-option", "ps", "up"),  # 猜测未知选项带值会把后面的 up 当成子命令。
-    ("--unknown-option", "-f", "ps", "up"),  # 跳过未知选项会把后面的 up 当成子命令。
+    ("--unknown-option", "ps"),  # 把未知选项直接当成应拦截的命令会误拦。
     ("--profile", "ps"),  # 把只有全局选项的调用从严处理为拦。
     ("-f", "x", "ps"),  # 重组全局选项会丢失调用方传入的 -f。
     ("--profile", "*", "down"),  # 丢弃用户指定的 profile 会改变 down 的范围。
@@ -271,7 +299,7 @@ def test_invalid_overlay_blocks_starting_commands_before_docker(
     ("--dry-run=false", "ps"),  # 剥掉全局标志的显式值会改变调用方的设置。
     ("--profile", "*", "config", "--format", "json"),  # 丢弃全局或子命令选项会改变配置输出。
 ])
-def test_invalid_overlay_warns_and_forwards_nonstarting_commands(
+def test_invalid_overlay_warns_and_forwards_without_start_words(
     fake_stack: Path, evidence_file: Path, invalid: str, args: tuple[str, ...]
 ) -> None:
     # Rejecting every command strands running stacks; dropping a present overlay changes the forwarded layer set.

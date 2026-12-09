@@ -2,8 +2,8 @@
 # 作用：给 api/worker 挂只读的日线成交额单位证据文件，容器内路径 /run/aia-daily-amount-unit.json。
 # 开关：shell 已设的 AIA_DAILY_AMOUNT_UNIT_FILE 优先（空串关闭），未设才读 deploy/env/.env。
 #   非空值由 compose.sh 导出并用于插值，应为宿主机证据文件的绝对路径。
-#   证据路径无效、证据文件或覆盖层缺失时，只拒绝 up/start/restart/run/create/scale/watch。
-#   其余命令告警继续，存在的覆盖层仍附加。--print-overlay-files 打印层列表，缺 .env 时读 .env.example。
+#   证据路径无效、证据文件或覆盖层缺失时，任意位置的参数整体等于 up/start/restart/run/create/scale/watch 中的一个词即拒绝。
+#   无匹配时告警继续，存在的覆盖层仍附加。--print-overlay-files 打印层列表，缺 .env 时读 .env.example。
 # 来源：仓库外旧手工层（amount-evidence-env.compose.yml）的服务集 api/worker、变量名 DAILY_AMOUNT_UNIT_EVIDENCE、
 #   目标路径 /run/aia-daily-amount-unit.json、read_only 均来自 TB-25 原 PR 的文件注释；手工层原文不在 box 上，
 #   逐项等价 = 未验证（见 reports/T-901-FIX-运维.md B3/B7）。

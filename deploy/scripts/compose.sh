@@ -8,8 +8,8 @@
 #   deploy/scripts/compose.sh --get NAME  # 只输出一个解析结果（COMPOSE_PROJECT_NAME|AIA_VOLUME_PREFIX|AIA_BACKEND_IMAGE|AIA_SECRETS_DIR）
 #   deploy/scripts/compose.sh --print-overlay-files      # 只读打印层列表，缺 .env 时读 .env.example，不初始化，不调用 docker
 # AIA_DAILY_AMOUNT_UNIT_FILE 以 shell 已设值优先（空串关闭），未设才读 .env。非空时整栈附加 amount-evidence 层。
-# 证据路径无效、证据文件或覆盖层缺失时，只拒绝 up/start/restart/run/create/scale/watch。
-# 其余命令告警继续（含 --print-overlay-files），覆盖层存在则仍附加。
+# 证据路径无效、证据文件或覆盖层缺失时，任意位置的参数整体等于 up/start/restart/run/create/scale/watch 中的一个词即拒绝。
+# 无匹配时告警继续（含 --print-overlay-files），覆盖层存在则仍附加。
 #   deploy/scripts/compose.sh --existing-only {--forward-existing|--restore-existing} EPOCH SHA256 [--stack-cwd] [-f 原叠加文件] <固定命令>
 #   限本机 dev 原栈，禁止补建、迁移和权限回退。摘要只核对身份，不能替代窗口、锁、停采与状态检查。
 #   跨版本维护须先核定两脚本的版本和完整性，cd 到已核定运行树，按绝对路径调用固定工具并传 --stack-cwd。
@@ -215,7 +215,7 @@ if [ "${1-}" = "--get" ]; then
   exit 0
 fi
 
-# 子命令 = 跳过 compose 全局选项（及其值）后的第一个参数。
+# 识别 app-master-key 检查和告警文本所用的子命令。
 compose_subcmd() {
   local a skip=0
   for a in "$@"; do
@@ -235,12 +235,6 @@ nonstart_sub() {
     *) return 1 ;;
   esac
 }
-start_sub() {
-  case "$1" in
-    up|start|restart|run|create|scale|watch) return 0 ;;
-    *) return 1 ;;
-  esac
-}
 if [[ "${1-}" = --print-overlay-files ]]; then
   sub=--print-overlay-files
 else
@@ -251,13 +245,17 @@ fi
 AMOUNT_OVERRIDE="$ROOT/deploy/compose/docker-compose.amount-evidence.yml"
 
 overlay_problem() {
-  local path=$2 message
+  local path=$2 message arg
   if [[ "$path" = *[[:cntrl:]]* ]]; then printf -v path '%q' "$path"; fi
   printf -v message "$1" "$path"
-  if start_sub "$sub"; then
-    echo "$message" >&2
-    exit 2
-  fi
+  shift 2
+  for arg in "$@"; do
+    case "$arg" in
+      up|start|restart|run|create|scale|watch)
+        echo "$message" >&2
+        exit 2 ;;
+    esac
+  done
   echo "警告：$message；继续执行${sub:+ $sub}。" >&2
 }
 
@@ -271,20 +269,20 @@ resolve_overlays() {
   export AIA_DAILY_AMOUNT_UNIT_FILE="$unit_file"
   if [[ "$unit_file" != /* ]]; then
     # 相对值也可能是误填的连接串，诊断只点名开关。
-    overlay_problem "%s 必须是绝对路径" AIA_DAILY_AMOUNT_UNIT_FILE
+    overlay_problem "%s 必须是绝对路径" AIA_DAILY_AMOUNT_UNIT_FILE "$@"
   elif [ ! -f "$unit_file" ]; then
-    overlay_problem "AIA_DAILY_AMOUNT_UNIT_FILE 指向的文件不存在：%s" "$unit_file"
+    overlay_problem "AIA_DAILY_AMOUNT_UNIT_FILE 指向的文件不存在：%s" "$unit_file" "$@"
   fi
   if [ -f "$AMOUNT_OVERRIDE" ]; then
     OVERLAY_ARGS=(-f "$AMOUNT_OVERRIDE")
   else
-    overlay_problem "缺少覆盖层文件：%s" "$AMOUNT_OVERRIDE"
+    overlay_problem "缺少覆盖层文件：%s" "$AMOUNT_OVERRIDE" "$@"
   fi
 }
 # 在调用 Docker 前校验开关。--existing-only 由固定维护命令和原栈标签校验层集合。
-if [ "$existing" = 0 ]; then resolve_overlays; fi
+if [ "$existing" = 0 ]; then resolve_overlays "$@"; fi
 
-# 只读自检：缺 .env 时读 .env.example，证据或覆盖层有问题时告警并继续打印层列表。
+# 只读自检：缺 .env 时读 .env.example。缺证据时，无匹配启动词才告警并继续打印层列表。
 if [ "${1-}" = "--print-overlay-files" ]; then
   base_files=("$ROOT/deploy/compose/docker-compose.yml")
   case "$PROFILE" in
