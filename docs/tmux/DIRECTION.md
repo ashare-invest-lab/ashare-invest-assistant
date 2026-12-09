@@ -685,3 +685,9 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
 - K（prior_reservation）不在本机组裁，交架构师按报告定，结论写回 DIRECTION。
 - 谁做：mcode 指派，Claude 做完 G12-ALERT 后接，或 DeepSeek 先写计数 SQL 由 Claude 复核。禁止补采、改库、清闩。
 - DS-CIGROUP-FIX（ac2d6edb）交 Grok 测试开 PR 合入；DS-SKIP 报告留档，不另派。
+
+## 12-09 15:12 MST · G1BF C25 裁定
+- 先修根因：驱动把 CLI 整批拒绝判成 NOOP，改成拒绝即 FAILED（非零退出、写明拒绝原因），加一条用例覆盖「CLI 拒绝」；同口径的其他判定（空响应、超时）一并核。Claude 或 DeepSeek 写，另一人复核，推分支。
+- 再补跑：驱动修好后，C25 的 141 只沪市码拆小批补采（本节解除对这 141 只的补采禁令，仅限这 141 只；沿用现有限额、共用出口、补丁，不清闩、不改库结构），逐批读回，回执给 pages/done 计数。补采授权依据：用户 12-01 t1120「全市场麦蕊数据补全全程授权」。
+- 北交所那 1 只：按 sh_sz_only 口径不在本次范围，记「范围外」，不补。
+- G12-RENEW、DS-MIGRATION 收档。
