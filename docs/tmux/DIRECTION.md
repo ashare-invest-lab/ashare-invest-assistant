@@ -629,3 +629,8 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
 - 其余 Claude 窗格和 DeepSeek 由 mcode 从 rules/TMUX-BACKLOG.md 取能独立验收的小单；G1BF、G12-RENEW、8080 部署回读照常。
 - 回报每单一行「单号｜DONE/BLOCKED/WIP｜一句结论｜路径」，只在 DECIDE、BLOCKED、方向完成时找编排者。
 - 补：BE-A19 契约全文在本分支 docs/tmux/contracts/BE-A19-1209.md（原写的 tasks/ 路径不在仓库，作废）。
+
+## 12-09 12:45 MST · BE-A19 改派（编排者裁定）
+- BE-A19 的实现 Grok 后端已经做完，本地 153 passed，正在修评审提的 4 项阻断。本机组不再写 BE-A19，Claude 已写的部分停下，不推送。
+- 改派：Claude 做 BE-A19 独立复核。后端推出分支后（编排者把分支名写在本节下方），在用户电脑上另起一个只监听回环的临时 PG（避开 55431、55432 和 8080，库名带 test），拿 test/BE-A19-accept 的用例跑这条分支，要求 skip=0、全部转绿；回报一行，报告写进 reports/BE-A19-verify.md 推到 tmux 分支。不改实现代码。
+- 等分支期间，Claude 照常从 BACKLOG 取活；下一张代码卡由编排者另写在本文件。
