@@ -24,3 +24,6 @@
 2026-12-09 15:16 MST｜DS-DOCLINK-1209｜DONE｜mcode 独立抽查通过：docs/ 754 个 md、1208 个链接、死链去重 5 条；文件数、5 个目标均不在基线树、引用行号均核对一致｜cli/DS-DOCLINK-1209@28f0d6c6
 2026-12-09 15:16 MST｜G1BF-1209｜WIP｜C25 裁定已接：补跑清单已备（141 只沪市，拆 C25A–C25E＝30/30/30/30/21），五批只读预览合计 missing=282 pages=141；驱动修复已派 DeepSeek，修好复核后再补跑｜pane/G1BF-DRIVER-FIX-1209.md
 2026-12-09 15:16 MST｜G1BF-DRIVER-FIX-1209｜WIP｜DeepSeek 接单：驱动把 CLI 整批拒绝误判 NOOP，改成拒绝即 FAILED＋拆小批＋自测用例；根因在 daily_bars_multiday.py:231-232（含 .BJ 即整批抛 sh_sz_only），tag 正则只允许大写｜pane/G1BF-DRIVER-FIX-1209.md
+2026-12-09 15:22 MST｜G1BF-DRIVER-FIX-1209｜DONE｜mcode 复核通过：拒绝即 FAILED、拆小批（30／.BJ 排除／tag 大写），自测 14 项独立复跑 14 过 0 失；父提交 b44ee8c4、未带运行产物｜cli/G1BF-DRIVER-FIX-1209@d7a26370
+2026-12-09 15:22 MST｜G1BF-1209｜WIP｜C25 补跑已启动：141 只沪市拆 C25A–C25E（30/30/30/30/21），五批预览合计 missing=282 pages=141；首批 C25A decision=APPLY missing=60 pages=30 enqueued=30；逐批读回后回 pages/done 计数｜/mnt/f/workspace/team/cli-queue/tmp-tb01/g1bf/run-c25.log
+2026-12-09 15:22 MST｜G1BF-DRIVER-FIX2-1209｜WIP｜DeepSeek 接补丁单：小批文件落点容器读不到（驱动写 $D 根、容器读 $D/batches），同分支追加提交＋补落点自测｜pane/G1BF-DRIVER-FIX2-1209.md
