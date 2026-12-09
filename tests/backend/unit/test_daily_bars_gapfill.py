@@ -5,10 +5,15 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
+import subprocess
+import sys
 import time
 import uuid
 from functools import partial
 from types import SimpleNamespace
+from unittest.mock import Mock
+from xml.etree import ElementTree
 
 import psycopg
 import pytest
@@ -28,7 +33,8 @@ from app.ingest import daily_lists, egress, runtime
 from app.ingest.core import IngestCore
 from app.ingest.daily_bars_plan import BEIJING
 from app.marketdata.daily_bars_outbox import enqueue
-from sqlalchemy import func, insert, select, update
+from sqlalchemy import func, insert, select, text, update
+from sqlalchemy.engine import make_url
 
 from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
 
@@ -36,29 +42,30 @@ DAY = dt.date(2026, 11, 16)
 NOW = dt.datetime(2026, 12, 1, 19, 5, tzinfo=BEIJING)
 CODES = ["999991.SH", "999992.SH", "999993.SH", "999994.SH", "999995.SH"]
 OWNER, LICENCE, RID = (uuid.UUID(int=i) for i in (8001, 8002, 8003))
+# tests/backend/unit/test_minute_bars_today_pg.py::isolated_pg uses
+# name = "test_minute_today_" + uuid.uuid4().hex.
+ISOLATED_DB_NAME = r"test_minute_today_[0-9a-f]{32}"
 
 
-def _make_pg_world(request, monkeypatch, tmp_path, repo_root):
-    from sqlalchemy.engine import make_url
-
+def _require_isolated_engine(engine):
     dsn = os.environ.get("AIA_TEST_DATABASE_URL")
     if not dsn:
-        pytest.skip("未提供 AIA_TEST_DATABASE_URL")
-    url = make_url(dsn)
-    # 不按 DSN 库名 aia/aia_0057 跳过：isolated_pg 只把该 DSN 当管理连接，另建一次性临时库。
-    if url.query or url.host not in {"127.0.0.1", "localhost", "::1"}:
-        pytest.skip("联动夹具需要无查询参数的回环测试库")
-    try:
-        with psycopg.connect(url.set(drivername="postgresql").render_as_string(hide_password=False),
-                             connect_timeout=2):
-            pass
-    except psycopg.OperationalError:
-        pytest.skip("隔离 PostgreSQL 不可达")
+        pytest.fail("AIA_TEST_DATABASE_URL 未设置", pytrace=False)
+    admin_database = make_url(dsn).database
+    if not admin_database:
+        pytest.fail("AIA_TEST_DATABASE_URL 必须指定管理库名", pytrace=False)
+    database = engine.url.database
+    if database == admin_database:
+        pytest.fail("world 夹具拿到的是管理库 engine", pytrace=False)
+    if not re.fullmatch(ISOLATED_DB_NAME, database or ""):
+        pytest.fail("world 夹具拿到的库名不符合隔离临时库命名规则", pytrace=False)
+
+
+def _make_pg_world(engine, monkeypatch, tmp_path, repo_root):
+    _require_isolated_engine(engine)
     # Register only these fictional symbols with the exchange classifier for this test.
     fictional_sh = tuple(code.removesuffix(".SH") for code in CODES)
     monkeypatch.setattr(bj_offline_volume, "_SH", bj_offline_volume._SH + fictional_sh)
-    # Resolve this only after checking the DSN, since it creates a database.
-    engine = request.getfixturevalue("isolated_pg")
     with engine.begin() as conn:
         conn.execute(
             insert(users).values(
@@ -155,19 +162,138 @@ def _make_pg_world(request, monkeypatch, tmp_path, repo_root):
 
 
 @pytest.fixture
-def pg_world(request, monkeypatch, tmp_path, repo_root):
-    return _make_pg_world(request, monkeypatch, tmp_path, repo_root)
+def pg_world(isolated_pg, monkeypatch, tmp_path, repo_root):  # noqa: F811
+    return _make_pg_world(isolated_pg, monkeypatch, tmp_path, repo_root)
 
 
 @pytest.fixture
-def world(request, redis_url, monkeypatch, tmp_path, repo_root):
-    w = _make_pg_world(request, monkeypatch, tmp_path, repo_root)
+def world(isolated_pg, redis_url, monkeypatch, tmp_path, repo_root):  # noqa: F811
+    w = _make_pg_world(isolated_pg, monkeypatch, tmp_path, repo_root)
     w.client = redis.Redis.from_url(redis_url)
     try:
         yield w
     finally:
         w.client.delete(w.key)
         w.client.close()
+
+
+def test_pg_world_uses_isolated_temp_database(pg_world):
+    engine = pg_world.engine
+    database = engine.url.database
+    assert re.fullmatch(ISOLATED_DB_NAME, database)
+    assert database != make_url(os.environ["AIA_TEST_DATABASE_URL"]).database
+    with engine.connect() as conn:
+        assert conn.scalar(text("select current_database()")) == database
+
+
+def test_world_uses_isolated_temp_database(world):
+    database = world.engine.url.database
+    assert re.fullmatch(ISOLATED_DB_NAME, database)
+    assert database != make_url(os.environ["AIA_TEST_DATABASE_URL"]).database
+
+
+@pytest.mark.parametrize(
+    "dsn",
+    [
+        None,
+        "postgresql://aia@192.0.2.1:55432/fixture_admin",
+        "postgresql://aia@127.0.0.1:1/fixture_admin",
+    ],
+    ids=["unset", "non-loopback", "unreachable-loopback"],
+)
+def test_pg_world_fixtures_fail_instead_of_skip_on_bad_dsn(dsn, tmp_path, repo_root):
+    # 防止 world 夹具先探测 PG，再把已配置但非法或不可达的 DSN 当作 pytest.skip。
+    # T-908-REVIEW-arch.md B3：CI 计数从 3825/74/0 变为 3824/75/0，仍退出 0。
+    env = os.environ.copy()
+    env.pop("PYTEST_ADDOPTS", None)
+    env.pop("PYTEST_PLUGINS", None)
+    if dsn is None:
+        env.pop("AIA_TEST_DATABASE_URL", None)
+    else:
+        env["AIA_TEST_DATABASE_URL"] = dsn
+    # session 级 redis_url 先求值。用占位地址避免容器回退，PG 初始化失败时不会连接 Redis。
+    env["AIA_TEST_REDIS_URL"] = "redis://127.0.0.1:1/0"
+    report = tmp_path / "r.xml"
+    module = "tests/backend/unit/test_daily_bars_gapfill.py"
+    result = subprocess.run(
+        [
+            sys.executable, "-m", "pytest", "-c", "tests/pytest.ini", "-q", "--color=no",
+            "--tb=short", "-p", "no:cacheprovider", f"--junitxml={report}",
+            f"{module}::test_pg_world_uses_isolated_temp_database",
+            f"{module}::test_world_uses_isolated_temp_database",
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+    assert result.returncode == pytest.ExitCode.TESTS_FAILED, result.stdout + result.stderr
+    xml = ElementTree.parse(report).getroot()
+    cases = xml.findall(".//testcase")
+    assert len(cases) == 2
+    for case in cases:
+        error = case.find("error")
+        assert error is not None, case.attrib
+        assert "AIA_TEST_DATABASE_URL" in error.get("message", "")
+    assert xml.find(".//skipped") is None
+
+
+def test_world_rejects_isolated_pg_double_that_yields_the_admin_engine(monkeypatch, tmp_path, repo_root):
+    # T-908-REVIEW-arch.md B2/实验 A：若 isolated_pg 直接产出已迁移的管理库 engine，
+    # world 夹具必须在把用户、许可和证券种子写入共享管理库之前失败。
+    monkeypatch.setenv("AIA_TEST_DATABASE_URL", "postgresql://aia@127.0.0.1:1/fixture_admin")
+    engine = Mock()
+    engine.url = make_url("postgresql+psycopg://aia@127.0.0.1:1/fixture_admin")
+
+    with pytest.raises(pytest.fail.Exception, match="管理库"):
+        _make_pg_world(engine, monkeypatch, tmp_path, repo_root)
+
+    engine.begin.assert_not_called()
+    engine.connect.assert_not_called()
+    engine.raw_connection.assert_not_called()
+    engine.execute.assert_not_called()
+    assert engine.mock_calls == []
+
+
+@pytest.mark.parametrize(
+    "database",
+    ["aia", "test_minute_today_ABC", "test_minute_today_" + "0" * 31, "test_other_" + "0" * 32],
+    ids=["admin", "invalid-name", "wrong-length", "wrong-prefix"],
+)
+def test_world_rejects_non_isolated_database_names(database, monkeypatch, tmp_path, repo_root):
+    # 防止只比较管理库名，漏掉隔离临时库的命名规则。
+    monkeypatch.setenv("AIA_TEST_DATABASE_URL", "postgresql://aia@127.0.0.1:1/aia")
+    engine = Mock()
+    engine.url = make_url(f"postgresql+psycopg://aia@127.0.0.1:1/{database}")
+
+    with pytest.raises(pytest.fail.Exception):
+        _make_pg_world(engine, monkeypatch, tmp_path, repo_root)
+
+    assert engine.mock_calls == []
+
+
+def test_world_dials_only_with_pinned_hostaddr(isolated_pg, monkeypatch, tmp_path, repo_root):  # noqa: F811
+    # T-908-REVIEW-arch.md B1/实验 E：防止恢复一条未指定 hostaddr 的独立探测连接。
+    real = psycopg.connect
+    calls = []
+
+    def record_connect(*args, **kwargs):
+        calls.append((args, kwargs))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(psycopg, "connect", record_connect)
+    _make_pg_world(isolated_pg, monkeypatch, tmp_path, repo_root)
+
+    # SQLAlchemy passes the URL query value by keyword when it opens a new connection.
+    # Report indices only, so an unpinned call cannot expose its DSN in the assertion.
+    assert not [
+        index for index, (args, kwargs) in enumerate(calls)
+        if "hostaddr" not in kwargs
+        and not any(isinstance(arg, str) and "hostaddr=" in arg for arg in args)
+    ]
 
 
 def sources(w):
