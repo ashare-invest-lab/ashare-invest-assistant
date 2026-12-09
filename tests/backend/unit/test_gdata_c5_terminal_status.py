@@ -384,7 +384,14 @@ def test_today_focus_and_product_gaps(world: World, monkeypatch: pytest.MonkeyPa
     world.quotes[HELD].data_status = DataStatus.STALE
     empty = {"items": [], "more": False}
     block_gaps: list[tuple[str, str]] = []
-    recon = {"status": "not_imported", "as_of": None, "diff_count": 0, "important_count": 0}
+    recon = {
+        "status": "not_imported",
+        "as_of": None,
+        "diff_count": 0,
+        "important_count": 0,
+        "account_snapshot_as_of": None,
+        "account_snapshot_stale": False,
+    }
     monkeypatch.setattr(service, "read_reconciliation", Mock(return_value=recon))
     monkeypatch.setattr(t_view, "today_trades", Mock(return_value={}))
     monkeypatch.setattr(t_view, "snapshot_basis", Mock(return_value=None))
