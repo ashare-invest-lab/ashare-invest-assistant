@@ -29,3 +29,5 @@
 2026-12-09 15:22 MST｜G1BF-DRIVER-FIX2-1209｜WIP｜DeepSeek 接补丁单：小批文件落点容器读不到（驱动写 $D 根、容器读 $D/batches），同分支追加提交＋补落点自测｜pane/G1BF-DRIVER-FIX2-1209.md
 2026-12-09 15:33 MST｜G1BF-1209｜DONE｜C25 补跑 5 批全 PASS（pages=141、done=141、failed 空响应 0、仍缺 0；R2 429/103=0、R3 两日 0）；补跑后 §5.1 差额由 145／143 降到 4／2 且全部归因（麦蕊返回空 3、结果不明 2、北交所范围外 1），A1 记已解释｜cli/G1BF-1209-result@dfd946f7
 2026-12-09 15:33 MST｜G1BF-1209｜DECIDE｜剩余 5 行「发了无行／结果不明」未落库原因未查明；四计数 SQL 仍未接入；是否另开补采单待裁｜cli/G1BF-1209-result@dfd946f7
+2026-12-09 15:37 MST｜G1BF-DRIVER-FIX2-1209｜DONE｜mcode 复核通过：落点改为 $D/batches/（容器可见），同分支追加提交、未 force push；自测 15 项独立复跑 15 过 0 失（含新增落点断言）｜cli/G1BF-DRIVER-FIX-1209@4ded5a09
+2026-12-09 15:37 MST｜G1BF-COUNT-SQL-1209｜WIP｜已派 DeepSeek 写 §5.3 四计数 SQL（READ ONLY、只出计数），验收线 12-08／12-09 复算出 4／2；Claude 复核｜pane/G1BF-COUNT-SQL-1209.md
