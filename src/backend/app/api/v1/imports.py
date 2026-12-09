@@ -35,7 +35,7 @@ from fastapi import (
     Response,
     UploadFile,
 )
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 from sqlalchemy import Connection, Engine, Row, and_, insert, or_, select, update
 
 from app.api.v1.accounts import owned_account
@@ -47,7 +47,6 @@ from app.common.errors import AppError, ErrorCode
 from app.common.pagination import Page, PageParams, build_page, decode_cursor, page_params
 from app.config import Settings
 from app.db.tables.accounts import (
-    accounts,
     broker_position_snapshots,
     import_batches,
     import_files,
@@ -56,7 +55,7 @@ from app.db.tables.accounts import (
 from app.importing import findings as fnd
 from app.importing import pipeline, storage
 from app.importing.parsers import PARSERS, resolve_parser_id
-from app.importing.resolutions import validate_resolution
+from app.importing.resolutions import Resolution, validate_resolution
 from app.schemas.enums import (
     DedupStatus,
     ImportRowStatus,
@@ -86,13 +85,6 @@ ImportKind = Literal["trades", "positions", "cash_movements"]
 
 class _Body(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
-
-
-class Resolution(BaseModel):
-    choice: str
-    reason: str | None
-    by: uuid.UUID
-    at: dt.datetime
 
 
 class ImportFinding(BaseModel):
@@ -803,20 +795,16 @@ def ignore_finding(
 ) -> IgnoreFindingOut:
     from app.aggregates.reconciliation import read
 
+    if "\x00" in body.reason:
+        raise _field_error("reason", "invalid")
     _limit(rds, auth, "imports:write", WRITES_PER_HOUR)
     with engine.begin() as conn:
         batch = _owned_batch(conn, auth, batch_id, lock=True)
         if batch.status != "committed":
             raise _field_error("batch_id", "not_committed")
 
-        # 同一账户的不同批次也共用对账结果，串行化忽略操作。
-        account_id = conn.execute(
-            select(accounts.c.id)
-            .where(accounts.c.id == batch.account_id, accounts.c.user_id == auth.user_id)
-            .with_for_update(key_share=True)
-        ).scalar_one_or_none()
-        if account_id is None:
-            raise AppError(ErrorCode.NOT_FOUND)
+        account_id = batch.account_id
+        pipeline.lock_reconciliation_account(conn, account_id, auth.user_id)
         rows = conn.execute(
             select(import_rows).where(
                 import_rows.c.batch_id == batch_id,
@@ -834,27 +822,21 @@ def ignore_finding(
         ):
             raise _field_error("finding_id", "not_ignorable")
 
+        now = dt.datetime.now(dt.UTC)
         snapshot_id = conn.execute(
             pipeline.live_snapshots(account_id)
             .with_only_columns(broker_position_snapshots.c.id)
+            .where(import_batches.c.committed_at <= now)
             .order_by(broker_position_snapshots.c.version_no.desc())
             .limit(1)
         ).scalar_one_or_none()
-        now = dt.datetime.now(dt.UTC)
         summary = None
-        stored = fnd.cash_chain_ignore_resolution(finding)
-        if stored is not None:
-            try:
-                saved = Resolution.model_validate(stored)
-            except ValidationError:
-                pass  # 补全无法作为处理记录返回的旧 JSONB。
-            else:
-                if snapshot_id is not None:
-                    latest = read(conn, account_id, now)
-                    summary = ReconSummary(status=latest["status"], diff_count=latest["diff_count"])
-                return IgnoreFindingOut(
-                    finding_id=finding_id, resolution=saved, reconciliation=summary
-                )
+        saved = fnd.cash_chain_ignore_resolution(finding)
+        if saved is not None:
+            if snapshot_id is not None:
+                latest = read(conn, account_id, now)
+                summary = ReconSummary(status=latest["status"], diff_count=latest["diff_count"])
+            return IgnoreFindingOut(finding_id=finding_id, resolution=saved, reconciliation=summary)
 
         resolution = Resolution(choice="ignore", reason=body.reason, by=auth.user_id, at=now)
         resolved = finding | {"resolution": resolution.model_dump(mode="json")}

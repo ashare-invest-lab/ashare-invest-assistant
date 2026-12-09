@@ -41,6 +41,7 @@ from app.common.errors import AppError, ErrorCode
 from app.config import Settings
 from app.db.tables.accounts import (
     account_events,
+    accounts,
     broker_position_snapshot_items,
     broker_position_snapshots,
     cash_movements,
@@ -611,6 +612,19 @@ def _choice(findings: list[dict[str, Any]], code: str) -> str | None:
     return None
 
 
+def lock_reconciliation_account(
+    conn: Connection, account_id: uuid.UUID, user_id: uuid.UUID
+) -> None:
+    """先锁批次，再串行化同账户的确认与忽略；兼容外键的 KEY SHARE 锁。"""
+    found = conn.execute(
+        select(accounts.c.id)
+        .where(accounts.c.id == account_id, accounts.c.user_id == user_id)
+        .with_for_update(key_share=True)
+    ).scalar_one_or_none()
+    if found is None:
+        raise AppError(ErrorCode.NOT_FOUND)
+
+
 def confirm(
     conn: Connection,
     settings: Settings,
@@ -685,6 +699,8 @@ def confirm(
     if not selected and not declared_cash:
         raise AppError(ErrorCode.IMPORT_NOTHING_TO_COMMIT)
 
+    if not cash:
+        lock_reconciliation_account(conn, batch.account_id, batch.user_id)
     now = dt.datetime.now(dt.UTC)
     written = {"trades": 0, "events": 0, "snapshot_positions": 0, "cash_movements": 0}
     snapshot_id = None
@@ -969,8 +985,6 @@ def run_reconciliation(
         account_id=account_id,
         snapshot_id=snapshot_id,
         trigger=trigger,
-        # 并发忽略按账户锁串行，新 run 按实际写入时点排序。
-        created_at=func.clock_timestamp(),
     )
     if not has_ledger:
         conn.execute(create_run.values(status="not_imported"))

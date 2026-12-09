@@ -12,15 +12,26 @@
 
 from __future__ import annotations
 
+import datetime as dt
+import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final
 
+from pydantic import BaseModel
+
 from app.common.errors import AppError, ErrorCode
 from app.schemas.enums import IMPORT_CODE_TABLE
 
 REASON_MAX: Final = 200
+
+
+class Resolution(BaseModel):
+    choice: str
+    reason: str | None
+    by: uuid.UUID
+    at: dt.datetime
 
 
 @dataclass(frozen=True, slots=True)

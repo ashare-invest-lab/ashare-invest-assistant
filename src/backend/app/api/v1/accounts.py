@@ -136,7 +136,7 @@ def list_accounts(
     settings: SettingsDep,
     page: Annotated[PageParams, Depends(page_params)],
 ) -> Page[dict[str, Any]]:
-    from app.aggregates.service import select_account
+    from app.aggregates.service import default_account_query
 
     now = dt.datetime.now(dt.UTC)
     cond = [accounts.c.user_id == auth.user_id, accounts.c.archived_at.is_(None)]
@@ -155,9 +155,9 @@ def list_accounts(
             )
         )
     with engine.connect() as conn:
-        default_id = select_account(conn, auth.user_id, None, at=now)
+        default_id = default_account_query(auth.user_id, at=now).scalar_subquery()
         rows = conn.execute(
-            select(accounts)
+            select(accounts, (accounts.c.id == default_id).label("is_default"))
             .where(*cond)
             .order_by(accounts.c.created_at.desc(), accounts.c.id.desc())
             .limit(page.limit + 1)
@@ -172,7 +172,7 @@ def list_accounts(
     )
     return Page[dict[str, Any]](
         items=[
-            account_out(r, masked.get(r.id)) | {"is_default": r.id == default_id}
+            account_out(r, masked.get(r.id)) | {"is_default": r.is_default}
             for r in built.items
         ],
         next_cursor=built.next_cursor,
