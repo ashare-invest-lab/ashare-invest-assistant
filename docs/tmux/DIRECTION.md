@@ -563,6 +563,6 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
   4. 688981：请求状态是 done，日线却停在 12-07，原因是什么；
   5. 你认为还漏掉的其他问题。
   交付：docs/reviews/ROOT-INDEP-2-1209.md（分支 cli/ROOT-INDEP），提交后在 BOARD 写一行 DONE。
-- 第二段·反证（深查交付后才读）：reports 方案在 Grok 侧，路径为 /workspace/team/reports/ROOT-1209/ROOT.md，组里看不到，编排者会把副本提交到 cli/ROOT-INDEP 的 docs/reviews/ROOT-1209-plan.md，你读这份。对 G0–G8 逐组判定：照此修完，用户现象是否仍会出现？这个根是否只是更深原因的症状？有没有改动更少的方案？会弄坏什么？有没有分错组或漏掉的？每组判成立、需改或推翻，并附证据。
+- 第二段·反证（深查交付后才读）：reports 方案在 Grok 侧，路径为 /workspace/team/reports/ROOT-1209/ROOT.md，组里看不到，副本已放在 origin/orch/tmux-direction 的 docs/reviews/ROOT-1209-plan.md（架构师复核后编排者会更新），你读这份。对 G0–G8 逐组判定：照此修完，用户现象是否仍会出现？这个根是否只是更深原因的症状？有没有改动更少的方案？会弄坏什么？有没有分错组或漏掉的？每组判成立、需改或推翻，并附证据。
   交付：docs/reviews/ROOT-REDTEAM-INDEP-1209.md，BOARD 写一行 DONE。
 - 上下文快满时先写交接到 done/，再继续。
