@@ -587,3 +587,9 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
   4. owner 等标识从既有维护记录取，不进日志、不进 Git、不进 BOARD；不读口令。不清任何 HALT/STOP；不重试；不换 tag 重登。
 - 交付：每批在 BOARD 记一行「G1BF-1209｜批号｜预览 missing/pages/protected｜读回 R1–R3 过否」；全部完成后跑总读回 §5.1，写 docs/reviews/G1BF-1209-result.md（只计数），回一行 DONE＋SHA。
 - 只在 DECIDE、BLOCKED、整单完成时找编排者。
+
+## 12-09 10:30 MST｜G1BF-1209 裁定：选 A
+- 跳过 K（688981，protected=2，prior_reservation，「发了无行」），不 apply、不重试、不清保留。
+- 主清单 C00–C25 照原门禁逐批预批：上一批 R1–R3 全过且无卡 §4 停止条件才续；北京 22:45 后不 apply，未完的批写 BLOCKED 留下一窗。
+- K 转 Grok 组（架构师四计数 SQL＋DU-1 根因）裁定，你不再处理。
+- 交付不变：每批一行 BOARD；完成写 docs/reviews/G1BF-1209-result.md，结果里单列 K「未补，原因 prior_reservation，待裁」。
