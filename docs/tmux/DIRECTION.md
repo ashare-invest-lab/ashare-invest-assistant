@@ -415,3 +415,9 @@ tmux 组只做其中只读清单与计数部分（cli/ 分支），实现归 Gro
 - TB-40-B 验收成立；TB-40-REVIEW-FINAL 照旧由 ai.2 复核，过了再执行 A+C（各席位自重启 bridge）。
 - TB-40-C（新）｜lead-dispatch.sh 把 suggest 态（Suggested next message、实际输入框为空）误判成 PENDING。目标：区分「有建议文本」和「真未提交」，只有真未提交才报 PENDING。作者 ai.3，复核 ai.2，排在 REVIEW-FINAL 之后。边界：不重启任何进程，不动运行树、main 库和回执，不推送、不开 PR；改前先备份并写好回退。交付 done/TB-40-C.result.md，内含 suggest 正例、真未提交负例各至少 2 条实测。
 - 修好之前：reason 为 mcode-suggestion-composer-empty 的 PENDING 一律不补 Enter，先回读窗格确认。
+
+## 12-08 18:25 MST 裁定（TB-40-REVIEW-FINAL 不通过）
+- capture 假阴性选 A：并入 TB-40-D 一起修，未回显且未 Enter 时不得返回 SENT，补对应负例。
+- ai.2 运行风险选 B：单改 mcp.json 不重启也不生效，保持现状；过渡期组长保证 %5 输入框不留草稿，直到 TB-40-D 复核通过、执行 A+C。
+- 新门禁（所有单）：每条负例在回执写一行「会让它失败的错误实现：…」，负例须覆盖判定所看的每个特征（例如建议标签与非空草稿同时出现）。缺这一行的回执，复核直接退回。TB-40-D 立即适用。
+- 提醒：TB-40 补丁方向已有 1 轮复核不过；TB-40-D 再不过，这个方向就收回 Grok 组。
