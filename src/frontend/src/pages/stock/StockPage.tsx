@@ -15,6 +15,7 @@ import { BOARD, HORIZON, INDUSTRY_TAXONOMY, LISTING_STATUS, PROVIDER, SECURITY_R
 import { fmtAmount, fmtNum, fmtPrice, fmtTime, pctClass, signed } from '../../lib/format';
 import { closeEvidenceCleared, hasLicenceGap, stockClientKey } from '../../lib/individualQuote';
 import { quoteCloseTag } from '../../lib/quoteDisplay';
+import { isQuoteSuspended } from '../../lib/quoteSuspension';
 import { StockErrorBoundary } from './StockErrorBoundary';
 import { PriceChartPanel } from './PriceChartPanel';
 import { AnnouncementsTab, FactorsTab, FinancialsTab, FundFlowTab } from './StockTabs';
@@ -23,10 +24,6 @@ import { WatchlistToggle } from '../../features/watchlist/WatchlistToggle';
 
 const TABS = ['financials', 'fund-flow', 'factors', 'announcements'] as const;
 type TabKey = (typeof TABS)[number];
-
-export function isQuoteSuspended(quote: QuoteItem | null | undefined): boolean {
-  return quote?.gaps?.some((gap) => gap.reason === 'suspended') ?? false;
-}
 
 /** /stocks/:code 个股档案（plan §2.4）：行情头 + 深色分时/日K/周K + 周期分类 + 财务/资金/因子/公告外链 */
 export function StockPage() {
@@ -156,6 +153,7 @@ function StockHeader({ profile }: { profile: SecurityProfile }) {
   const tb = todayBar(daily.first ? daily.bars : undefined, displayQuote);
   const suspended = isQuoteSuspended(q);
   const preClose = tb?.pre_close ?? intradayPreClose(intraday.data, displayQuote) ?? (suspended && displayQuote ? displayQuote.price : null);
+  const suspendedPrevClose = suspended && displayQuote?.price != null;
   const float = profile.float_shares ? Number(profile.float_shares) : null;
   // v0.2.8：ETF 涨跌额按 3 位
   const pd = profile.type === 'etf' ? 3 : 2;
@@ -168,7 +166,8 @@ function StockHeader({ profile }: { profile: SecurityProfile }) {
     ['今开', tb ? <span className={pctClass(preClose ? Number(tb.open) - Number(preClose) : 0)}>{fmtPrice(tb.open, profile.type)}</span> : '—'],
     ['最高', tb ? <span className={pctClass(preClose ? Number(tb.high) - Number(preClose) : 0)}>{fmtPrice(tb.high, profile.type)}</span> : '—'],
     ['最低', tb ? <span className={pctClass(preClose ? Number(tb.low) - Number(preClose) : 0)}>{fmtPrice(tb.low, profile.type)}</span> : '—'],
-    ['昨收', fmtPrice(preClose, profile.type)],
+    // 停牌行情的 t 是前收日，该日 K 线的 pre_close 属于更早的交易日。
+    ['昨收', fmtPrice(suspendedPrevClose ? displayQuote.price : preClose, profile.type)],
     ['成交量', displayQuote?.volume != null ? `${fmtAmount(Number(displayQuote.volume) / 100)}手` : '—', displayQuote && displayQuote.volume == null ? turnoverHint : undefined],
     ['成交额', displayQuote ? fmtAmount(displayQuote.amount) : '—', displayQuote && displayQuote.amount == null ? turnoverHint : undefined],
     ['换手率', displayQuote?.volume != null && float ? `${fmtNum((Number(displayQuote.volume) / float) * 100)}%` : '—'],
@@ -192,11 +191,12 @@ function StockHeader({ profile }: { profile: SecurityProfile }) {
       {quote.isPending ? <span className="muted">行情加载中…</span> : q ? (
         <div className="sh-quote">
           <span className={`q-price mono ${pctClass(displayQuote?.change_pct)}`}>{fmtPrice(displayQuote?.price, profile.type)}</span>
-          {closeTag ? <Tag data-testid="quote-stale-tag">{closeTag}</Tag> : null}
+          {suspendedPrevClose ? <Tag data-testid="suspended-prev-close-tag">停牌·昨收</Tag>
+            : closeTag ? <Tag data-testid="quote-stale-tag">{closeTag}</Tag> : null}
           <span className={`mono ${pctClass(displayQuote?.change_pct)}`}>
             {preClose && displayQuote?.price != null && !suspended ? `${signed(Number(displayQuote.price) - Number(preClose), pd)} ` : ''}{displayQuote?.change_pct != null ? `(${signed(displayQuote.change_pct)}%)` : '—'}
           </span>
-          {!closeTag && displayQuote?.t ? <Tooltip title="行情时间（北京时间）"><span className="muted small mono">{fmtTime(displayQuote.t)}</span></Tooltip> : null}
+          {(suspendedPrevClose || !closeTag) && displayQuote?.t ? <Tooltip title="行情时间（北京时间）"><span className="muted small mono">{fmtTime(displayQuote.t)}</span></Tooltip> : null}
           <DataStatusTag status={q.data_status} asOf={displayQuote?.data_as_of ?? null} gaps={q.gaps} />
         </div>
       ) : <span className="muted">无行情缓存</span>}

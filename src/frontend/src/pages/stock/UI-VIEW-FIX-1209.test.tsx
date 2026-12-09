@@ -5,11 +5,12 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import type { Gap } from '../../api/types';
 import { AppProviders } from '../../app/AppProviders';
 import { makeQueryClient } from '../../app/queryClient';
+import { isQuoteSuspended } from '../../lib/quoteSuspension';
 import { dailyBars, QUOTES } from '../../mocks/fixtures';
 import { securityProfile } from '../../mocks/marketFixtures';
 import { server } from '../../mocks/server';
 import { mockLoginAs } from '../../mocks/session';
-import { isQuoteSuspended, StockPage } from './StockPage';
+import { StockPage } from './StockPage';
 
 vi.mock('../../components/charts/KlineChart', () => ({ KlineChart: () => <div data-testid="kline" /> }));
 vi.mock('../../components/charts/IntradayChart', () => ({ IntradayChart: () => <div data-testid="intraday" /> }));
