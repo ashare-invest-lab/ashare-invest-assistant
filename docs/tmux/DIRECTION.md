@@ -524,3 +524,9 @@ tmux 组只做其中只读清单与计数部分（cli/ 分支），实现归 Gro
 - 边界：只读；不 up/restart/down、不改 .env、不改运行树、不调麦蕊；除上述两个键外不打印任何环境变量值或口令；不对 8080 发请求。
 - 交付：done/TB-47-SYNC-901-PRECHECK.result.md，三项各给「同档/有差异＋出处（文件:行或命令输出）」；一人写一人复核。
 - 验收：三项都有结论和出处；有差异的写清同步时需要怎么补（不执行）。
+
+## 12-09 02:08 MST｜TB-47 结案（DECIDE 选 A，同步窗口执行）＋新方向 TB-48
+- TB-47 裁定 A：三项补救（重建 api/worker/ingest、.env 显式写 MAIRUI_MODE 与 REALTIME_QUOTES_SOURCE 为现网实际值、设 AIA_DAILY_AMOUNT_UNIT_FILE 指向现用文件）**只在编排者下发的批量同步单里执行**，现在不动运行树。硬要求：同步后 api/ingest 的行情模式必须与同步前一致（现网 live/mairui），否则立即按回退恢复。
+- **TB-48（只读，写方案不执行）**：写 8080 批量同步方案 docs/tmux/SYNC-PLAN-NEXT.md，目标版本暂按 origin/main 最新头（执行时由编排者定 sha）。内容：同步前快照（各容器行情模式、镜像 ID、标签、卷）；按 TB-47 三项的逐步做法；TB-47 未验证项（app_master_key 挂载、数据卷、AIA_DAILY_AMOUNT_UNIT_FILE 现值是否存在）的只读核对结果；同步后验收（行情模式一致、8080 首页与 /healthz 200、当日快照继续写入）；一条命令回退到 b0eff0d3。
+- 边界：只读；不 up/restart/down/recreate，不改 .env 和运行树，不调麦蕊，不对 8080 发请求，不打印除 MAIRUI_MODE、REALTIME_QUOTES_SOURCE、AIA_DAILY_AMOUNT_UNIT_FILE 之外的变量值或任何口令。
+- 交付：docs/tmux/SYNC-PLAN-NEXT.md 提交到本分支 + done/TB-48-SYNC-PLAN.result.md；一人写一人复核。
