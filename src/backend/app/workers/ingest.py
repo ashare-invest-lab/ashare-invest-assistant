@@ -267,6 +267,12 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
     try:
         if maintenance:
             client.set(settings.ingest_heartbeat_key, heartbeat_payload(), ex=hb.ttl_s)
+            # G12-ALERT-1209：开启时在主心跳写入成功后、暂停和采集分支前发布一次回执投影。
+            # 暂停和 HALT 时仍观察；发布失败只记固定事件，不改变下面的控制流。
+            if getattr(settings, "ingest_receipt_alerts_enabled", False):
+                from app.ingest.receipt_metadata import publish
+
+                publish(client, settings)
         from app.db.engine import engine_for
         from app.ingest.daily_bars import MairuiDailyBarsSource
         from app.ingest.daily_bars_consumer import tick as tick_bars

@@ -488,6 +488,10 @@ class Settings(BaseSettings):
     ingest_heartbeat_key: str = Field(default="ingest:heartbeat", min_length=1)
     ingest_paused_key: str = Field(default="ingest:paused", min_length=1)
     ingest_stale_after_s: int = Field(default=120, gt=0)
+    #: G12-ALERT-1209 回执到期告警开关：api 与 ingest 都只认环境变量
+    #: ``INGEST_RECEIPT_ALERTS_ENABLED``，默认关闭，不从 yaml 取值。关闭时 ingest 不读回执、
+    #: 不写投影，api 不读投影；回退先关 api 读侧，再关 ingest 写侧。
+    ingest_receipt_alerts_enabled: bool = False
 
     # --- 密钥 ---
     app_master_key: SecretStr | None = None

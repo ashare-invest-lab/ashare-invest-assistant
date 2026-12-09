@@ -187,6 +187,14 @@ def build(conn: Connection, rds: redis.Redis, settings: Settings) -> dict[str, A
         }
         for log_p, key, name in QUEUE_NAMES
     ]
+    # G12-ALERT-1209：回执告警。开关开启时先 GET 投影，再另取一次时点专供本次回执告警；
+    # 上面的 ``now`` 仍是既有告警的时钟。缺键、过期或结构不合格时只出一条整体不可用。
+    # 模块只在开关开启时才导入：它引用采集器常量，而采集器又会导入本路由所在的包。
+    receipt_alerts: list[dict[str, str]] = []
+    if getattr(settings, "ingest_receipt_alerts_enabled", False):
+        from app.ingest import receipt_metadata
+
+        receipt_alerts = receipt_metadata.receipt_alerts(rds, settings, clock=now_utc)
     return {
         "heartbeat": heartbeat.value,
         "leader": _leader(conn, settings, hb),
@@ -204,10 +212,12 @@ def build(conn: Connection, rds: redis.Redis, settings: Settings) -> dict[str, A
         "freshness": [],
         "licences": licences,
         "licences_truncated": truncated,
-        # §7.9 ④⑧：critical 在前；同级 #31 ② 的键（含 close_recon）排在 master.* 之前
+        # §7.9 ④⑧：critical 在前；同级 #31 ② 的键（含 close_recon）排在回执键之前，
+        # 回执键（上表顺序）排在 master.* 之前
         "alerts": sorted(
             _halt_alerts(hb, heartbeat, now)
             + close_recon_alerts(conn, now)
+            + receipt_alerts
             + master_alerts(conn, settings.business.securities.master),
             key=lambda a: a["level"] != "critical",
         ),
