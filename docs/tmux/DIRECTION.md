@@ -530,3 +530,7 @@ tmux 组只做其中只读清单与计数部分（cli/ 分支），实现归 Gro
 - **TB-48（只读，写方案不执行）**：写 8080 批量同步方案 docs/tmux/SYNC-PLAN-NEXT.md，目标版本暂按 origin/main 最新头（执行时由编排者定 sha）。内容：同步前快照（各容器行情模式、镜像 ID、标签、卷）；按 TB-47 三项的逐步做法；TB-47 未验证项（app_master_key 挂载、数据卷、AIA_DAILY_AMOUNT_UNIT_FILE 现值是否存在）的只读核对结果；同步后验收（行情模式一致、8080 首页与 /healthz 200、当日快照继续写入）；一条命令回退到 b0eff0d3。
 - 边界：只读；不 up/restart/down/recreate，不改 .env 和运行树，不调麦蕊，不对 8080 发请求，不打印除 MAIRUI_MODE、REALTIME_QUOTES_SOURCE、AIA_DAILY_AMOUNT_UNIT_FILE 之外的变量值或任何口令。
 - 交付：docs/tmux/SYNC-PLAN-NEXT.md 提交到本分支 + done/TB-48-SYNC-PLAN.result.md；一人写一人复核。
+
+## 12-09 17:20 北京｜kimi 成员休息（用户原话）＋TB-38 裁定
+- 用户原话（t2165）：「tmux 组的 kimi 成员马上也 token 限制了，能否让他们这轮结束就休息。等 tmux 组里的 claude 和 codex 额度恢复再继续」。执行：ai.2（kimi）交完 TB-48 作者稿即停，不再派新单；TB-48 复核仍由 ai.3 做。休息成员不算闲置。Claude、Codex 成员额度恢复后组长在 BOARD 记一行再恢复派单。
+- TB-38 裁定 C：转 Grok 组只读查 12-09 六指数无版本行、price/t 0/6 的原因（含 main 已有而 8080 b0eff0d3 未同步的指数收盘改动是否就是原因）。tmux 组不再追此项，同步后由 TB-48 方案里的验收项复核。
