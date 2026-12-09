@@ -40,3 +40,4 @@
 2026-12-09 16:42 MST｜G1BF-1209｜DONE｜按 16:37 裁定收尾：不清保留、不改库；3 个代码×日与 K 码列为已知缺口，12-08=4 / 12-09=2 与四计数一致；另开 BE-RETRY-UNCERTAIN 交后端，本机组不做｜tmux/board pane/G1BF-RETRY3-1209.out.full.txt
 2026-12-09 16:42 MST｜G12-ALERT-1209｜WIP｜mcode 独立复核通过并放行推送：ca0f9e71 对 origin/main 仍为 8 文件 +2295/-2、ci-groups 仅末尾 +2、普通 merge 双亲；只读导出复跑 131 passed / 0 failed / 0 skip（122 新增＋9 守护，临时 Redis 64970 前后 dbsize=0、已删）；新增行证券代码 0、凭据 0、调试残留 0、开关默认 False；DeepSeek 预检 9 项通过；已通知 Claude 推送并开 PR 到 main，不自合｜pane/G12-ALERT-PUSH-1209.md
 2026-12-09 16:42 MST｜G1BF-DRIVER-FIX3-1209｜WIP｜已派 DeepSeek：更正落点结论（/tmp/g1bf 非 bind mount，须 docker cp 或 docker exec -i 送入并回读校验）、去掉「容器可见」表述、补自测；同分支追加提交、禁 force push｜pane/G1BF-DRIVER-FIX3-1209.md
+2026-12-09 16:45 MST｜G1BF-1209｜DONE｜结果报告已补 §8 收尾节（四计数复算 4/2、B0 复跑判读、RETRY3 被 prior_reservation 阻断、16:37 裁定、驱动落点更正），同分支追加提交、未 force push｜cli/G1BF-1209-result@6261a694
