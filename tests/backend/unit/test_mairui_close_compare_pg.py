@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterator
 from ipaddress import ip_address
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import DEFAULT, Mock, create_autospec, patch
+from unittest.mock import DEFAULT, Mock, create_autospec
 from uuid import UUID, uuid4
 
 import psycopg
@@ -99,6 +99,16 @@ def run_cli(
         non_loopback_calls.append(address)
         raise AssertionError("unexpected non-loopback socket connection")
 
+    # socket.socket.connect 是 C 方法：直接赋 Mock 会丢掉 self，side_effect 收不到地址。
+    # 用描述符包装，把实例作为第一个参数传入，self 与地址都能拿到。
+    class SocketConnectSpy(Mock):
+        def __get__(self, obj: object, owner: type | None = None) -> object:
+            if obj is None:
+                return self
+            return lambda address: self(obj, address)
+
+    socket_spy = SocketConnectSpy(spec_set=connect, side_effect=loopback_connect)
+
     isolated_url = database.url.render_as_string(hide_password=False)
 
     def is_isolated_url(url: str) -> bool:
@@ -129,10 +139,8 @@ def run_cli(
 
     # 会让它失败的错误实现：真实离线路径吞错调用 urllib.request.urlopen。
     # 会让它失败的错误实现：真实离线路径吞错尝试连接非回环地址 192.0.2.1。
-    with (
-        forbid_http(),
-        patch.object(socket.socket, "connect", autospec=True, side_effect=loopback_connect),
-    ):
+    with forbid_http(), pytest.MonkeyPatch.context() as scoped:
+        scoped.setattr(socket.socket, "connect", socket_spy)
         yield invoke
     assert not non_loopback_calls
     for call in engine_spy.call_args_list:
