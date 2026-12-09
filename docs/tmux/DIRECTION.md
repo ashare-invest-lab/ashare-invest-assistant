@@ -575,3 +575,14 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
 - 每页记：路由｜能否打开｜空块或「数据缺失」提示（原文）｜报错或控制台错误｜截图路径｜对应根因组（ROOT-1209-plan.md 的 G0–G10 或你两份报告里的组，对不上的写「新」）。
 - 交付：分支 cli/ROOT-INDEP 上的 docs/reviews/UI-WALK-1209.md（总表＋新发现清单），截图放 F:/workspace/team/reports/UI-WALK-1209/（不进 Git，可能含持仓）；持仓金额等私有数值不写进报告，只写条数。完成后 BOARD 记一行 DONE 和 SHA，窗格回一行。
 - 上下文快满先写交接到 done/。
+
+## 12-09 10:25 MST｜唤醒 ai.0（只此一单）：G1BF-1209 存量补采 12-08、12-09 沪深日线
+- 服务主线：日线缺两天，个股页、日报、信号都吃不到；先把存量补齐。授权依据：用户 t1120「全市场麦蕊数据补全全程授权，含真调」；真调由编排者批，本节即批文。
+- 只唤醒 ai.0 本人亲自执行（运行树例外范围），不派组员、不唤醒其他窗格。mcode 的 UI-WALK 照常，二者互不等待。
+- 卡：docs/tmux/ops/G1BF-1209/CARD.md（同目录三份 SQL，均为每段 BEGIN READ ONLY…ROLLBACK）。照卡执行，下列为编排者改裁，与卡冲突以本节为准：
+  1. `--page-days 2`（不是 1）：每码缺的就这两天，一页即可，请求数和用时减半；`--max-calls` 每批 ≤200 不变。
+  2. 批文（门禁式预批）：步骤 0 前置 SQL → 探针 P00 预批；P00 读回 R1–R3 全过后，688981 单列 K 预批（预览出现 protected、prior_reservation、unverified_attempt 则不 apply，写 DECIDE）；随后主清单 C00 起逐批预批，**条件是上一批读回 R1–R3 全过且无卡 §4 任一停止条件**。任一条不满足即停，写 DECIDE，不自行续。
+  3. 时间：北京 22:45 后不 apply；开盘时段延后发送由系统自理，不用手动停。
+  4. owner 等标识从既有维护记录取，不进日志、不进 Git、不进 BOARD；不读口令。不清任何 HALT/STOP；不重试；不换 tag 重登。
+- 交付：每批在 BOARD 记一行「G1BF-1209｜批号｜预览 missing/pages/protected｜读回 R1–R3 过否」；全部完成后跑总读回 §5.1，写 docs/reviews/G1BF-1209-result.md（只计数），回一行 DONE＋SHA。
+- 只在 DECIDE、BLOCKED、整单完成时找编排者。
