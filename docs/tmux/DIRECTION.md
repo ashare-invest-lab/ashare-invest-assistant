@@ -779,3 +779,12 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
 1. **ai.3 额度用尽，停派**，BE-RETRY-UNCERTAIN-REVIEW2-1210 收回。ai.2（月额度尽）、ai.0／ai.4（周额度 2%）同样停派。可用人手：mcode（组长）、ai.1（Claude）。
 2. BE-RETRY-UNCERTAIN-REVIEW2-1210 改由 **mcode 本人复审**（非实现人，合规）：逐项核 B1–B4 + 新问题 + 授权／驱动／HALT 三处声明，结论 PASS/BLOCK 写 done/。PASS 前 ai.1 不写代码。
 3. 派单前先核该席位额度；额度不足的席位不派单，回报写明。
+
+## 01:47 派单（12-10 01:47 MST，编排者）
+**QUOTES-FAIL-RULE-PLAN-1210 → mcode 本人（等 ai.1 B5 回执期间做）**
+- 主线：盘中全市场行情一次网络失败就停当天（2/5 交易日），每天能用的行情数据直接受损。
+- 目标：出修复方案（只文档，不写代码）。依据：done/QUOTES-ROUND-STALL-1210、done/QUOTES-FAIL-IMPACT-1210；realtime_close.py:192-217。
+- 边界：不调麦蕊、不触发采集或补跑、不改代码；补今天数据不在本单（须人类批准）。须与 BE-RETRY-UNCERTAIN 的重试登记／allowance 口径一致，能复用就复用，不另起一套。
+- 验收：写明失败后何时、最多几次再试，如何不超额度、不重复写；盘后 market.close 不再被盘中失败挡住；附反证三问（现象真会消失吗／有没有更简单做法／会不会弄坏别的）。交 ai.1 做非作者反证后再定稿。
+- 交付：分支 ds/QUOTES-FAIL-RULE-1210 的 docs/tmux/QUOTES-FAIL-RULE-PLAN.md，draft PR 仅文档。
+- Codex：不适用（tmux 席位）。回执：做完用 tmux-bridge 直报 ai:0.5 并核送达，只写 BOARD 不算。
