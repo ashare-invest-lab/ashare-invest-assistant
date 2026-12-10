@@ -54,3 +54,7 @@
 2026-12-09 21:53 MST｜G1BF-COUNT-SQL-REVIEW-1209｜DONE｜按 21:50 裁定：总数 12-08=4／12-09=2 成立、G1BF 收尾不变；分类细项一律标「未验证」，不再修该临时 SQL；正式出口为 /admin/ingest/status 与 G12-ALERT；结果报告已补 §8.7｜cli/G1BF-1209-result@07d4bb9b
 2026-12-09 21:53 MST｜BE-RETRY-UNCERTAIN-1209｜WIP｜已派 ai.1（FIX3-SPOT 后接）：先写方案 docs/tmux/BE-RETRY-UNCERTAIN-PLAN.md，ai.2 对抗反证通过再写代码，测试只用虚构码 999991–999995，推分支开 draft PR 不自合｜pane/BE-RETRY-UNCERTAIN-1209.md
 2026-12-09 21:53 MST｜ai.4｜待命｜21:50 裁定：周额度仅 2%，留作备用、不派新单、不算闲置违规；已回「待命」回执｜—
+2026-12-09 22:01 MST｜G12-ALERT-REVIEW-1209｜DONE｜ai.2 非实现人评审 APPROVE、阻断项无；三问均通过，DeepSeek 两条反证转为非阻断建议；新测试 131 passed、相关回归 130 passed；mcode 已核结论文件；编排者已合入 main@9fe4a09e｜pane/G12-ALERT-REVIEW-1209.md
+2026-12-09 22:01 MST｜DEPLOY-8080-1209｜WIP｜后端已到 main@9fe4a09e：main-live 普通 merge 4441eb48→e6babf98（回退点 rollback/pre-9fe4a09e），21:57 MST 普通重启五个后端容器全 healthy；告警开关保持默认 False（.env 无该键、config.py:494 False）｜—
+2026-12-09 22:01 MST｜DEPLOY-8080-1209｜BLOCKED｜前端容器切换受阻：镜像 aia-frontend:sync-1209 已按 9fe4a09e 的 lockfile 构建成功（21:58 MST，exit 0，旧标签 sync-1208a 保留），但 deploy/scripts/compose.sh 的 up 路径要建／读 /root 下密钥目录（700 root），uid 1000 无权限且无免密 sudo；直调 compose 又要求脚本注入 AIA_DB_API_PASSWORD 等（不得读密钥）。前端容器仍为 sync-1208a、8080 行为未变；已请编排者裁定切换方式｜—
+2026-12-09 22:01 MST｜DEPLOY-8080-ACCEPT-1209｜WIP｜验收单已按 22:00 裁定更新；因前端切换受阻，ai.2 先按现状（后端 9fe4a09e＋前端 sync-1208a）验收并注明前端未切换｜pane/DEPLOY-8080-ACCEPT-1209.md
