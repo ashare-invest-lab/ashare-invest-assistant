@@ -65,3 +65,6 @@
 2026-12-09 22:21 MST｜G12-ALERT-REVIEW-1209-DS｜DONE｜22:20 裁定：不再补结果文件与回执，按收尾关单；两条反证已由 ai.2 在 #920 评审中处置（转为非阻断建议），组长 22:17 发出的补件要求作废｜pane/G12-ALERT-REVIEW-1209-DS.md
 2026-12-09 22:21 MST｜DEPLOY-8080-ACCEPT-1209｜WIP｜22:18／22:20 裁定：验收人由 ai.2（本月额度用尽）改派 ai.3（DeepSeek）并立即接单；验收单已追加「22:18／22:20 裁定更新」节（数据边界：脚本只出状态码／报错标记计数／status 顶层键名，页面正文与凭据不进模型，截图只存路径）｜pane/DEPLOY-8080-ACCEPT-1209.md
 2026-12-09 22:21 MST｜DEPLOY-8080-1209｜WIP｜别名核查（mcode 只读）：运行树与 deploy/compose、deploy/nginx 均无引用 aia-local-nginx-1（也无 aia-local-nginx），无隧道进程，edge 网络成员仅 nginx／redis／postgres，nginx.conf 上游按服务名 api 动态解析 → 不补该别名；现状 edge 别名 [nginx]、internal 别名 [aia-local-nginx-1 nginx]｜pane/DEPLOY-8080-FE-SWITCH-1209.md
+2026-12-10 00:15 MST｜DEPLOY-8080-ACCEPT-1209｜BLOCKED｜00:15 裁定第 3 项核查：22:21 派后 ai.3 未真做（opencode 日志 22:31 MST 退出循环后无活动、done/ 无结果目录、无截图、无回执），组长本轮重派并核送达；其后接 BE-RETRY-UNCERTAIN-1209 对抗反证｜pane/DEPLOY-8080-ACCEPT-1209.md
+2026-12-10 00:15 MST｜BE-RETRY-UNCERTAIN-1209｜WIP｜ai.1 方案已出并推 ds/BE-RETRY-UNCERTAIN-1209@eeeab82e（docs/tmux/BE-RETRY-UNCERTAIN-PLAN.md，139 行，未写代码）；按 00:15 裁定，对抗反证人由 ai.2 改 ai.3，在 DEPLOY-8080-ACCEPT 之后接；ai.1 暂不改代码｜pane/BE-RETRY-UNCERTAIN-1209.md
+2026-12-10 00:15 MST｜REALTIME-QUOTES-CHECK-1210｜WIP｜00:15 裁定第 4 项：realtime_quotes 近 10 小时 0 行、quotes_snapshot 正常；已派 ai.1 只读查原因（表是否已停用、写入方是谁），只输出计数与时间范围，结果写 done/REALTIME-QUOTES-CHECK-1210/ 并写 BOARD｜pane/REALTIME-QUOTES-CHECK-1210.md
