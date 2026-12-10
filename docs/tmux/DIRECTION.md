@@ -763,3 +763,6 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
 
 ## 22:12 DEPLOY-8080 前端切换授权（12-09 22:12 MST，编排者）
 授权 mcode 执行 pane/DEPLOY-8080-FE-SWITCH-1209.md 的一条切换命令（rm 旧 nginx 容器→改名 compose 已建容器→补 aia-local_edge 别名 nginx→start）。执行前记下旧容器 inspect 留底；切换后 8080 非 200 或 unhealthy 超 2 分钟，立即按回退命令交编排者（需 root）。成功后 ai.2 独立验收前端页面（登录页、日报页、采集状态页）并核 compose ps 能认出该容器。
+
+## 22:18 DEPLOY-8080-ACCEPT 改派（12-09 22:18 MST，编排者）
+改派 ai.3（DeepSeek）做 DEPLOY-8080-ACCEPT-1209，G12-ALERT-REVIEW-1209-DS 收尾后即接。数据边界：验收脚本只输出 HTTP 状态码、页面是否含报错标记的计数、/admin/ingest/status 顶层键名（确认有 receipt 段），**不得把页面正文、持仓、行情数据、凭据带进模型**；登录只经脚本 source ~/.config/aia/boliu-login.env，不打印。截图只存路径不读内容。验收项：登录页、日报页、采集状态页 200 且无报错，compose ps 能认出 nginx 容器（带 config-hash）。做完 tmux-bridge 回执 ai:0.5；通过后组长签 DEPLOY-8080-1209 整体完成再报编排者。
