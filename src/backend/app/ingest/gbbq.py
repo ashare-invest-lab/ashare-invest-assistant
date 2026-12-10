@@ -9,7 +9,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
-from importlib.metadata import PackageNotFoundError, version
+from email.parser import BytesParser
 from logging import getLogger
 from os import fstat
 from pathlib import Path
@@ -152,18 +152,37 @@ def _project_pytdx_table(raw: bytes, package_version: str) -> bytes:
     return raw[:used]
 
 
+def _installed_pytdx_version(module_path: str | None) -> str:
+    if module_path is None:
+        raise GbbqRefused("pytdx_layout_changed_decide")
+    module = Path(module_path).resolve()
+    if tuple(module.parts[-3:]) != ("pytdx", "reader", "gbbq_reader.py"):
+        raise GbbqRefused("pytdx_layout_changed_decide")
+    root = module.parent.parent.parent
+    metadata = list(root.glob("pytdx-*.dist-info/METADATA"))
+    if len(metadata) != 1:
+        raise GbbqRefused("pytdx_layout_changed_decide")
+    try:
+        record = BytesParser().parsebytes(metadata[0].read_bytes(), headersonly=True)
+    except OSError as exc:
+        raise GbbqRefused("pytdx_layout_changed_decide") from exc
+    installed = record.get("Version")
+    if record.get("Name", "").lower() != "pytdx" or not isinstance(installed, str):
+        raise GbbqRefused("pytdx_layout_changed_decide")
+    return installed
+
+
 def load_pytdx_keys() -> tuple[int, ...]:
     """Load the public format table at runtime, keeping the decoder shape strict."""
     try:
-        from pytdx.reader.gbbq_reader import GbbqReader  # type: ignore[import-not-found]
-
-        package_version = version("pytdx")
-    except (ImportError, PackageNotFoundError) as exc:
+        from pytdx.reader import gbbq_reader  # type: ignore[import-not-found]
+    except ImportError as exc:
         raise GbbqRefused("pytdx_unavailable") from exc
     try:
-        raw = bytes.fromhex(GbbqReader.hexdump_keys)
+        raw = bytes.fromhex(gbbq_reader.GbbqReader.hexdump_keys)
     except ValueError as exc:
         raise GbbqRefused("invalid_keys") from exc
+    package_version = _installed_pytdx_version(gbbq_reader.__file__) if len(raw) == 1044 * 4 else ""
     projected = _project_pytdx_table(raw, package_version)
     return struct.unpack("<" + "I" * (len(projected) // 4), projected)
 

@@ -418,3 +418,15 @@ def test_pytdx_projection_is_exact_and_auditable(monkeypatch: pytest.MonkeyPatch
         gbbq._project_pytdx_table(packaged[:-1] + b"X", "1.72")
     with pytest.raises(GbbqRefused, match="invalid_keys"):
         gbbq.decode_gbbq(framed([]), (0,) * 1044)
+
+
+def test_projection_version_comes_from_original_distribution(tmp_path: Path) -> None:
+    module = tmp_path / "pytdx" / "reader" / "gbbq_reader.py"
+    with pytest.raises(GbbqRefused, match="pytdx_layout_changed_decide"):
+        gbbq._installed_pytdx_version(str(module))
+    metadata = tmp_path / "pytdx-1.72.dist-info"
+    metadata.mkdir()
+    (metadata / "METADATA").write_text("Name: pytdx\nVersion: 1.72\n", encoding="utf-8")
+    assert gbbq._installed_pytdx_version(str(module)) == "1.72"
+    with pytest.raises(GbbqRefused, match="pytdx_layout_changed_decide"):
+        gbbq._installed_pytdx_version(str(tmp_path / "reader.py"))
