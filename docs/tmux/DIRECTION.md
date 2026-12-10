@@ -809,3 +809,9 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
 
 ## 02:58 MST 派单 → mcode（等 ai.1 期间）
 DAILY-REPORT-NOSOURCE-ROOT-1210 第一步：只读逐项分类（详见 BACKLOG 同名条），结果写 done/DAILY-REPORT-NOSOURCE-ROOT-1210/。上下文已 88%，先自行压缩再开工。ai.1 回执到了优先评审 BE-RETRY 实现。完成后直接回执编排者，一行。
+
+## 03:02 MST 裁定 DAILY-REPORT-NOSOURCE-ROOT-1210 第一步 → 采纳；派第二步 → mcode
+- 第一步分类采纳（7 组，依据 done/DAILY-REPORT-NOSOURCE-ROOT-1210）。market 项「按设计不做」暂认，后续交架构师复核。
+- 第二步：先做 G1（前复权日线与复权因子没采，影响 4 项含 RSI）＋G3（scalars 没接进快照，影响 2 项）的根治方案，只文档不写代码。须先补读第一步「未验证」1–3 项，再查成熟开源项目（如 qlib、vnpy、akshare/backtrader 的前复权做法：存不复权+因子现算还是存复权行）给出取舍；写反证三问。G2/G4/G6/G7 之后按组另出。
+- 边界：只读，不调麦蕊、不补采；输出不含证券代码。分支 ds/DAILY-NOSOURCE-1210，docs/tmux/DAILY-NOSOURCE-G1G3-PLAN.md，draft PR 仅文档；作者 mcode，反证由 ai.1 做（排在其现有单之后）。
+- 回执：完成直接回执编排者，一行。
