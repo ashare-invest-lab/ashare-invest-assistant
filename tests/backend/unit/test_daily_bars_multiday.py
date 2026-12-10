@@ -5,6 +5,7 @@ import json
 import os
 import socket
 import stat
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
@@ -23,11 +24,17 @@ from app.ingest import daily_bars as fetcher
 from app.ingest import daily_bars_consumer as consumer
 from app.ingest import daily_reference_audit as reference
 from app.ingest import egress
-from app.ingest.daily_bars_multiday import MultidayBatch, missing_runs, schedule
+from app.ingest.daily_bars_multiday import (
+    MultidayBatch,
+    missing_runs,
+    protected,
+    schedule,
+    session_digest,
+)
 from app.ingest.daily_bars_plan import DailyBarsPlanError
 from app.marketdata.daily_bars import DailyBar, _replacement_audit
 from app.marketdata.daily_bars_outbox import enqueue
-from sqlalchemy import select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 from tests.backend.unit.test_daily_bars_gapfill import CODES, NOW, OWNER, world  # noqa: F401
 from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
@@ -924,3 +931,847 @@ def test_confirmed_limit_requires_consistent_settlement_and_one_wire(
     assert tick(w) == 1 and tick(w) == 0
     assert len(w.calls) == 1 and not saved(w)
     assert any(r.error_code == "daily_bars_multiday_tag_stopped" for r in ledger(w))
+
+
+# ---------------------------------------------------------------- BE-RETRY-UNCERTAIN-1209
+# The explicit retry of one code-day (plan BE-RETRY-UNCERTAIN-1209, section 4). Every
+# upstream answer below is the fake wire of ``market``: nothing calls Mairui.
+
+LATER = NOW + dt.timedelta(seconds=60)
+TOMORROW = NOW.replace(hour=8, minute=5) + dt.timedelta(days=1)
+
+
+def retry(w, *, tag, codes=None, day=DAYS[0], end=None, apply=False, now=LATER, cap=1, page=1):
+    """Schedule in the explicit retry mode; a refusal reaches the caller as DailyBarsPlanError."""
+    with w.engine.begin() as conn:
+        return schedule(
+            conn, owner=OWNER, codes=codes or CODES[:1], start=day, end=end or day,
+            batch=MultidayBatch(tag, cap, page, retry_failed_page=True), now=now, apply=apply,
+            grant_reader=lambda _: w.grant,
+        )
+
+
+def intents(w):
+    """Every retry intent with its outbox state and its ledger."""
+    with w.engine.connect() as conn:
+        return conn.execute(
+            select(outbox.c.id, outbox.c.status, outbox.c.error_code, outbox.c.attempted_at,
+                   outbox.c.finished_at, pipeline_runs.c.stats)
+            .join_from(outbox, pipeline_runs)
+            .where(pipeline_runs.c.stats.has_key("retry"))
+            .order_by(outbox.c.created_at)
+        ).mappings().all()
+
+
+def registry(w):
+    from app.db.tables.daily_bars import retry_registry
+
+    with w.engine.connect() as conn:
+        return conn.execute(
+            select(retry_registry).order_by(retry_registry.c.registered_at)
+        ).mappings().all()
+
+
+def whole_rows(w, outbox_id):
+    """One outbox row with its run row and its wire rows, as one comparable text."""
+    with w.engine.connect() as conn:
+        item = dict(conn.execute(select(outbox).where(outbox.c.id == outbox_id)).mappings().one())
+        run = dict(conn.execute(
+            select(pipeline_runs).where(pipeline_runs.c.id == item["pipeline_run_id"])
+        ).mappings().one())
+        wires = [dict(row) for row in conn.execute(
+            select(ingest_request_log).where(
+                ingest_request_log.c.dedup_key.startswith(f"transport:{outbox_id}:", autoescape=True)
+            ).order_by(ingest_request_log.c.dedup_key)
+        ).mappings()]
+    return json.dumps([item, run, wires], sort_keys=True, default=str)
+
+
+def history_wires(w):
+    with w.engine.connect() as conn:
+        return [dict(row) for row in conn.execute(select(ingest_request_log).where(
+            ingest_request_log.c.endpoint_key == "daily_bars.history"
+        )).mappings()]
+
+
+def unknown_page(w, monkeypatch, *, tag="UNKNOWN"):
+    """A one-day page whose only call ended with an unknown network result: a class A parent."""
+    original = egress.mairui_get
+
+    def unknown(path, secret, query, *, decimal):
+        original.keywords["transport"](path, secret, query, decimal=decimal)
+        raise egress.WireNetworkError("uncertain_network_result")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(egress, "mairui_get", partial(original.func, transport=unknown))
+        assert queue(w, codes=CODES[:1], days=DAYS[:1], page=1, tag=tag) == (1, 1, 1)
+        assert tick(w) == 1
+    failed, = [row for row in ledger(w) if row.status == "failed"]
+    assert (failed.error_code, failed.stats["reserved"], failed.stats["settled"]) == (
+        "daily_bars_network", 1, 0,
+    )
+    assert failed.stats["response"]["network_result"] == "uncertain_network_result"
+    with w.engine.connect() as conn:
+        return conn.scalar(select(outbox.c.id).where(outbox.c.status == "failed"))
+
+
+def empty_page(w, *, tag="EMPTY"):
+    """A one-day page whose only call was answered 200 without rows: a class B2 parent."""
+    w.omit = set(DAYS[:1])
+    assert queue(w, codes=CODES[:1], days=DAYS[:1], page=1, tag=tag) == (1, 1, 1)
+    assert tick(w) == 1
+    w.omit = set()
+    failed, = [row for row in ledger(w) if row.status == "failed"]
+    assert (failed.error_code, failed.stats["reserved"], failed.stats["settled"],
+            failed.stats["missing"]) == ("daily_bars_multiday_incomplete", 1, 1, 1)
+    assert failed.stats["target_results"] == [
+        {"code": CODES[0], "trade_date": str(DAYS[0]), "missing_reason": "empty_response"}]
+    assert "response" not in failed.stats
+    with w.engine.connect() as conn:
+        return conn.scalar(select(outbox.c.id).where(outbox.c.status == "failed"))
+
+
+def after_pause(w):
+    """When a retry may be registered: past the parent's 60 seconds and the licence pause."""
+    with w.engine.connect() as conn:
+        until = conn.scalar(select(licences.c.paused_until).where(
+            licences.c.id == w.grant.licence_id))
+    w.stamp = max(LATER, until or LATER) + dt.timedelta(milliseconds=1)
+    return w.stamp
+
+
+def refuse(w, token, **kwargs):
+    with pytest.raises(DailyBarsPlanError, match=f"^daily_bars_multiday_{token}$"):
+        retry(w, **kwargs)
+
+
+def test_retry_mode_is_one_code_one_day_one_call(market, monkeypatch):
+    w = market
+    parent = unknown_page(w, monkeypatch)
+    for tag, calls, page, extra in (("R", 2, 1, {}), ("R", 1, 8, {}),
+                                    ("R", 1, 1, {"recheck_settled_503": True}),
+                                    ("R", 1, 1, {"recheck_settled_empty": True})):
+        with pytest.raises(DailyBarsPlanError, match="^daily_bars_multiday_retry_single_call_only$"):
+            MultidayBatch(tag, calls, page, retry_failed_page=True, **extra)
+    for kwargs in ({"codes": CODES[:2]}, {"end": DAYS[1]}):
+        refuse(w, "retry_single_call_only", tag="RETRY", **kwargs)
+    assert not intents(w) and not registry(w)
+
+
+@pytest.mark.parametrize("second_receipt", [False, True])
+def test_retry_of_unknown_result_page_is_registered_once_and_sent_once(
+    market, monkeypatch, second_receipt,
+):
+    w = market
+    parent, day, code = unknown_page(w, monkeypatch), DAYS[0], CODES[0]
+    if second_receipt:
+        # A-1 and A-2: the retry's receipt differs from the parent's (plan 3.1, test K3).
+        w.grant = replace(w.grant, receipt_id=uuid.UUID(int=4242), digest="fictional-receipt-2")
+    later = after_pause(w)
+    before = whole_rows(w, parent)
+    assert len(ledger(w)) == 1 and not registry(w)
+    # A1: the default mode still cannot ask for the covered code-day.
+    assert queue(w, codes=CODES[:1], days=DAYS[:1], page=1, tag="AFTER", now=later) == (1, 0, 0)
+    # G: the page excludes the code for every caller that does not name it.
+    from app.marketdata.daily_bars_recovery import prior_attempts
+
+    with w.engine.connect() as conn:
+        assert prior_attempts(conn, OWNER, day) == {code}
+        assert prior_attempts(conn, OWNER, day, exempt_uncertain={code: parent}) == set()
+        assert prior_attempts(conn, OWNER, day, exempt_settled={code: parent}) == {code}
+        assert prior_attempts(conn, OWNER, day, exempt_uncertain={code: uuid.uuid4()}) == {code}
+        # The retry mode without a proven parent proves nothing.
+        with pytest.raises(DailyBarsPlanError, match="^daily_bars_unverified_attempt$"):
+            protected(conn, OWNER, day, w.grant.licence_id,
+                      MultidayBatch("R", 1, 1, retry_failed_page=True), codes=[code], now=later)
+    # Right after an unknown result the licence is paused, so nothing can be registered yet
+    # (existing rule; it lasts at least the 60 seconds of plan 3.4). The 60-second rule on
+    # its own is exercised on answered pages, which leave no pause (test B2 and test B1).
+    with pytest.raises(DailyBarsPlanError, match="^data_licence_unavailable$"):
+        retry(w, tag="RETRY", now=NOW + dt.timedelta(seconds=59))
+    assert len(ledger(w)) == 1 and not registry(w)
+    # A3: the preview registers nothing; the apply registers one intent and one slot.
+    plan = retry(w, tag="RETRY", now=later)
+    assert (plan.missing, plan.pages, plan.enqueued, plan.available_calls) == (1, 1, 0, 1)
+    assert (plan.retry_class, plan.retry_evidence) == ("uncertain_network_result", "none")
+    assert plan.limit_issue is None
+    assert len(ledger(w)) == 1 and not registry(w)
+    plan = retry(w, tag="RETRY", now=later, apply=True)
+    assert (plan.pages, plan.enqueued) == (1, 1)
+    intent, = intents(w)
+    assert intent["status"] == "pending" and intent["attempted_at"] is None
+    assert intent["stats"]["retry"] == {
+        "parent": str(parent), "code": code, "class": "uncertain_network_result",
+        "parent_kind": "multiday_page", "evidence": "none", "registered_at": later.isoformat(),
+    }
+    assert intent["stats"]["multiday"].startswith("retry-")
+    assert intent["stats"]["call_cap"] == {"tag": "RETRY", "max_calls": 1}
+    slot, = registry(w)
+    assert (slot["parent_outbox_id"], slot["retry_outbox_id"]) == (parent, intent["id"])
+    assert (slot["retry_class"], slot["parent_kind"], slot["evidence"]) == (
+        "uncertain_network_result", "multiday_page", "none")
+    assert (slot["tag"], slot["re_registrations"], slot["registered_at"]) == ("RETRY", 0, later)
+    # K2: the retry's tag scan meets this one row; the parent keeps its own tag.
+    with w.engine.connect() as conn:
+        under_tag = conn.scalar(select(func.count()).select_from(outbox.join(pipeline_runs)).where(
+            (pipeline_runs.c.stats["call_cap"]["tag"].astext == "RETRY")
+            | outbox.c.idempotency_key.endswith(":call_cap=RETRY", autoescape=True)))
+    assert under_tag == 1
+    # A5: exactly one new request, and the gap closes.
+    assert tick(w) == 1 and tick(w) == 0
+    assert w.calls[1:] == [(code, day, day)]
+    assert saved(w) == {(code, day)}
+    sent, = intents(w)
+    assert (sent["status"], sent["error_code"]) == ("done", None)
+    assert (sent["stats"]["reserved"], sent["stats"]["settled"]) == (1, 1)
+    assert sent["stats"]["retry"]["parent"] == str(parent)
+    new, = [wire for wire in history_wires(w)
+            if wire["dedup_key"].startswith(f"transport:{intent['id']}:")]
+    assert (new["status"], new["http_status"], new["mairui_code"]) == ("done", 200, None)
+    # A6: the parent's rows are what they were.
+    assert whole_rows(w, parent) == before
+    # A7: one sent retry per parent, whatever the tag and whatever the day.
+    for tag, now in (("RETRY", later), ("RETRY-2", later), ("RETRY-2", TOMORROW)):
+        refuse(w, "retry_already_registered", tag=tag, now=now, apply=True)
+    assert len(intents(w)) == 1 and [dict(row) for row in registry(w)] == [dict(slot)]
+
+
+def test_retry_still_proves_a_parent_after_the_halt_clear_maintenance(market, monkeypatch):
+    w = market
+    parent = unknown_page(w, monkeypatch)
+    with w.engine.connect() as conn:
+        parent = conn.scalar(select(outbox.c.id).where(outbox.c.status == "failed"))
+    # The existing maintenance hand-back: a page that was halted is failed again.
+    with w.engine.begin() as conn:
+        conn.execute(update(outbox).where(outbox.c.id == parent).values(
+            error_code=consumer.HALT_CLEARED))
+    later = after_pause(w)
+    before = whole_rows(w, parent)
+    assert retry(w, tag="RETRY", now=later, apply=True).enqueued == 1
+    assert tick(w) == 1 and tick(w) == 0 and saved(w) == {(CODES[0], DAYS[0])}
+    assert whole_rows(w, parent) == before
+
+
+def test_retry_of_settled_empty_page_is_registered_once_and_sent_once(market):
+    w = market
+    parent, day, code = empty_page(w), DAYS[0], CODES[0]
+    before = whole_rows(w, parent)
+    # A2: no licence pause on an answered page, so the 60-second rule stands on its own.
+    refuse(w, "retry_too_early", tag="RETRY", now=NOW + dt.timedelta(seconds=59))
+    assert not intents(w) and not registry(w)
+    plan = retry(w, tag="RETRY")
+    assert (plan.missing, plan.pages, plan.enqueued) == (1, 1, 0)
+    assert (plan.retry_class, plan.retry_evidence) == ("settled_empty", "none")
+    assert not intents(w) and not registry(w)
+    assert retry(w, tag="RETRY", apply=True).enqueued == 1
+    slot, = registry(w)
+    assert (slot["parent_outbox_id"], slot["parent_kind"], slot["retry_class"],
+            slot["evidence"]) == (parent, "multiday_page", "settled_empty", "none")
+    assert len(w.calls) == 1 and not saved(w)
+    assert tick(w) == 1 and tick(w) == 0
+    assert w.calls[1:] == [(code, day, day)]
+    assert saved(w) == {(code, day)}
+    assert whole_rows(w, parent) == before
+    refuse(w, "retry_already_registered", tag="RETRY-2", apply=True)
+
+
+def test_retry_slot_is_held_by_the_first_registration(market, monkeypatch):
+    w = market
+    parent = unknown_page(w, monkeypatch)
+    later = after_pause(w)
+    assert retry(w, tag="RETRY-A", now=later, apply=True).enqueued == 1
+    slot = dict(registry(w)[0])
+    # C1: another tag, and another Beijing day, before anything was sent.
+    for tag, now in (("RETRY-B", later), ("RETRY-B", TOMORROW)):
+        refuse(w, "retry_already_registered", tag=tag, now=now, apply=True)
+    intent, = intents(w)
+    assert intent["status"] == "pending" and slot["retry_outbox_id"] == intent["id"]
+    assert [dict(row) for row in registry(w)] == [slot]
+
+
+@pytest.mark.parametrize("again", ["empty", "unknown"])
+def test_retry_is_not_repeated_when_the_first_one_left_the_gap(market, monkeypatch, again):
+    w = market
+    parent = unknown_page(w, monkeypatch)
+    later = after_pause(w)
+    assert retry(w, tag="RETRY", now=later, apply=True).enqueued == 1
+    if again == "empty":
+        w.omit = set(DAYS[:1])
+    else:
+        original = egress.mairui_get
+
+        def unknown(path, secret, query, *, decimal):
+            original.keywords["transport"](path, secret, query, decimal=decimal)
+            raise egress.WireNetworkError("uncertain_network_result")
+
+        monkeypatch.setattr(egress, "mairui_get", partial(original.func, transport=unknown))
+    assert tick(w) == 1 and tick(w) == 0 and not saved(w)
+    # C2 / A8: the retry page is never a parent, whatever its own outcome was.
+    later = after_pause(w)
+    for tag, now in (("RETRY-2", later), ("RETRY-2", TOMORROW)):
+        refuse(w, "retry_is_retry", tag=tag, now=now, apply=True)
+    assert len(intents(w)) == 1 and len(registry(w)) == 1
+
+
+def test_retry_slot_is_taken_by_exactly_one_of_two_concurrent_registrations(market, monkeypatch):
+    w = market
+    parent = unknown_page(w, monkeypatch)
+    later = after_pause(w)
+
+    def register(tag):
+        with w.engine.begin() as conn:
+            return schedule(
+                conn, owner=OWNER, codes=CODES[:1], start=DAYS[0], end=DAYS[0],
+                batch=MultidayBatch(tag, 1, 1, retry_failed_page=True), now=later, apply=True,
+                grant_reader=lambda _: w.grant,
+            ).enqueued
+
+    def register(conn, tag):
+        return schedule(
+            conn, owner=OWNER, codes=CODES[:1], start=DAYS[0], end=DAYS[0],
+            batch=MultidayBatch(tag, 1, 1, retry_failed_page=True), now=later, apply=True,
+            grant_reader=lambda _: w.grant,
+        ).enqueued
+
+    def second():
+        with w.engine.begin() as conn:
+            return register(conn, "RETRY-B")
+
+    first = w.engine.connect()
+    held = first.begin()
+    pool = ThreadPoolExecutor(1)
+    try:
+        assert register(first, "RETRY-A") == 1  # holds the parent's lock until the commit
+        waiting = pool.submit(second)
+        time.sleep(1)
+        assert not waiting.done()  # C3: the second applicant waits for that lock
+        held.commit()
+        with pytest.raises(DailyBarsPlanError,
+                           match="^daily_bars_multiday_retry_already_registered$"):
+            waiting.result()
+    except BaseException:
+        held.rollback()
+        raise
+    finally:
+        pool.shutdown(wait=False)
+        first.close()
+    intent, = intents(w)
+    slot, = registry(w)
+    assert (slot["tag"], slot["retry_outbox_id"]) == ("RETRY-A", intent["id"])
+    assert len(ledger(w)) == 2
+
+
+@pytest.mark.parametrize("broken", [
+    "points_elsewhere", "missing", "ledger_names_another_parent", "ledger_names_another_code",
+])
+def test_retry_refuses_when_the_slot_and_the_intents_disagree(market, monkeypatch, broken):
+    from app.db.tables.daily_bars import retry_registry as table
+
+    w = market
+    parent = unknown_page(w, monkeypatch)
+    later = after_pause(w)
+    assert retry(w, tag="RETRY", now=later, apply=True).enqueued == 1
+    with w.engine.begin() as conn:
+        if broken == "points_elsewhere":
+            conn.execute(update(table).values(retry_outbox_id=registry(w)[0]["parent_outbox_id"]))
+        elif broken == "missing":
+            conn.execute(delete(table))
+        elif broken == "ledger_names_another_parent":
+            conn.execute(update(pipeline_runs).where(pipeline_runs.c.stats.has_key("retry")).values(
+                stats=pipeline_runs.c.stats.concat(
+                    {"retry": {"parent": str(uuid.uuid4()), "class": "settled_empty"}})))
+        else:
+            conn.execute(update(pipeline_runs).where(pipeline_runs.c.stats.has_key("retry")).values(
+                stats=pipeline_runs.c.stats.concat({"retry": {"code": CODES[4]}})))
+    # C4: a slot that names another row, or an intent without a slot.
+    refuse(w, "retry_registry_mismatch", tag="RETRY-2", now=later, apply=True)
+    assert len(intents(w)) == 1
+    # And nothing is sent for it (3.5: the slot must name this very intent).
+    wires = history_wires(w)
+    assert tick(w) == 1 and tick(w) == 0
+    # No request went out; only the pre-send proof row is left behind, marked dropped.
+    assert [wire for wire in history_wires(w) if wire["status"] != "dropped"] == wires
+    left, = [wire for wire in history_wires(w) if wire["status"] == "dropped"]
+    assert left["dedup_key"].endswith(":pre_send")
+    intent, = intents(w)
+    assert (intent["status"], intent["error_code"], intent["attempted_at"]) == (
+        "failed", "daily_bars_unverified_attempt", None)
+
+
+def test_retry_intent_that_never_sent_expires_and_frees_the_slot_for_the_next_day(
+    market, monkeypatch,
+):
+    w = market
+    parent = unknown_page(w, monkeypatch)
+    later = after_pause(w)
+    assert retry(w, tag="RETRY", now=later, apply=True).enqueued == 1
+    slot = dict(registry(w)[0])
+    # The consumer ends an unsent backfill intent at the day's latest start.
+    w.stamp = NOW.replace(hour=22, minute=46)
+    assert tick(w) == 1 and len(w.calls) == 1
+    expired, = intents(w)
+    assert (expired["status"], expired["error_code"]) == ("failed", "daily_bars_batch_expired")
+    assert expired["attempted_at"] is None and expired["finished_at"] is not None
+    assert dict(registry(w)[0]) == slot
+    expired = dict(expired)
+    # Same tag on the same Beijing day: the expired row still holds the idempotency key.
+    refuse(w, "retry_intent_exists", tag="RETRY", now=w.stamp)
+    # After the latest start no backfill is applied, retry or not.
+    with pytest.raises(DailyBarsPlanError, match="^daily_bars_batch_expired$"):
+        retry(w, tag="RETRY-2", now=w.stamp, apply=True)
+    assert dict(registry(w)[0]) == slot
+    # The next Beijing day the same tag is a new intent; the expired row is left alone.
+    w.stamp = TOMORROW
+    assert retry(w, tag="RETRY", now=TOMORROW, apply=True).enqueued == 1
+    old, new = intents(w)
+    assert dict(old) == expired
+    slot, = registry(w)
+    assert (slot["retry_outbox_id"], slot["re_registrations"], slot["registered_at"]) == (
+        new["id"], 1, TOMORROW)
+    assert tick(w) == 1 and tick(w) == 0 and saved(w) == {(CODES[0], DAYS[0])}
+
+
+def test_retry_slot_is_re_registered_with_another_tag_after_an_expired_unsent_intent(
+    market, monkeypatch,
+):
+    w = market
+    parent = unknown_page(w, monkeypatch)
+    later = after_pause(w)
+    assert retry(w, tag="RETRY", now=later, apply=True).enqueued == 1
+    # The same end as above, reached earlier the same day: the slot is free again.
+    with w.engine.begin() as conn:
+        conn.execute(update(outbox).where(outbox.c.status == "pending").values(
+            status="failed", error_code="daily_bars_batch_expired", finished_at=later))
+    old = dict(intents(w)[0])
+    refuse(w, "retry_intent_exists", tag="RETRY", now=later, apply=True)
+    assert [dict(row) for row in intents(w)] == [old]
+    assert registry(w)[0]["re_registrations"] == 0
+    again = later + dt.timedelta(minutes=1)
+    assert retry(w, tag="RETRY-2", now=again, apply=True).enqueued == 1
+    old_row, new_row = intents(w)
+    assert dict(old_row) == old
+    slot, = registry(w)
+    assert (slot["retry_outbox_id"], slot["tag"], slot["re_registrations"]) == (
+        new_row["id"], "RETRY-2", 1)
+    w.stamp = again
+    assert tick(w) == 1 and tick(w) == 0 and saved(w) == {(CODES[0], DAYS[0])}
+    refuse(w, "retry_already_registered", tag="RETRY-3", now=again, apply=True)
+
+
+@pytest.mark.parametrize("gate", ["listed-halt", "STOP"])
+def test_retry_intent_held_by_a_stop_keeps_the_slot(market, monkeypatch, gate):
+    w = market
+    parent = unknown_page(w, monkeypatch)
+    later = after_pause(w)
+    assert retry(w, tag="RETRY", now=later, apply=True).enqueued == 1
+    stopped = w.root / gate
+    stopped.touch()
+    assert tick(w) == 0 and len(w.calls) == 1 and not saved(w)
+    stopped.unlink()
+    intent, = intents(w)
+    assert intent["status"] != "done" and intent["attempted_at"] is None
+    refuse(w, "retry_already_registered", tag="RETRY-2", now=later, apply=True)
+    assert len(intents(w)) == 1
+
+
+@pytest.mark.parametrize("change", [
+    "two_wires", "evidence_flag", "wire_licence", "unfinished", "covered", "call_cap_broken",
+    "plan_missing", "plan_malformed", "unverified_cover",
+])
+def test_retry_refuses_a_parent_whose_proof_is_broken(market, monkeypatch, change):
+    w = market
+    parent = unknown_page(w, monkeypatch)
+    with w.engine.connect() as conn:
+        parent = conn.scalar(select(outbox.c.id).where(outbox.c.status == "failed"))
+    with w.engine.begin() as conn:
+        if change == "two_wires":
+            wire = dict(conn.execute(select(ingest_request_log).where(
+                ingest_request_log.c.endpoint_key == "daily_bars.history"
+            )).mappings().one())
+            key = wire["dedup_key"].rsplit(":", 1)[0] + ":" + str(uuid.uuid4())
+            wire.update(dedup_key=key, id=uuid.uuid5(uuid.NAMESPACE_URL, key))
+            conn.execute(insert(ingest_request_log).values(**wire))
+        elif change == "evidence_flag":
+            conn.execute(update(pipeline_runs).values(
+                stats=pipeline_runs.c.stats.concat({"transport_evidence_write_failed": True})))
+        elif change == "wire_licence":
+            conn.execute(update(ingest_request_log).values(licence_id=uuid.UUID(int=91)))
+        elif change == "unfinished":
+            conn.execute(update(outbox).where(outbox.c.id == parent).values(
+                finished_at=NOW + dt.timedelta(hours=1)))
+        elif change == "call_cap_broken":
+            conn.execute(update(pipeline_runs).where(
+                pipeline_runs.c.error == "daily_bars_network"
+            ).values(stats=pipeline_runs.c.stats.concat(
+                {"call_cap": {"tag": "not-a-tag-" * 4, "max_calls": 1}})))
+        elif change == "plan_missing":
+            conn.execute(update(pipeline_runs).where(
+                pipeline_runs.c.error == "daily_bars_network"
+            ).values(stats=pipeline_runs.c.stats - "plan"))
+        elif change == "plan_malformed":
+            conn.execute(update(pipeline_runs).where(
+                pipeline_runs.c.error == "daily_bars_network"
+            ).values(stats=pipeline_runs.c.stats.concat({"plan": [[CODES[0], str(DAYS[0])]]})))
+        else:
+            assert enqueue(conn, trade_date=DAYS[0], user_id=OWNER, batch_kind="backfill",
+                           window_trading_days=1, codes=CODES[:1], now=NOW,
+                           grant_reader=lambda _: w.grant) == 1
+            conn.execute(update(outbox).where(outbox.c.status == "pending").values(
+                status="done", attempted_at=NOW, finished_at=NOW))
+            if change != "unverified_cover":
+                # A verified pre-ledger list names its codes (as the existing tests model it).
+                conn.execute(update(pipeline_runs).where(
+                    pipeline_runs.c.stats["codes_filter"] == [CODES[0]]
+                ).values(stats=pipeline_runs.c.stats.concat({"codes": 1})))
+    # E: each broken proof names the parent as unproven. A second covering page is the
+    # other reason, and one that cannot itself be verified is the existing unverified.
+    if change == "covered":
+        refuse(w, "retry_other_attempt_covers", tag="RETRY", now=after_pause(w), apply=True)
+    else:
+        token = ("^daily_bars_unverified_attempt$" if change == "unverified_cover"
+                 else "^daily_bars_multiday_retry_parent_unverified$")
+        with pytest.raises(DailyBarsPlanError, match=token):
+            retry(w, tag="RETRY", now=after_pause(w), apply=True)
+    assert not intents(w) and not registry(w)
+
+
+@pytest.mark.parametrize("change", [
+    "two_wires", "answered_code", "wire_status", "not_settled", "response_block",
+])
+def test_retry_refuses_a_settled_empty_page_whose_proof_is_broken(market, change):
+    w = market
+    empty_page(w)
+    with w.engine.begin() as conn:
+        if change == "two_wires":
+            wire = dict(conn.execute(select(ingest_request_log).where(
+                ingest_request_log.c.endpoint_key == "daily_bars.history"
+            )).mappings().one())
+            key = wire["dedup_key"].rsplit(":", 1)[0] + ":" + str(uuid.uuid4())
+            wire.update(dedup_key=key, id=uuid.uuid5(uuid.NAMESPACE_URL, key))
+            conn.execute(insert(ingest_request_log).values(**wire))
+        elif change == "answered_code":
+            conn.execute(update(ingest_request_log).values(mairui_code="103"))
+        elif change == "wire_status":
+            conn.execute(update(ingest_request_log).values(status="failed"))
+        elif change == "not_settled":
+            conn.execute(update(pipeline_runs).values(
+                stats=pipeline_runs.c.stats.concat({"settled": 0})))
+        else:
+            conn.execute(update(pipeline_runs).values(stats=pipeline_runs.c.stats.concat(
+                {"response": {"classification": "data_missing", "http_status": 200}})))
+    refuse(w, "retry_parent_unverified", tag="RETRY", apply=True)
+    assert not intents(w) and not registry(w)
+
+
+def test_retry_proves_the_parent_again_right_before_sending(market, monkeypatch):
+    w = market
+    parent = unknown_page(w, monkeypatch)
+    later = after_pause(w)
+    assert retry(w, tag="RETRY", now=later, apply=True).enqueued == 1
+    with w.engine.begin() as conn:
+        conn.execute(update(pipeline_runs).where(
+            pipeline_runs.c.error == "daily_bars_network"
+        ).values(stats=pipeline_runs.c.stats.concat({"transport_evidence_write_failed": True})))
+    # F: the parent changed after the registration; nothing goes out.
+    wires = history_wires(w)
+    assert tick(w) == 1 and tick(w) == 0 and len(w.calls) == 1
+    # No request went out; only the pre-send proof row is left behind, marked dropped.
+    assert [wire for wire in history_wires(w) if wire["status"] != "dropped"] == wires
+    left, = [wire for wire in history_wires(w) if wire["status"] == "dropped"]
+    assert left["dedup_key"].endswith(":pre_send") and left["http_status"] is None
+    intent, = intents(w)
+    assert (intent["status"], intent["error_code"], intent["attempted_at"]) == (
+        "failed", "daily_bars_unverified_attempt", None)
+
+
+@pytest.mark.parametrize("http, body", [(429, {}), (200, {"code": 103}), (503, {})])
+def test_retry_refuses_pages_that_the_upstream_answered(market, monkeypatch, http, body):
+    w = market
+    use_first_responses(w, monkeypatch, [(http, body)])
+    assert queue(w, codes=CODES[:1], days=DAYS[:1], page=1, tag="ANSWERED") == (1, 1, 1)
+    assert tick(w) == 1 and not saved(w)
+    assert not any(row.status == "pending" for row in ledger(w))
+    # H: limit answers and 503 are not unknown results and not empty answers.
+    refuse(w, "retry_parent_unverified", tag="RETRY", now=after_pause(w), apply=True)
+    assert not intents(w) and not registry(w)
+
+
+def test_retry_must_use_its_own_tag(market, monkeypatch):
+    w = market
+    parent = unknown_page(w, monkeypatch)
+    later = after_pause(w)
+    for apply in (False, True):
+        refuse(w, "retry_tag_conflicts_parent", tag="UNKNOWN", now=later, apply=apply)
+    assert not intents(w) and not registry(w)
+    # K4: a tag that an existing multiday batch already uses keeps its existing refusal.
+    assert queue(w, codes=CODES[1:2], days=DAYS[:3], tag="BATCH", now=later) == (3, 1, 1)
+    with pytest.raises(DailyBarsPlanError, match="^daily_bars_budget_mismatch$"):
+        retry(w, tag="BATCH", now=later, apply=True)
+    assert not intents(w) and not registry(w) and len(ledger(w)) == 2
+
+
+READBACK = """
+SELECT g.retry_class, g.re_registrations, o.status, coalesce(o.error_code, '-') AS err,
+       sum(CASE WHEN jsonb_typeof(r.stats->'reserved') = 'number'
+                THEN (r.stats->>'reserved')::int ELSE 0 END) AS sum_reserved,
+       sum(CASE WHEN jsonb_typeof(r.stats->'settled') = 'number'
+                THEN (r.stats->>'settled')::int ELSE 0 END) AS sum_settled,
+       count(*) AS n_intents
+FROM app.daily_bars_retry_registry g
+JOIN app.daily_bars_outbox o ON o.id = g.retry_outbox_id
+JOIN app.pipeline_runs r ON r.id = o.pipeline_run_id
+GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4
+"""
+
+
+def test_retry_readback_sql_counts_what_the_tests_assert(market, monkeypatch, record_property):
+    from sqlalchemy import text
+
+    w = market
+    parent = unknown_page(w, monkeypatch)
+    later = after_pause(w)
+    assert retry(w, tag="RETRY", now=later, apply=True).enqueued == 1
+
+    def readback():
+        with w.engine.connect() as conn:
+            rows = conn.execute(text(READBACK)).all()
+            conn.rollback()
+        return rows
+
+    # J: the read-only SQL of the plan, word for word, on the fixture.
+    assert readback() == [("uncertain_network_result", 0, "pending", "-", 0, 0, 1)]
+    # K5: the slot query has no index yet; its cost on this database is recorded.
+    parent = registry(w)[0]["parent_outbox_id"]
+    with w.engine.connect() as conn:
+        explain = conn.execute(text(
+            "EXPLAIN (ANALYZE, FORMAT JSON) SELECT o.id FROM app.daily_bars_outbox o "
+            "JOIN app.pipeline_runs r ON r.id = o.pipeline_run_id "
+            "WHERE (r.stats->'retry'->>'parent') = :parent "
+            "AND (r.stats->'retry'->>'code') = :code"),
+            {"parent": str(parent), "code": CODES[0]}).scalar()
+        indexed = conn.scalar(text(
+            "SELECT count(*) FROM pg_indexes WHERE tablename IN ('daily_bars_outbox', "
+            "'pipeline_runs') AND indexdef LIKE '%retry%'"))
+    record_property("retry_slot_query_execution_ms", explain[0]["Execution Time"])
+    assert indexed == 0
+    assert tick(w) == 1 and tick(w) == 0 and saved(w) == {(CODES[0], DAYS[0])}
+    assert readback() == [("uncertain_network_result", 0, "done", "-", 1, 1, 1)]
+
+
+def test_retry_never_answers_with_a_normal_zero_page_line(market, monkeypatch):
+    w = market
+    parent = unknown_page(w, monkeypatch)
+    later = after_pause(w)
+    with w.engine.begin() as conn:
+        conn.execute(insert(daily_bars).values(
+            code=CODES[0], trade_date=DAYS[0], adj_type="none", open=8, high=8, low=8, close=8,
+            volume=100, amount=800, source="mairui", source_licence_id=uuid.UUID(int=90),
+            is_suspended=False))
+    # 3.9: the driver would read a "0 pages" line as nothing to do.
+    for apply in (False, True):
+        refuse(w, "retry_not_missing", tag="RETRY", now=later, apply=apply)
+    assert not intents(w) and not registry(w)
+
+
+def test_registration_does_not_block_deleting_the_owners_outbox_rows(market, monkeypatch):
+    w = market
+    parent = unknown_page(w, monkeypatch)
+    later = after_pause(w)
+    assert retry(w, tag="RETRY", now=later, apply=True).enqueued == 1
+    assert len(registry(w)) == 1
+    # The purge of a user's outbox rows (app.cli.delete_user_data) is not held up by a slot.
+    with w.engine.begin() as conn:
+        conn.execute(delete(outbox).where(outbox.c.user_id == OWNER))
+    assert not registry(w)
+    refuse(w, "retry_parent_unverified", tag="RETRY-2", now=later, apply=True)
+
+
+def test_cli_retry_mode_prints_the_class_and_refuses_a_used_tag(
+    market, monkeypatch, tmp_path, capsys,
+):
+    from app.cli import daily_bars_multiday as cli
+    from app.cli.__main__ import main
+
+    w = market
+    parent = unknown_page(w, monkeypatch)
+    monkeypatch.setattr(cli, "Settings", lambda: SimpleNamespace(daily_bars_source="mairui"))
+    monkeypatch.setattr(cli, "_engine", lambda _: w.engine)
+    monkeypatch.setattr(fetcher, "read_daily_bars_grant", lambda **_: w.grant)
+    monkeypatch.setattr(cli, "_now", lambda: LATER + dt.timedelta(seconds=2))
+    listed = tmp_path / "fictional-list.txt"
+    listed.write_text(CODES[0], encoding="utf-8")
+    args = ["daily-bars-multiday", "--owner", str(OWNER), "--start", str(DAYS[0]),
+            "--end", str(DAYS[0]), "--codes-file", str(listed), "--max-calls", "1",
+            "--tag", "RETRY", "--page-days", "1", "--retry-failed-page"]
+    assert main(args) == 0
+    preview = capsys.readouterr().out
+    assert "missing=1 estimated_pages=1" in preview and "enqueued=0" in preview
+    assert "retry_class=uncertain_network_result retry_evidence=none" in preview
+    assert not intents(w) and not registry(w)
+    assert main([*args, "--tag", "UNKNOWN"]) == 1
+    assert capsys.readouterr().out.strip() == "daily_bars_multiday_retry_tag_conflicts_parent"
+    assert main([*args, "--tag", "UNKNOWN", "--apply"]) == 1
+    assert capsys.readouterr().out.strip() == "daily_bars_multiday_retry_tag_conflicts_parent"
+    assert main([*args, "--page-days", "8"]) == 1
+    assert capsys.readouterr().out.strip() == "daily_bars_multiday_retry_single_call_only"
+    with pytest.raises(SystemExit) as stopped:
+        main([*args, "--tag", "RETRY-2", "--recheck-settled-503"])
+    assert stopped.value.code == 2
+    assert not intents(w) and not registry(w) and len(w.calls) == 1
+    assert main([*args, "--apply"]) == 0
+    assert "enqueued=1" in capsys.readouterr().out
+    assert len(intents(w)) == 1 and len(registry(w)) == 1 and len(w.calls) == 1
+
+
+def test_retry_ignores_another_codes_page_of_the_same_day(market):
+    w = market
+    parent = empty_page(w)  # CODES[0], settled empty on DAYS[0]
+    w.omit = set(DAYS[:1])
+    assert queue(w, codes=CODES[1:2], days=DAYS[:1], page=1, tag="OTHER") == (1, 1, 1)
+    assert tick(w) == 1
+    w.omit = set()
+    # Another code's page of the same day is neither a parent here nor a covering attempt.
+    plan = retry(w, tag="RETRY")
+    assert (plan.retry_class, plan.pages, plan.enqueued) == ("settled_empty", 1, 0)
+    assert retry(w, tag="RETRY", apply=True).enqueued == 1
+    slot, = registry(w)
+    assert slot["parent_outbox_id"] == parent
+    assert tick(w) == 1 and tick(w) == 0
+    assert saved(w) == {(CODES[0], DAYS[0])}
+
+
+def test_check_page_repeats_the_tag_rule_before_any_allowance_is_read(market, monkeypatch):
+    from app.ingest import daily_bars_multiday as multi
+
+    w = market
+    unknown_page(w, monkeypatch)
+    later = after_pause(w)
+    assert retry(w, tag="RETRY", now=later, apply=True).enqueued == 1
+    intent, = intents(w)
+    # Only a changed ledger can put the parent's tag into a registered intent. Model it, key
+    # suffix included, so that every check before the retry branch still passes.
+    with w.engine.begin() as conn:
+        item = conn.execute(multi.ITEMS.where(outbox.c.id == intent["id"])).mappings().one()
+        conn.execute(update(outbox).where(outbox.c.id == intent["id"]).values(
+            idempotency_key=str(item["idempotency_key"]).removesuffix(":call_cap=RETRY")
+            + ":call_cap=UNKNOWN"))
+        conn.execute(update(pipeline_runs).where(
+            pipeline_runs.c.id == item["pipeline_run_id"]
+        ).values(stats=pipeline_runs.c.stats.concat(
+            {"call_cap": {"tag": "UNKNOWN", "max_calls": 1}})))
+    with w.engine.connect() as conn:
+        item = conn.execute(multi.ITEMS.where(outbox.c.id == intent["id"])).mappings().one()
+        with pytest.raises(DailyBarsPlanError,
+                           match="^daily_bars_multiday_retry_tag_conflicts_parent$"):
+            multi.check_page(conn, item, (DAYS[0],), later)
+    # Through the consumer the same ledger is refused even earlier, by the tag's own budget
+    # (the parent's call is charged to it): nothing goes out either way.
+    assert tick(w) == 1 and tick(w) == 0 and len(w.calls) == 1
+    refused, = intents(w)
+    assert (refused["status"], refused["error_code"]) == ("failed", "daily_bars_call_cap_reached")
+
+
+def test_registration_needs_exactly_one_fresh_intent(market, monkeypatch):
+    from app.ingest import daily_bars_multiday as multi
+
+    w = market
+    parent = unknown_page(w, monkeypatch)
+    later = after_pause(w)
+    proven = multi.RetryParent(parent, CODES[0], DAYS[0], "multiday_page",
+                               "uncertain_network_result", "UNKNOWN", NOW, "none")
+    with pytest.raises(DailyBarsPlanError, match="^daily_bars_multiday_retry_registry_mismatch$"):
+        with w.engine.begin() as conn:
+            multi._retry_register(conn, parent=proven, owner=OWNER, tag="RETRY", now=later)
+    assert not registry(w)
+
+
+def test_retry_slot_survives_a_bypassed_advisory_lock(market, monkeypatch):
+    from app.ingest import daily_bars_multiday as multi
+
+    w = market
+    parent = unknown_page(w, monkeypatch)
+    later = after_pause(w)
+    proven = multi.RetryParent(parent, CODES[0], DAYS[0], "multiday_page",
+                               "uncertain_network_result", "UNKNOWN", NOW, "none")
+
+    def intend(conn, tag, when):
+        # What schedule() enqueues in the retry mode, without the guard of plan 3.2.
+        scope = multi._scope(OWNER, w.grant.licence_id, DAYS[0], DAYS[0], CODES[:1],
+                             MultidayBatch(tag, 1, 1, retry_failed_page=True))
+        assert enqueue(conn, user_id=OWNER, trade_date=DAYS[0], batch_kind="backfill",
+                       window_trading_days=1, codes=CODES[:1],
+                       call_cap={"tag": tag, "max_calls": 1}, now=when,
+                       multiday=f"{scope}:{session_digest((DAYS[0],))}:{DAYS[0]}",
+                       grant_reader=lambda _: w.grant,
+                       retry={"parent": str(parent), "code": CODES[0]}) == 1
+
+    def register(conn, tag, when):
+        multi._retry_register(conn, parent=proven, owner=OWNER, tag=tag, now=when)
+
+    def racing():
+        with w.engine.begin() as conn:
+            register(conn, "RETRY-B", earlier)
+
+    # A second applicant whose guard never saw the first one: its intent is already there.
+    earlier = later - dt.timedelta(seconds=1)
+    with w.engine.begin() as conn:
+        intend(conn, "RETRY-B", earlier)
+    first = w.engine.connect()
+    held = first.begin()
+    pool = ThreadPoolExecutor(1)
+    try:
+        intend(first, "RETRY-A", later)
+        register(first, "RETRY-A", later)  # the slot row is inserted and not committed yet
+        waiting = pool.submit(racing)
+        time.sleep(1)
+        assert not waiting.done()  # its own insert waits on the primary key
+        held.commit()
+        with pytest.raises(DailyBarsPlanError,
+                           match="^daily_bars_multiday_retry_already_registered$"):
+            waiting.result()
+    except BaseException:
+        held.rollback()
+        raise
+    finally:
+        pool.shutdown(wait=False)
+        first.close()
+    slot, = registry(w)
+    assert (slot["tag"], slot["re_registrations"]) == ("RETRY-A", 0)
+    # Exactly one of the two intents is the registered one; the other is not sent.
+    for _ in range(4):
+        tick(w)
+    assert len(w.calls) == 2 and saved(w) == {(CODES[0], DAYS[0])}
+    by_id = {row["id"]: row for row in intents(w)}
+    assert by_id[slot["retry_outbox_id"]]["status"] == "done"
+    other, = [row for key, row in by_id.items() if key != slot["retry_outbox_id"]]
+    assert (other["status"], other["error_code"]) == ("failed", "daily_bars_unverified_attempt")
+
+
+def test_enqueue_refuses_a_retry_record_that_is_not_one_code_one_day_one_call(market):
+    w = market
+    scope = f"retry-{'a' * 64}:{'b' * 64}:2025-12-22"
+    record = {"parent": str(uuid.uuid4())}
+
+    default = object()
+
+    def put(*, multiday=scope, retry=default, **changes):
+        arguments = {"user_id": OWNER, "trade_date": DAYS[0], "batch_kind": "backfill",
+                     "window_trading_days": 1, "codes": CODES[:1],
+                     "call_cap": {"tag": "RETRY", "max_calls": 1}, "now": NOW,
+                     "multiday": multiday, "grant_reader": lambda _: w.grant, **changes}
+        if retry is not default:
+            arguments["retry"] = retry
+        with w.engine.begin() as conn:
+            return enqueue(conn, **arguments)
+
+    with pytest.raises(ValueError, match="a retry scope and a retry record go together"):
+        put(retry=None)
+    with pytest.raises(ValueError, match="a retry scope and a retry record go together"):
+        put(multiday=scope.removeprefix("retry-"), retry=record)
+    for changes in ({"window_trading_days": 2}, {"codes": CODES[:2]}, {"batch_kind": "daily"},
+                    {"call_cap": {"tag": "RETRY", "max_calls": 2}}):
+        with pytest.raises(ValueError, match="a retry needs one code, one day"):
+            put(retry=record, **changes)
+    with pytest.raises(ValueError, match="a retry record must name the code of its batch"):
+        put(retry={"parent": str(uuid.uuid4()), "code": CODES[1]})
+    assert not ledger(w)

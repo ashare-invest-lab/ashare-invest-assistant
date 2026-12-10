@@ -67,16 +67,21 @@ def _later_close(
     )
 
 
-def confirmed_empty(
+def settled_empty_parents(
     conn: Connection,
     owner: uuid.UUID,
     day: dt.date,
     licence: uuid.UUID,
     codes: Sequence[str],
     now: dt.datetime,
-) -> dict[str, uuid.UUID]:
-    """Only exempt the exact settled parent. Every other covering reservation still counts."""
-    parents: dict[str, uuid.UUID] = {}
+) -> dict[str, tuple[uuid.UUID, dt.datetime]]:
+    """The routine batch that asked for each code-day and got an empty 200 answer.
+
+    Returns that batch's outbox id and the moment its single request finished. Every check of
+    ``confirmed_empty()`` is kept except the later-close observation, which the caller applies
+    itself (``confirmed_empty()`` requires it; an explicit retry only records whether it exists).
+    """
+    parents: dict[str, tuple[uuid.UUID, dt.datetime]] = {}
     wanted = set(codes)
     rows = conn.execute(
         ITEMS.where(
@@ -162,7 +167,24 @@ def confirmed_empty(
                 and receipt.finished_at is not None
                 and item["attempted_at"] <= receipt.requested_at <= receipt.finished_at
                 and receipt.finished_at <= item["finished_at"]
-                and _later_close(conn, code, day, licence, receipt.finished_at, now)
             ):
-                parents[code] = item["id"]
+                parents[code] = (item["id"], receipt.finished_at)
     return parents
+
+
+def confirmed_empty(
+    conn: Connection,
+    owner: uuid.UUID,
+    day: dt.date,
+    licence: uuid.UUID,
+    codes: Sequence[str],
+    now: dt.datetime,
+) -> dict[str, uuid.UUID]:
+    """Only exempt the exact settled parent. Every other covering reservation still counts."""
+    return {
+        code: parent
+        for code, (parent, settled) in settled_empty_parents(
+            conn, owner, day, licence, codes, now
+        ).items()
+        if _later_close(conn, code, day, licence, settled, now)
+    }

@@ -148,8 +148,16 @@ def legacy_attempt_scope(item: RowMapping) -> set[str] | None:
 
 
 def prior_attempts(conn: Connection, owner: uuid.UUID, day: dt.date, *,
-                   exempt_settled: Mapping[str, uuid.UUID] | None = None) -> set[str] | None:
-    """Exclude attempted pages, or the entire verified scope of an older list."""
+                   exempt_settled: Mapping[str, uuid.UUID] | None = None,
+                   exempt_uncertain: Mapping[str, uuid.UUID] | None = None) -> set[str] | None:
+    """Exclude attempted pages, or the entire verified scope of an older list.
+
+    A named page is left out only for the caller that names it: a settled page through
+    ``exempt_settled``, or a page whose single call ended with an unknown network result
+    (``reserved=1, settled=0``) through ``exempt_uncertain``. Every other covering row still
+    excludes the code, so the named page must be the only one covering that code-day.
+    Callers that pass neither mapping see no change.
+    """
     stats = pipeline_runs.c.stats
     later_sessions = (
         select(func.count())
@@ -227,6 +235,9 @@ def prior_attempts(conn: Connection, owner: uuid.UUID, day: dt.date, *,
             if first <= day <= last:
                 if (exempt_settled and exempt_settled.get(code) == item_id
                         and first == last == day and reserved == settled):
+                    continue
+                if (exempt_uncertain and exempt_uncertain.get(code) == item_id
+                        and first == last == day and reserved == 1 and settled == 0):
                     continue
                 excluded.add(code)
     return excluded
