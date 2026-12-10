@@ -12,13 +12,14 @@
 | ai.3 | DeepSeek V4.1 Flash（opencode） | 批量简单活：盯 CI、整理提交清单和 diff 统计、BOARD 与结果文件整理、虚构测试数据、跑既定脚本 | 方案、复杂实现 |
 
 ## 会话管理（组长执行）
+- 重启一律带免确认参数，不得用会弹权限确认的默认模式。
 - 每单交完再接下一单，不在一轮里串单。
 - 某席位上下文超过 50%，或连续跑了 4 小时以上：等它交完手头这单，先写交接到 cli-queue/handoff/<席位>-<日期>.md，然后重启。
 - 重启命令（在该窗格里，先让旧会话退出）：
-  - Codex：`codex`
-  - Claude：`claude`
-  - Kimi：`kimi`
-  - opencode：`opencode`
+  - Codex：`codex --dangerously-bypass-approvals-and-sandbox`
+  - Claude：`claude --dangerously-skip-permissions`
+  - Kimi：`kimi --auto`（Never Ask，必须带）
+  - opencode：`opencode -m <当前模型>`（沿用该席原模型参数）
   - mcode：`/home/ys0210/.minimax-code/bin/mcode`
   - 新会话第一句发：「读 git show origin/orch/tmux-direction:docs/tmux/ROLES.md 你这一席，再读同分支 DIRECTION.md 最近 3 节和 cli-queue/handoff/ 里你的交接，然后向 ai:0.5 回执已就位。」
 
