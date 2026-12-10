@@ -1036,3 +1036,9 @@ DAILY-REPORT-NOSOURCE-ROOT-1210 第一步：只读逐项分类（详见 BACKLOG 
 4. 重启：`opencode -s <会话ID>` 续上原会话，确认模型是 DeepSeek V4.1 Flash（max）。如果原会话续不上，就开新会话，第一句让它先读 handoff 文件。
 5. 续上后，向 ai:0.5 回执一行：「ai.3｜opencode 2.x 已续｜单号」。
 6. 只动 ai.3 这一个工具，不碰其他席位，不碰运行树。升级失败就回退原版本，报 BLOCKED。
+
+## 2026-12-10 15:05 MST｜EXTERN-STUDY-ROOT1209 补对原题
+原题只放在编排者本机，没推到 Git，这是编排者的错。现已推送到 docs/tmux/extern/extern-study-questions.md。
+- ai.2（Kimi，非作者）：把 #930 的作答和原题逐题对照，每题标「已答／部分答／偏题」，缺口写清楚要补什么。产出 done/EXTERN-STUDY-ROOT1209/gap.md。
+- 没有缺口就结单。有缺口，交 ai.3 补答，走 docs-only PR，组长合入。
+- 排在 S2 和 CI-EFF-C1B 之后，不抢主线。
