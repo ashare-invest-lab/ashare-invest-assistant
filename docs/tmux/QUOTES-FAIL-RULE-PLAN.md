@@ -1,7 +1,7 @@
 # QUOTES-FAIL-RULE-1210：盘中全市场行情「一次失败即停当天」的修复方案（只文档）
 
 - 抬头：2026-12-10 02:17 MST（America/Denver）｜执行人：mcode（ai.5，组长）｜派单：DIRECTION「01:47 派单」
-- 状态：**方案第 4 版，未写代码。** 第 2 版按 ai.1 第一次反证（R1／R2／R3）修订；第 3 版按 ai.1 第二次反证（`done/QUOTES-FAIL-RULE-REVIEW2-1210/…result.md`，BLOCK：跨日计数、已回答仍可被重试）修订；第 4 版按 ai.1 第三次反证（`done/QUOTES-FAIL-RULE-REVIEW3-1210/…result.md`，BLOCK：4.2 把「记 HTTP 状态」写成可选，S7／S8 仍各连发 3 次）修订；第 4 版修订于 2026-12-10 06:53 MST，待复审后再定稿。
+- 状态：**方案第 4 版，未写代码。** 第 2 版按 ai.1 第一次反证（R1／R2／R3）修订；第 3 版按 ai.1 第二次反证（`done/QUOTES-FAIL-RULE-REVIEW2-1210/…result.md`，BLOCK：跨日计数、已回答仍可被重试）修订；第 4 版按 ai.1 第三次反证（`done/QUOTES-FAIL-RULE-REVIEW3-1210/…result.md`，BLOCK：4.2 把「记 HTTP 状态」写成可选，S7／S8 仍各连发 3 次）修订；第 4 版修订于 2026-12-10 06:53 MST，07:25 MST 裁定 PASS、进入实现；2026-12-10 08:10 MST 按实现派单采纳复审的两条可选建议（4.2 首行补「取回后本地拒绝」，4.4 补抛出处的固定标识），规则不变。
 - 基线：`origin/main@9fe4a09e`，行号相对 `src/backend/`。
 - 依据：`done/QUOTES-ROUND-STALL-1210/…result.md`、`done/QUOTES-FAIL-IMPACT-1210/…result.md`、ai.1 反证（含一次实跑：main 原样副本 78 通过／4 预期失败；只套第 1 版 4.1 的副本 74 通过／4 失败）。
 - 方式：只读代码与上述报告；未连库写、未跑采集、未调麦蕊或任何外部行情接口、未改代码／运行树／库。
@@ -101,7 +101,7 @@ used = … where endpoint_key == SOURCE_KEY and (
 
 | 类 | 判定 | 处置 |
 |---|---|---|
-| **已回答的失败** `answered_failed` | `status == 'failed'` 且 `http_status` 非空 且 `mairui_code != 'no_eligible_quote'` 且非 `incomplete_intraday` | 当天即停（不变）。含 429／103／503／5xx 与残缺响应。 |
+| **已回答的失败** `answered_failed` | `status == 'failed'` 且 `http_status` 非空 且 `mairui_code != 'no_eligible_quote'` 且非 `incomplete_intraday` | 当天即停（不变）。含 429／103／503／5xx、残缺响应，以及取回后本地拒绝（按 4.2 记状态后落入这一类）。 |
 | **无应答失败** `unanswered_failed` | `status == 'failed'` 且 `http_status` 为空 且 `mairui_code != 'no_eligible_quote'` | 不再当天即停；计入连续上限。超时、连接中断、无证据的发送前拒绝都属于这一类；取回后本地拒绝在按 4.2 记状态后不再落这一类。 |
 | **取回后本地拒绝** `post_fetch_local_reject`（B2） | `request_market()` 里 `status, body = rt._fetch_with_egress(...)` **尚未返回**时抛出：`credential_echo_rejected`（`_reject_credential_echo()`，200 应答里回显证书）；取回之后出口层收尾的本地异常同理。**按第 3 版原文实现时行上 `http_status` 为空、与超时区分不开（反证实跑 S7／S8 各发 3 次）；按本版必须记状态后，这类行带 `http_status`，归入 `answered_failed`** | **当天即停并记日志**（它本来就该让人看见）。**必须**把已取到的 HTTP 状态记进行里（不是可选）：出口层在取到应答之后、做任何本地处理之前，先把状态交给调用方（或把它附在抛出的异常上）；`request_market()` 的异常分支把它写进行里的 `http_status`。记了之后这类行就是「已回答的失败」，4.1 现有的 `same_day & answered_failed` 那一项即让它当天即停，**不需要为这一类另立条件**。测试点：200 且回显证书 → 当天不再发；取到应答之后出口层收尾的本地异常 → 当天不再发。 |
 | **带停止的失败** | 现在与超时同为 `status=failed`＋`bulk_unconfirmed`＋`http_status` 空，行上区分不开（`persistent_halt`：reason ∈ {`egress_halt_present`, `STOP_or_halt_present`}） | **定案（不再二选一）**：不改行结构，以「当前 HALT／STOP 文件是否仍存在」为条件——开头已有 `rt.STOP.exists() or rt.HALT.exists()` 早退，闩仍在则不发，闩已由授权人清除则后续 slot 可继续。生产上成立（`request_market()` 开头查的 `rt.HALT`、传给出口的 `halt`、出口 `check_gates()` 查的共享闩是同一个文件 `daily_lists.HALT`，`STOP` 同理）；夹具里这几条路径分开打桩，所以第 7 节表第 4 行要按「夹具放真闩」改。 |
@@ -128,6 +128,7 @@ used = … where endpoint_key == SOURCE_KEY and (
 
 - `used` 非空时现在静默 `return totals`（`:216-217`）。改为按原因（unresolved／cooling／same-slot consumed／close consumed／answered failed／daily cap）记日志或计数——**只在原因变化时记**，按 tick 记会一天多出近千行。
 - `used` 之外的静默返回路径也按原因记（反证建议）：没有 30 天观察、owner 或许可不允许、清单为空、没有抢到锁——这些路径停了现在也没有痕迹。
+- 取回后本地拒绝（应答里回显证书）在抛出处记一行固定标识，不含应答内容；之后的 tick 由原因日志记 `answered_failed`。
 - 可选巡检项：交易时段内距上一条全市场行情行已过多少分钟，超阈值告警。
 
 ### 4.5 与 BE-RETRY-UNCERTAIN 的口径一致性
