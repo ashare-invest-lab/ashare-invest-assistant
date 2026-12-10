@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import stat
 import struct
 from bisect import bisect_left
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
@@ -189,6 +191,45 @@ def load_pytdx_keys() -> tuple[int, ...]:
     package_version = _installed_pytdx_version(getattr(gbbq_reader, "__file__", None))
     projected = _project_pytdx_table(raw, package_version)
     return struct.unpack("<" + "I" * (len(projected) // 4), projected)
+
+
+def load_local_key_table(
+    path: Path | None = None, *, verify_source: Callable[[bytes], bool] | None = None
+) -> tuple[int, ...]:
+    """Opt-in reader for a verified raw little-endian table, separate from S1's loader."""
+    if path is None:
+        configured_path = os.environ.get("TDX_GBBQ_KEY_TABLE_PATH")
+        if not configured_path:
+            raise GbbqRefused("local_key_table_missing")
+        path = Path(configured_path)
+
+    layout = struct.Struct("<1042I")
+    safe_flags = getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        with open(path, "rb", opener=lambda name, flags: os.open(name, flags | safe_flags)) as file:
+            info = fstat(file.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise GbbqRefused("local_key_table_unreadable")
+            if info.st_size != layout.size:
+                raise GbbqRefused("invalid_keys")
+            if verify_source is None:
+                raise GbbqRefused("local_key_table_unverified")
+            raw = file.read(layout.size + 1)
+    except FileNotFoundError:
+        raise GbbqRefused("local_key_table_missing") from None
+    except (OSError, ValueError):
+        raise GbbqRefused("local_key_table_unreadable") from None
+    if len(raw) != layout.size:
+        raise GbbqRefused("invalid_keys")
+
+    # Check independent evidence against the exact bytes just read.
+    try:
+        verified = verify_source(raw)
+    except Exception:  # noqa: BLE001 - refuse and suppress verifier diagnostics
+        raise GbbqRefused("local_key_table_unverified") from None
+    if verified is not True:
+        raise GbbqRefused("local_key_table_unverified")
+    return layout.unpack(raw)
 
 
 def read_gbbq_zip(
