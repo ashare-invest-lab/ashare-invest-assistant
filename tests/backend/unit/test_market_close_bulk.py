@@ -1141,19 +1141,42 @@ def test_4_2_an_answer_keeps_its_status_on_a_local_error():
     assert not hasattr(unanswered, "http_status")
 
 
-def test_4_3_the_cap_must_be_a_positive_integer():
+def test_4_3_the_cap_is_an_optional_key_and_must_be_a_positive_integer():
     def intervals(**changes):
         return RealtimeIntervals.model_validate({
             "quote_interval_s": 15, "all_market_interval_s": 60, "pro_tier1_interval_s": 60,
             "pro_tier2_interval_s": 300, "stale_threshold_s": None, **changes})
 
-    # The key is optional: a realtime.yaml that does not carry it starts with a cap of 3.
-    assert intervals().daily_failed_cap == 3
-    assert intervals(daily_failed_cap=1).daily_failed_cap == 1
+    # Optional: a file that does not carry the key starts with a cap of 3, and a dump of the
+    # config does not invent the key. A file that carries it keeps it in the dump.
+    absent = intervals()
+    assert absent.daily_failed_cap is None and absent.effective_daily_failed_cap == 3
+    assert "daily_failed_cap" not in absent.model_dump()
+    assert "daily_failed_cap" not in absent.model_dump(mode="json")
+    given = intervals(daily_failed_cap=1)
+    assert given.effective_daily_failed_cap == 1
+    assert given.model_dump(mode="json")["daily_failed_cap"] == 1
     # An integer of at least 1, strictly: not zero, not negative, not a fraction, not a string.
-    for value in (0, -1, 2.5, 2.0, "3", "three", None, True, False):
+    for value in (0, -1, 2.5, 2.0, "3", "three", True, False):
         with pytest.raises(ValueError):
             intervals(daily_failed_cap=value)
+
+
+def test_4_3_an_override_of_the_realtime_config_does_not_invent_the_cap_key(repo_root):
+    # The runtime override layer dumps the business config, merges the override into the dump
+    # and validates the result (Settings.with_business_overrides). The repository's realtime.yaml
+    # does not carry the key, so the dump must not either; the cap is in force all the same.
+    files = load_yaml_dir(repo_root / "config")
+    assert "daily_failed_cap" not in files["realtime"]["intervals"]
+    settings = Settings(_env_file=None, realtime_quotes_source="mairui")
+    overridden = settings.with_business_overrides(
+        {"realtime": {"intervals": {"quote_interval_s": 30}}})
+    assert overridden.business.model_dump(mode="json")["realtime"] == {
+        **files["realtime"],
+        "intervals": {**files["realtime"]["intervals"], "quote_interval_s": 30},
+    }
+    assert overridden.business.realtime.intervals.effective_daily_failed_cap == 3
+    assert settings.business.realtime.intervals.quote_interval_s == 15  # the original is unchanged
 
 
 def test_4_4_every_silent_return_has_a_name(world, monkeypatch, tmp_path, caplog):  # noqa: F811

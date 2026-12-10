@@ -288,7 +288,7 @@ def request_market(
                        c.requester.in_(("market.intraday", "market.close")))
                 .order_by(c.requested_at.desc(), c.id.desc())
             ).all())
-            if streak >= settings.business.realtime.intervals.daily_failed_cap:
+            if streak >= settings.business.realtime.intervals.effective_daily_failed_cap:
                 reason = "daily_failed_cap"
         if reason is not None:
             _skip(owner, reason)
