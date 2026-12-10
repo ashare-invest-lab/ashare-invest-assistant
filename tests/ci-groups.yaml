@@ -122,6 +122,7 @@ tests:
   - {"file": "tests/backend/unit/test_income_statement_raw_pg.py", "group": "serial_pg", "keywords": ["disposable PostgreSQL", "one authorised income statement through the registered CLI", "fake wire under the shared exit", "formal financials GET and daily report read-back", "fictional codes"], "unverified": false}
   - {"file": "tests/backend/unit/test_egress_shared_limiter_pg.py", "group": "serial_pg", "keywords": ["isolated PG and Redis", "multiprocessing spawn", "clock and counted fake wire"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_halt_clear_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "halt_clear", "isolated one-shot PG", "禁止容器"], "unverified": false}
+  - {"file": "tests/backend/unit/test_daily_g2_declare.py", "group": "serial_pg", "keywords": ["pg_url", "isolated PostgreSQL schema", "catalog import advisory lock"], "unverified": false}
   - {"file": "tests/backend/unit/test_gdata_d2_listed.py", "group": "parallel", "keywords": ["argument validation", "Mock Connection"], "unverified": false}
   - {"file": "tests/backend/unit/test_gdata_d2_listed_pg.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fake transport", "Redis fake"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_grant_and_trade_date_t_t73b.py", "group": "serial_pg", "keywords": ["temp_db->daily_bars_t70_support._open_temp_db", "PGHOST", "real PG", "worker _engines singleton"], "unverified": false}
