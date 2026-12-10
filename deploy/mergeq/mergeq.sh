@@ -1,5 +1,5 @@
 #!/bin/bash
-# 自动合并队列（编排者 11-14，用户 t1130u：DS 不该干等审合）。每 3 分钟一轮，无模型参与。
+# 自动合并队列（编排者 11-14，用户 t1130u：DS 不该干等审合）。默认每轮等待 60 秒，无模型参与。
 # 条件：当前 head 获白名单「可合入 @短哈希」批准；净增 >800 时记录审查提醒；base=main；每个检查名至少一次 SUCCESS 且无在跑（push 全历史扫描红已裁定豁免）；
 # 11-23 02:58 MST：同名检查里被取消的旧运行，只要有一次成功就不算失败（#468 被卡）。
 # 11-23 09:50 MST：已取消运行留下的未展开矩阵名（like-backend-shard-${{ matrix.shard }}）不计入检查名。
@@ -12,40 +12,16 @@ L="$RT/mergeq.log"
 HB="$RT/mergeq.heartbeat"
 MF="$RT/mergeq.mainfix"
 GH_TIMEOUT="${MQ_GH_TIMEOUT:-90}"
-MQ_SLEEP="${MQ_SLEEP:-180}"
+MQ_SLEEP="${MQ_SLEEP:-60}"
 MQ_ONCE="${MQ_ONCE:-0}"
 WAIT_LOG_MIN="${MQ_WAIT_LOG_MIN:-30}"
 GAP_WARN="${MQ_GAP_WARN:-300}"
 DEPENDENCY_COMPARE_BUDGET="${MQ_DEPENDENCY_COMPARE_BUDGET:-90}"
-WAKE_PENDING="$RT/mergeq.wake.pending"
-WAKE_FIFO="$RT/mergeq.wake.fifo"
-
-# A local status observer invokes --wake with the resident's MQ_RT after a change.
-# The directory is the pending bit. The FIFO only interrupts an idle wait.
-if [ "${1:-}" = --wake ]; then
-  [ "$#" -eq 1 ] || exit 2
-  if mkdir "$WAKE_PENDING" 2>/dev/null; then
-    if [ -p "$WAKE_FIFO" ] && [ ! -L "$WAKE_FIFO" ]; then
-      timeout 1 bash -c 'printf "\n" >"$1"' bash "$WAKE_FIFO" || true
-    fi
-  elif [ ! -d "$WAKE_PENDING" ]; then
-    exit 1
-  fi
-  exit 0
-fi
 
 exec 9>"$RT/mergeq.lock"
 if ! flock -n 9; then
   printf '%s 已有实例，退出\n' "$(date '+%F %T')" >>"$L"
   exit 0
-fi
-
-wake_fd=""
-if [ "$MQ_ONCE" != 1 ]; then
-  if [ ! -e "$WAKE_FIFO" ]; then mkfifo -m 600 "$WAKE_FIFO" 2>/dev/null || true; fi
-  if [ -p "$WAKE_FIFO" ] && [ ! -L "$WAKE_FIFO" ]; then
-    exec {wake_fd}<>"$WAKE_FIFO" || wake_fd=""
-  fi
 fi
 
 GH_REPO="${GH_REPO:?请通过环境变量 GH_REPO 指定仓库}"
@@ -191,21 +167,8 @@ dependency_skip_reason(){
 end_round(){
   local stage="${1:-sleep}" explanation="${2:-}";
   hb "$stage" "$explanation"
-  if [ "$MQ_ONCE" = 1 ]; then
-    sleep "$MQ_SLEEP"
-    exit 0
-  fi
-  if [ -z "$wake_fd" ]; then
-    sleep "$MQ_SLEEP"
-    return
-  fi
-  local deadline=$((SECONDS + MQ_SLEEP)) remaining
-  while [ ! -d "$WAKE_PENDING" ]; do
-    remaining=$((deadline - SECONDS))
-    [ "$remaining" -gt 0 ] || return 0
-    # A delayed FIFO write may belong to a bit an earlier round already consumed.
-    IFS= read -r -t "$remaining" -u "$wake_fd" _ || return 0
-  done
+  sleep "$MQ_SLEEP"
+  [ "$MQ_ONCE" = 1 ] && exit 0
 }
 
 previous_round=0
@@ -224,12 +187,6 @@ while true; do
   if [ -f "$RT/mergeq.STOP" ]; then
     printf '%s STOP\n' "$(date '+%F %T')" >>"$L"
     exit 0
-  fi
-  # A notification arriving during this round leaves the bit set for the next round.
-  if [ -n "$wake_fd" ] && [ -d "$WAKE_PENDING" ] && ! rmdir "$WAKE_PENDING" 2>/dev/null; then
-    printf '%s WAKE 不可用，恢复定时检查\n' "$(date '+%F %T')" >>"$L"
-    exec {wake_fd}>&-
-    wake_fd=""
   fi
 
   hb "取 main" "仓库=$R"
