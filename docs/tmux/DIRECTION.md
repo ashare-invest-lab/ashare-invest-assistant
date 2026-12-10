@@ -834,3 +834,14 @@ DAILY-REPORT-NOSOURCE-ROOT-1210 第一步：只读逐项分类（详见 BACKLOG 
 - 范围：0059 迁移、daily_bars_retry 相关表定义、recovery/outbox 中按登记位查重的所有同口径处一并改；补用例覆盖「同批同日 ≥2 码空返回 → 各自登记、各自重试、幂等不重复」（虚构码 999991–999995）。
 - 分工：ai.1 改实现（同分支 ds/BE-RETRY-UNCERTAIN-1209，PR #921）；mcode 非作者复评审（重点：复合键唯一性、幂等、旧行为不回退）；CI 全绿后回执编排者，我合入并安排同步 8080。
 - 回执：组员完工 tmux-bridge 直报 ai:0.5 并核送达；组长对本单 DONE/BLOCKED 一行直报编排者。Codex：ai.0/ai.4 无额度，未用。
+
+## 2026-12-10 05:50 MST 裁定｜DAILY-NOSOURCE-1210 反证 BLOCK 四项 + market.close 今日缺口
+主线：日报复权四项每天都有来源（不是只有第一天）。
+- ① 跨日序列：选 A。落 2305 规则（每天的报告取包含它的那个序列，已结束的序列放一边）；mcode 先核本机 ds/g-adj-anchor-2305 候选（12-06 停工记录在 cli-queue/done/decide-d1-1205-2305-ADJ-ANCHOR/），能用就并进方案，不能用就照规则重写；必加测试点「连续两天派生，第二天新快照仍冻上」。不选 B：改成单一序列要动取代模型，面更大。
+- ② 零事件股票：选 A。没有权息事件时因子全 1 是乘积结果，不是「补 1」，与契约不冲突；前提是 gbbq 快照完整（记录数校验通过）才可派生，快照哈希取 gbbq 快照自身，basis 标注 zero_events。gbbq 不完整时仍保持缺口。
+- ③ gbbq 许可：不找用户。gbbq 是用户本人券商客户端下载到本机的数据，只供用户本人研究、不出本机、不入 Git、只记 SHA256 与取得时间，不触红线；按编排者 03:15 裁定（c47fcd69）执行，AGENTS.md 引用本条裁定补一句即可。
+- ④ pytdx keys：选 A。worker 装 pytdx（固定版本，须过 CI pip-audit 与 licenses）；不把 keys 内置成常量。licenses 不过就报 DECIDE，不自行绕。
+- 反证其余：第②段新写版本行登记入口（列字段，删「调用 register_version()」）；np_yoy_latest 补 V5f 前置与 basis 七项；第 5 节补三处未披露影响（只冻麦蕊当前证照股票、北京 17:30 前登记、gbbq 事件 persisted_receipt 来源）——这几处及全文同口径处一并改。
+- 派单：DAILY-NOSOURCE-PLAN-V2-1210 给 mcode（作者）改方案推同分支 PR #923；改完派 ai.1 复审（排在 BE-RETRY 修复之后、QUOTES 第三次复审之前或之后由组长按就绪先后定）。
+- market.close 今日缺口：不补跑。窗口（北京 17:00）已过，补跑属真调＋写数据，只为一项观察值不值得；记为已知缺口，由 QUOTES-FAIL-RULE 修好后根治。
+- 回执：组员完工 tmux-bridge 直报 ai:0.5 并核送达；组长对本单 DONE/BLOCKED 一行直报编排者。Codex：ai.0/ai.4 无额度，未用。
