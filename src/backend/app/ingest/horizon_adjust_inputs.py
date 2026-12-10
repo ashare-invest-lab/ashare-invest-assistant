@@ -1,6 +1,7 @@
 """Append the local S1 event and owned reference-bar versions."""
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+from logging import getLogger
 from typing import cast
 from uuid import UUID, uuid4
 
@@ -9,6 +10,7 @@ from sqlalchemy.dialects.postgresql import insert
 
 from app.db.tables.horizon import horizon_input_versions as versions
 from app.db.tables.market import ex_rights_events
+from app.db.tables.realtime import pipeline_runs
 from app.features import horizon_adjust_factors as af
 from app.ingest.gbbq import BareGbbqSnapshot, GbbqEvent
 from app.marketdata.daily_finality import FINAL_AFTER
@@ -17,12 +19,15 @@ from app.reports.adjustments import _intact
 SOURCE = "tdx_gbbq"
 DECODER = "gbbq-bare-v1"
 EVENT_FIELDS = ("cash_per_share", "rights_price", "bonus_ratio", "rights_ratio")
+OBSERVATION_STEP = "daily_adjustment.complete_observation"
+log = getLogger(__name__)
 
 
 @dataclass(frozen=True)
 class RegisteredRights:
     heads: frozenset[UUID]
     observed_dates: frozenset[date]
+    complete_observation_id: UUID | None
 
 
 def _utc(stamp: datetime) -> str:
@@ -46,9 +51,22 @@ def _event_key(code: str) -> str:
     return af.horizon_hash_v1({"kind": "ex_rights_set", "source": SOURCE, "code": code})
 
 
+def _scope_key(owner: UUID, code: str) -> str:
+    return af.horizon_hash_v1({"user_id": owner, "source": SOURCE, "source_key": _event_key(code)})
+
+
 def lock_rights(conn: Connection, owner: UUID, code: str) -> None:
-    key = af.horizon_hash_v1({"user_id": owner, "source": SOURCE, "source_key": _event_key(code)})
+    key = _scope_key(owner, code)
     conn.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(key, 0))))
+
+
+def latest_complete_observation(conn: Connection, owner: UUID, code: str) -> RowMapping | None:
+    """Read the accepted complete observation while holding the owner/source/K lock."""
+    c = pipeline_runs.c
+    return conn.execute(select(c.id, c.started_at, c.run_date, c.stats).where(
+        c.kind == "daily_batch", c.step == OBSERVATION_STEP, c.status == "ok",
+        c.stats["scope_key"].astext == _scope_key(owner, code),
+    ).order_by(c.started_at.desc()).limit(1)).mappings().first()
 
 
 def rights_heads(conn: Connection, owner: UUID, code: str) -> dict[date, RowMapping]:
@@ -129,6 +147,19 @@ def register_rights(
     lock_rights(conn, owner, code)
     now = af._persisted_at(conn)
     af._require(snapshot.obtained_at <= now < cutoff, "registration_outside_cutoff")
+    prior = latest_complete_observation(conn, owner, code)
+    observation_id = cast(UUID, prior.id) if prior is not None else None
+    if prior is not None and (
+        snapshot.obtained_at < prior.started_at
+        or (snapshot.obtained_at == prior.started_at and prior.stats["evidence"] != evidence)
+    ):
+        log.warning("adjustment_observation_refused reason=snapshot_out_of_order "
+                    "evidence=%s receipt_sha256=%s",
+                    evidence, af.horizon_hash_v1(evidence))
+        raise ValueError("snapshot_out_of_order")
+    if prior is not None and snapshot.obtained_at == prior.started_at:
+        af._require(prior.run_date == now.astimezone(af.BEIJING).date(),
+                    "snapshot_already_registered_on_prior_day")
     heads = rights_heads(conn, owner, code)
     for head in heads.values():
         previous = af._aware(datetime.fromisoformat(head.payload["evidence"]["obtained_at"]))
@@ -144,8 +175,18 @@ def register_rights(
     for day, event in sorted(events.items()):
         _record_fact(conn, event, snapshot, now)
         _record_event(conn, owner, code, day, _event_fields(event), evidence, now, heads.get(day))
+    if complete_sha256 is not None and (prior is None or snapshot.obtained_at > prior.started_at):
+        # This receipt is not a Horizon input or an event. Commit it with the entire replacement.
+        observation_id = uuid4()
+        conn.execute(pipeline_runs.insert().values(
+            id=observation_id, kind="daily_batch", step=OBSERVATION_STEP, status="ok",
+            run_date=now.astimezone(af.BEIJING).date(), started_at=snapshot.obtained_at,
+            finished_at=now, stats={"scope_key": _scope_key(owner, code), "evidence": evidence,
+                                    "persisted_receipt": af.horizon_hash_v1(evidence)},
+        ))
     current = rights_heads(conn, owner, code)
-    return RegisteredRights(frozenset(r.id for r in current.values()), frozenset(events))
+    return RegisteredRights(frozenset(r.id for r in current.values()), frozenset(events),
+                            observation_id)
 
 
 def register_reference_close(

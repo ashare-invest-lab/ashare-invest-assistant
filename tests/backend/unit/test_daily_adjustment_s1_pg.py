@@ -16,6 +16,7 @@ from sqlalchemy.exc import IntegrityError
 
 from app.db.tables.licences import user_data_licences
 from app.db.tables.market import daily_bars, ex_rights_events, securities, trading_calendar
+from app.db.tables.realtime import pipeline_runs
 from app.db.tables.research import watchlist_items
 from app.db.tables.users import users
 from app.features import horizon_adjust_factors as af
@@ -347,11 +348,13 @@ def test_atomic_move_with_actual_insert_rollback(world: Engine, monkeypatch: pyt
             old = heads(reader)
             old_proof = freeze(reader, D2)
             assert old_proof["version_id"] == str(valid)
+            old_receipt = inputs.latest_complete_observation(reader, OWNER, CODE)
 
         def observed_snapshot() -> None:
             with reader.begin():
                 assert {r.id for r in heads(reader).values()} == {r.id for r in old.values()}
                 assert freeze(reader, D2) == old_proof
+                assert inputs.latest_complete_observation(reader, OWNER, CODE) == old_receipt
 
         original = inputs._record_event
 
@@ -382,6 +385,157 @@ def test_atomic_move_with_actual_insert_rollback(world: Engine, monkeypatch: pyt
     updated = produce(world, monkeypatch, D2, after, minute=24)
     with world.begin() as conn:
         assert freeze(conn, D2)["version_id"] == str(updated)
+
+
+def test_split_commit_negative_control_exposes_intermediate_proof(
+    world: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    # Deliberately bypass the atomic replacement to demonstrate what the reader test detects.
+    path = tmp_path / "gbbq"
+    before = snapshot(path, D2, [record(RIGHT_DAY), record(D1)])
+    gap = snapshot(path, D2, [record(RIGHT_DAY)], 22)
+    after = snapshot(path, D2, [record(RIGHT_DAY), record(D2)], 23)
+    valid = produce(world, monkeypatch, D2, before)
+    with connected(world) as (writer, reader):
+        with writer.begin():
+            prior = heads(writer)[D1]
+            fields = {key: prior.payload[key] for key in ("code", "ex_date", *inputs.EVENT_FIELDS)}
+            inputs._record_event(writer, OWNER, CODE, D1, fields, inputs.source_evidence(gap),
+                                 stamp(D2, 23), prior, retracted=True)
+        with reader.begin():
+            assert heads(reader)[D1].payload["retracted"] is True
+            assert D2 not in heads(reader)
+            assert freeze(reader, D2) == {}
+        intermediate = produce(world, monkeypatch, D2, gap, complete=False, minute=23)
+        with reader.begin():
+            wrong_proof = freeze(reader, D2)
+            assert wrong_proof["version_id"] == str(intermediate) != str(valid)
+        final = produce(world, monkeypatch, D2, after, minute=24)
+        with reader.begin():
+            proof = freeze(reader, D2)
+            assert proof["version_id"] == str(final)
+            assert proof["dependency_ids"] != wrong_proof["dependency_ids"]
+
+
+@pytest.mark.parametrize("minute", [22, 23], ids=["older", "same-time-different-digest"])
+def test_complete_observation_cannot_regress_unchanged_heads(
+    world: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    caplog: pytest.LogCaptureFixture, minute: int,
+) -> None:
+    path = tmp_path / "gbbq"
+    old = snapshot(path, D2, [record(RIGHT_DAY), record(D1)])
+    same_events = snapshot(path, D2, [record(RIGHT_DAY), record(D1), record(D2, category=2)], 23)
+    late = snapshot(path, D2, [record(RIGHT_DAY), record(D2)], minute)
+    produce(world, monkeypatch, D2, old)
+    current = produce(world, monkeypatch, D2, same_events, minute=24)
+    with world.begin() as conn:
+        prior = heads(conn)
+        proof = freeze(conn, D2)
+        assert proof["version_id"] == str(current)
+        facts = conn.scalar(select(func.count()).select_from(ex_rights_events))
+    with pytest.raises(ValueError, match="snapshot_out_of_order"):
+        produce(world, monkeypatch, D2, late, minute=25)
+    assert "adjustment_observation_refused reason=snapshot_out_of_order" in caplog.text
+    assert af.horizon_hash_v1(inputs.source_evidence(late)) in caplog.text
+    assert str(OWNER) not in caplog.text and CODE not in caplog.text
+    with world.begin() as conn:
+        assert heads(conn) == prior and freeze(conn, D2) == proof
+        assert conn.scalar(select(func.count()).select_from(ex_rights_events)) == facts
+        assert heads(conn)[D1].payload["evidence"] == inputs.source_evidence(old)
+
+
+def test_empty_complete_observation_survives_without_derivation(
+    world: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    path = tmp_path / "gbbq"
+    assert produce(world, monkeypatch, D2, snapshot(path, D2, [], 23), minute=24) is None
+    with pytest.raises(ValueError, match="snapshot_out_of_order"):
+        produce(world, monkeypatch, D2, snapshot(path, D2, [record(D1)], 22), minute=25)
+    with world.begin() as conn:
+        assert heads(conn) == {} and freeze(conn, D2) == {}
+
+
+def test_complete_observation_survives_failed_derivation(
+    world: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    path = tmp_path / "gbbq"
+    before = snapshot(path, D2, [record(RIGHT_DAY), record(D1)])
+    current = snapshot(path, D2, [record(RIGHT_DAY), record(D1), record(D2, category=2)], 23)
+    late = snapshot(path, D2, [record(RIGHT_DAY), record(D2)], 22)
+    produce(world, monkeypatch, D2, before)
+    with monkeypatch.context() as failing:
+        def fail(*_args: object) -> None:
+            raise ValueError("fixture_derivation_failed")
+
+        failing.setattr(daily, "_bars", fail)
+        with pytest.raises(ValueError, match="fixture_derivation_failed"):
+            produce(world, failing, D2, current, minute=24)
+    with pytest.raises(ValueError, match="snapshot_out_of_order"):
+        produce(world, monkeypatch, D2, late, minute=25)
+    assert produce(world, monkeypatch, D2, current, minute=26) is not None
+
+
+def test_complete_observation_replay_and_same_bytes_at_new_time(
+    world: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    path = tmp_path / "gbbq"
+    image = snapshot(path, D2, [record(RIGHT_DAY)])
+    first = produce(world, monkeypatch, D2, image)
+    with world.begin() as conn:
+        receipt = inputs.latest_complete_observation(conn, OWNER, CODE)
+        assert receipt is not None
+        assert receipt.started_at == image.obtained_at
+        assert receipt.stats["evidence"] == inputs.source_evidence(image)
+        assert receipt.stats["persisted_receipt"] == af.horizon_hash_v1(receipt.stats["evidence"])
+        assert inputs.latest_complete_observation(conn, OTHER, CODE) is None
+        assert inputs.latest_complete_observation(conn, OWNER, "999992.SH") is None
+        prior = heads(conn)
+        proof = freeze(conn, D2)
+        total = conn.scalar(select(func.count()).select_from(TABLE))
+    assert produce(world, monkeypatch, D2, image, minute=21) == first
+    with world.begin() as conn:
+        assert inputs.latest_complete_observation(conn, OWNER, CODE) == receipt
+        assert conn.scalar(select(func.count()).select_from(TABLE)) == total
+        assert conn.scalar(select(func.count()).select_from(pipeline_runs)) == 1
+        assert heads(conn) == prior and freeze(conn, D2) == proof
+    with pytest.raises(ValueError, match="snapshot_already_registered_on_prior_day"):
+        produce(world, monkeypatch, D2 + timedelta(days=1), image)
+    observed_again = snapshot(path, D2, [record(RIGHT_DAY)], 23)
+    assert observed_again.sha256 == image.sha256
+    new = produce(world, monkeypatch, D2, observed_again, minute=24)
+    with world.begin() as conn:
+        latest = inputs.latest_complete_observation(conn, OWNER, CODE)
+        assert latest is not None and latest.id != receipt.id
+        assert latest.started_at == observed_again.obtained_at
+        assert conn.scalar(select(func.count()).select_from(pipeline_runs)) == 2
+        assert heads(conn) == prior
+        assert freeze(conn, D2)["version_id"] == str(new)
+
+
+def test_newer_complete_observation_supersedes_derivation_with_same_heads(
+    world: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    path = tmp_path / "gbbq"
+    one = snapshot(path, D2, [record(RIGHT_DAY)])
+    two = snapshot(path, D2, [record(RIGHT_DAY)], 23)
+    begin = world.begin
+
+    @contextmanager
+    def interleave() -> Iterator[Connection]:
+        with begin() as conn:
+            yield conn
+        # The second invocation uses the real transaction boundary and a newer receipt.
+        monkeypatch.setattr(world, "begin", begin)
+        assert produce(world, monkeypatch, D2, two, minute=24) is not None
+
+    monkeypatch.setattr(world, "begin", interleave)
+    with pytest.raises(ValueError, match="complete_observation_changed_after_commit"):
+        produce(world, monkeypatch, D2, one)
+    with world.begin() as conn:
+        assert event_rows(conn) == 1
+        accepted = inputs.latest_complete_observation(conn, OWNER, CODE)
+        assert accepted is not None and accepted.started_at == two.obtained_at
+        assert conn.scalar(select(func.count()).select_from(TABLE).where(C.kind == "adjust_factor")) == 1
 
 
 def test_capture_counts_without_disclosing_error(world: Engine, monkeypatch: pytest.MonkeyPatch,

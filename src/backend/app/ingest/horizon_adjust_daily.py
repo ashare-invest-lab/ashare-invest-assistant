@@ -10,6 +10,7 @@ from app.db.tables.market import daily_bars, trading_calendar
 from app.features import horizon_adjust_factors as af
 from app.ingest.gbbq import BareGbbqSnapshot
 from app.ingest.horizon_adjust_inputs import (
+    latest_complete_observation,
     lock_rights,
     register_reference_close,
     register_rights,
@@ -92,6 +93,10 @@ def produce_owned_close(
         now = af._persisted_at(conn)
         af._require(now < cutoff and _scope_licence(conn, owner, code, anchor, now) == licence,
                     "derivation_outside_scope")
+        complete = latest_complete_observation(conn, owner, code)
+        complete_id = complete.id if complete is not None else None
+        af._require(complete_id == registered.complete_observation_id,
+                    "complete_observation_changed_after_commit")
         heads = rights_heads(conn, owner, code)
         af._require({r.id for r in heads.values()} == registered.heads,
                     "event_set_changed_after_commit")
