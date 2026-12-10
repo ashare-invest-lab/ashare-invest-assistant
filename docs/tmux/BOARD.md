@@ -41,3 +41,10 @@
 2026-12-09 16:42 MST｜G12-ALERT-1209｜WIP｜mcode 独立复核通过并放行推送：ca0f9e71 对 origin/main 仍为 8 文件 +2295/-2、ci-groups 仅末尾 +2、普通 merge 双亲；只读导出复跑 131 passed / 0 failed / 0 skip（122 新增＋9 守护，临时 Redis 64970 前后 dbsize=0、已删）；新增行证券代码 0、凭据 0、调试残留 0、开关默认 False；DeepSeek 预检 9 项通过；已通知 Claude 推送并开 PR 到 main，不自合｜pane/G12-ALERT-PUSH-1209.md
 2026-12-09 16:42 MST｜G1BF-DRIVER-FIX3-1209｜WIP｜已派 DeepSeek：更正落点结论（/tmp/g1bf 非 bind mount，须 docker cp 或 docker exec -i 送入并回读校验）、去掉「容器可见」表述、补自测；同分支追加提交、禁 force push｜pane/G1BF-DRIVER-FIX3-1209.md
 2026-12-09 16:45 MST｜G1BF-1209｜DONE｜结果报告已补 §8 收尾节（四计数复算 4/2、B0 复跑判读、RETRY3 被 prior_reservation 阻断、16:37 裁定、驱动落点更正），同分支追加提交、未 force push｜cli/G1BF-1209-result@6261a694
+2026-12-09 21:44 MST｜回执规矩｜落实｜已按 DIRECTION「回执规矩」节转发 ai.0／ai.1／ai.2／ai.3／ai.4 各一次并核送达；21:38 第②项「Claude 修投递循环」作废，pane/RECEIPT-LOOP-FIX-1209.md 已标作废不派｜—
+2026-12-09 21:44 MST｜DEPLOY-8080-1209｜WIP｜已派 ai.0：运行树 .worktrees/main-live（detached b0eff0d3）普通 merge 到 main@224faf3f，回退点＝同步前 HEAD；差异 164 文件（前端 26／docs 71／后端 20／迁移 0／无依赖变更）；验收登录页＋/admin/ingest/status 200＋日报页｜pane/DEPLOY-8080-1209.md
+2026-12-09 21:44 MST｜G12-ALERT-REVIEW-1209｜WIP｜已派 ai.2 任评审人（PR #920 头 ca0f9e71，8 文件 +2295/-2），实现人 ai.1 不得参与；结论 APPROVE/BLOCK 且阻断项一次列尽｜pane/G12-ALERT-REVIEW-1209.md
+2026-12-09 21:44 MST｜G12-ALERT-REVIEW-1209-DS｜WIP｜已派 ai.3 对抗反证（误报／漏报、开关默认 False 是否真生效、是否弄坏 /admin/ingest/status）｜pane/G12-ALERT-REVIEW-1209-DS.md
+2026-12-09 21:44 MST｜G1BF-DRIVER-FIX3-SPOT-1209｜WIP｜已派 ai.1（非 DeepSeek）抽查 cli/G1BF-DRIVER-FIX-1209@0e37807f（自报自测 17 过 0 失），结论 PASS/BLOCK｜pane/G1BF-DRIVER-FIX3-SPOT-1209.md
+2026-12-09 21:44 MST｜ai.4｜IDLE｜回执已直报并核送达；TMUX-BACKLOG（13:22 版）无 ai.4 条目，Claude 三项已全部完成，DeepSeek 两项已交、第三项为常驻预检——请编排者补单｜—
+2026-12-09 21:44 MST｜G1BF-COUNT-SQL-REVIEW-1209｜BLOCKED｜Claude 复核完成：两日 4／2 原样复跑无误、范围与 P1 逐行相同；1／2／6 通过，3 通过但有缺陷，4／5／7 不通过。口径三处待编排者裁定（mcode 不自行改结论）：①「结果不明」收进从未发出的请求（req 第 43–52 行、分类第 63 行，含 pre_send 标记行与 dropped 行）②「未发」漏掉只有跨日请求盖住目标日的码（第 51、67 行）③「停牌（无行）」判据恒为空、不可判定（第 54–57 行，is_suspended 全为空）；另第 67 等行文本比较依赖会话 datestyle、日期写死五份拷贝、非开市日无输出｜cli/G1BF-COUNT-SQL-REVIEW-1209@b3b071f7
