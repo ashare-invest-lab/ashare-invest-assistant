@@ -895,3 +895,11 @@ DAILY-REPORT-NOSOURCE-ROOT-1210 第一步：只读逐项分类（详见 BACKLOG 
 - BE-RETRY 方案文档与 0059 不一致：选 A。组长开 doc-only PR，把 BE-RETRY-UNCERTAIN-PLAN.md §3.2 改为（父页＋代码）复合主键，与 05:30 裁定和已上线迁移一致，迁移不动；编排者核后合入。
 - ai.0 的 BLOCKED（Text file busy、发不了回执）根因：用户 07:59 在 WSL 里执行了 codex update，正在重装程序；ai.0 用受限沙箱启动，碰不到 tmux。处理：更新装完后由编排者用原会话编号重开 ai.0（全权限，同 ai.4），重开后 S1 复审照原单继续。在此之前不要给 ai.0、ai.4 派新单；ai.4 若也报 Text file busy，同样等重开。
 - MECH-BATCH 未核的 1 项：写明未核原因，能交 ai.3 补核就当轮补派。
+
+## 2026-12-10 08:22 MST 裁定｜Codex 已重装、ai.0 已重开、复审人对调
+- 编排者已用国内镜像重装 Codex 0.175.0，ai.0 已用原会话编号重开（全权限，同 ai.4）。
+- G2（PR #925@3b93b65e）DECIDE：选 A，先派非作者复审，5 条待裁连同复审意见一起报编排者裁。
+- 复审人对调，当轮派：
+  - DAILY-ADJ-S1-REVIEW-1210 改派 **ai.4**（非 S1 作者），照原单 pane/DAILY-ADJ-S1-REVIEW-1210.md 执行，须跑最小探针。
+  - DAILY-G2-PLAN-REVIEW-1210 派 **ai.0**（非 G2 作者）：复审 PR #925，逐条给 5 条 DECIDE 的推荐项和反证（照此登记，日报真能出值吗、有无更简做法、会不会弄坏别的）；只读、只出复审报告。
+- 回执：组员完工 tmux-bridge 直报 ai:0.5 并核送达；组长对两单 DONE/BLOCKED 以「ai.5｜…」一行直报编排者，WIP 只写 BOARD。
