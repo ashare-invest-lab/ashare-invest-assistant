@@ -188,3 +188,42 @@ def test_mairui_get_preserves_daily_halt_catch(wire_world, error):
         )
     assert caught.type is egress.WireNetworkError
     wire.assert_called_once_with(PATH, "")
+
+
+def test_mairui_get_hands_the_answered_status_to_the_caller_and_keeps_its_own_evidence(
+    wire_world, monkeypatch
+):
+    # QUOTES-FAIL-RULE-1210, 4.2. The upstream answered and the egress's own wrap-up failed:
+    # the status of that answer travels on the error to the caller. The egress's "error"
+    # observation is written before that and stays without a status, as before: the transport
+    # evidence of the other endpoints (the daily-bars consumer writes it) does not change.
+    world = wire_world
+    phases = []
+
+    def fail(*_args, **_kwargs):
+        raise RuntimeError("fictional wrap-up failure")
+
+    monkeypatch.setattr(egress.pacing, "settle", fail)
+    wire = Mock(return_value=(200, [{"d": "2026-12-09", "o": 1}]))
+    with (
+        egress.single_egress(world.engine) as lease,
+        pytest.raises(DailyHaltError, match="^transport_or_response_failed_no_retry$") as caught,
+    ):
+        isolated_egress(
+            lease=lease,
+            core=world.core,
+            engine=world.engine,
+            licence_id=world.grant.licence_id,
+            user_id=world.grant.user_id,
+            path=PATH,
+            secret="",
+            priority=Priority.P1,
+            clock=lambda: CREATED,
+            transport=wire,
+            stop=world.root / "STOP",
+            halt=world.root / "HALTED",
+            on_transport=lambda phase, data: phases.append((phase, data["http_status"])),
+        )
+    wire.assert_called_once_with(PATH, "")
+    assert caught.value.http_status == 200
+    assert phases == [("wire", None), ("response", 200), ("error", None)]

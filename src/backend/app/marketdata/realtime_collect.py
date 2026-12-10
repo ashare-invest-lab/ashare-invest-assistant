@@ -36,7 +36,7 @@ from app.db.tables.users import users
 from app.ingest.daily_lists import HALT as DAILY_HALT
 from app.ingest.daily_lists import STOP as STOP
 from app.ingest.daily_lists import credential, response_signal
-from app.ingest.egress import EgressDenied, mairui_get, single_egress
+from app.ingest.egress import EgressDenied, answered_status, mairui_get, single_egress
 from app.ingest.mode import verification_is_offline
 from app.ingest.runtime import get_ingest_core
 from app.ingest.state import Priority
@@ -553,7 +553,16 @@ def _fetch_with_egress(
     except EgressDenied as exc:
         raise RealtimeCollectionStoppedError(f"egress_{exc.code}") from None
     if result.status == 200:
-        _reject_credential_echo(secret, result.body)
+        # The answer is in. A rejection raised from here on carries its status, so the request
+        # row reads "answered" and the day stops (plan QUOTES-FAIL-RULE-1210, 4.2).
+        try:
+            _reject_credential_echo(secret, result.body)
+        except Exception as exc:
+            answered_status(exc, result.status)
+            if str(exc) == "credential_echo_rejected":
+                # A fixed token only: never the answer, never the credential.
+                log.error("realtime_credential_echo_rejected http_status=%s", result.status)
+            raise
     return result.status, result.body
 
 

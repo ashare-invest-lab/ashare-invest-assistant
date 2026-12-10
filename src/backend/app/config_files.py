@@ -35,6 +35,10 @@ PosInt = Annotated[int, Field(gt=0)]
 NonNegInt = Annotated[int, Field(ge=0)]
 Ratio = Annotated[float, Field(ge=0, le=1)]
 Pct = Annotated[Decimal, Field(ge=0, le=100)]
+#: ``realtime.yaml`` 的 ``intervals.daily_failed_cap`` 不写时的取值
+#: （方案 QUOTES-FAIL-RULE-1210 第 4.3 节）。这个键按方案是可选的，
+#: 所以它的默认值写在这里而不在文件里。
+DAILY_FAILED_CAP_DEFAULT = 3
 
 
 class _Strict(BaseModel):
@@ -58,6 +62,14 @@ def _ordered_pair(pair: tuple[Any, Any], what: str) -> None:
 class RealtimeIntervals(_Strict):
     quote_interval_s: Annotated[int, Field(ge=5)]
     all_market_interval_s: PosInt
+    #: 盘中全市场轮连续「无应答失败」的上限，严格 ≥1 的整数
+    #: （方案 QUOTES-FAIL-RULE-1210 第 4.3 节）。可选键：文件里不写时照常启动，
+    #: 取 :data:`DAILY_FAILED_CAP_DEFAULT`（见 :attr:`effective_daily_failed_cap`），
+    #: 转储时也不带这一键。部署上单独管理、还没有这一键的 realtime.yaml 因此不必跟着改，
+    #: 运行时覆盖层看到的配置仍等于文件本身。
+    daily_failed_cap: Annotated[StrictInt, Field(ge=1)] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     pro_tier1_interval_s: PosInt
     pro_tier2_interval_s: PosInt
     #: ``null`` = 2 × ``quote_interval_s``（见 :attr:`effective_stale_threshold_s`）
@@ -66,6 +78,11 @@ class RealtimeIntervals(_Strict):
     @property
     def effective_stale_threshold_s(self) -> int:
         return self.stale_threshold_s or 2 * self.quote_interval_s
+
+    @property
+    def effective_daily_failed_cap(self) -> int:
+        """The cap in force: the file's value, else :data:`DAILY_FAILED_CAP_DEFAULT`."""
+        return DAILY_FAILED_CAP_DEFAULT if self.daily_failed_cap is None else self.daily_failed_cap
 
 
 class RealtimeBoards(_Strict):
