@@ -82,3 +82,56 @@
 - 不调麦蕊、不补采、不改代码、不改运行树、不清 HALT／STOP、不删数据、不重启服务。
 - 选项 B 属真调麦蕊，须人类用户本人批准；本方案只写做法，不派此类单。
 - 推 `ds/` 分支、开 draft PR、不自合；作者 mcode，反证由 ai.1 做（排在其现有单之后）。
+
+## 8. 03:10 补齐：未验证 1–5 与链路修订
+
+- 抬头：2026-12-10 03:06 MST（America/Denver）｜执行人：ai.5（mcode）｜来源：DIRECTION 03:10 裁定（事件来源定 A 为主）
+- 本节**取代**第 1／3 节的「三段」表述；仍只读、未调麦蕊、未改代码。
+
+### 8.1 链路实际是四段（新增发现）
+
+`register_version()`（`app/features/horizon_adjust_factors.py:210`）**只有定义、没有生产调用方**，与 `produce_adjust_factors()` 一样只有测试调用。而 `produce_adjust_factors()` 的入参要求 `ex_rights_version_ids` 与 `daily_bar_version_ids`，即**事件与日线都必须先在 `app.horizon_input_versions` 登记成版本行**。所以缺的是四段：
+
+① 事件落 `market.ex_rights_events` → ② 登记版本行（`kind=ex_rights`／`daily_bar`）→ ③ 派生因子（`produce_adjust_factors`）→ ④ 快照证明（`freeze()`／`_capture()`）。
+
+### 8.2 未验证 1：gbbq 来源、形态与时效（已核实）
+
+- 本机文件：`/mnt/d/西部证券/T0002/hq_cache/gbbq`（5,674,695 字节，mtime 2026-12-09 21:17）＋ `gbbq.map`（96,105 字节）。安装根目录与 `vipdoc` 同级处**没有** gbbq。
+- **是裸文件不是 zip**：现有 `read_gbbq_zip()`（`app/ingest/gbbq.py:108-125`）要求 zip 且先校验整包 SHA256，**不能直接用**；需新增读裸文件的入口，或把裸文件打包成 zip。
+- `decode_gbbq(content, keys)`（`gbbq.py:34-59`）需要 **1042 个 keys**，来自 `load_pytdx_keys()` → `GbbqReader.hexdump_keys`（`gbbq.py:98-104`），而 **worker 容器内 pytdx 未安装**。解码是 XOR＋查表的混淆格式，不能自行解析。
+- 文件随通达信客户端更新 → `expected_sha256` **不能硬编码**；应记录当次实际 SHA256（`ex_rights_events.snapshot_sha256` 列已有）。
+- **使用许可未验证**：该文件由西部证券版通达信客户端下载；`docs/contracts/daily-bars-tdx.md`、`trading-calendar-exrights.md` 本轮未读。
+
+### 8.3 未验证 2：jnfh 字段与可用层（已核实，结论受限）
+
+- 四项字段都在 `adjusted_jnfh_package.py:63-77` 的结构里，但解析时 **`rights_price` 与 `rights_ratio` 被硬置 0**（`:134-135`），只有 `cash_per_share=send/10` 与 `bonus_ratio=(give+change)/10` 有效 → **配股事件会失真**。
+- 更关键：`horizon_adjust_factors.py:128` 的 `legal = {"daily_bar": ("fake","mairui"), "ex_rights": ("fake","tdx_gbbq")}` —— **ex_rights 的合法 source 不含 mairui_jnfh**。所以 B 目前**进不了 horizon 版本层**，只能做 `ex_rights_events` 层的互校；要进版本层须改这一行，属新增改动，需单独裁定。
+
+### 8.4 未验证 3：produce_adjust_factors 的入参（已核实）
+
+签名（`:285-289`）：`user_id, licence_id, code, trade_dates, ex_rights_version_ids, daily_bar_version_ids, transform_version, algo_audit, integrity_audit`。内部：`_dependencies()` 取版本行 → `_require_complete_calendar(trade_dates, raw)` → `_raw_closes(rows)` 取参考收盘价 → `compute_adjust_factors(...)` → `_store(..., "cumulative", ...)` 返回版本 id。**调用方必须自己准备 trade_dates（升序去重）与两组 version_ids**，且 `ex_rights` 依赖要求 `ex_date <= trade_dates[-1]`（`:302`）。
+
+### 8.5 未验证 4：report_adjustment 字段与校验对应（已核实）
+
+`_capture()`（`app/reports/adjustments.py:129-149`）写 `raw["report_adjustment"] = {snapshot_sha256, version_id, version_hash, dependency_ids, factors}`，与 `frozen_factors()` 的四项校验**一一对应**；`bundle.factors` 为空或末日期不等于 `days[-1]` 时**不写证明**（`:141-142`）。`_eligible()`（`:96-126`）另要求：每个 dep 有非空 `persisted_receipt`；`ex_rights` 的 `source_key == payload.snapshot_sha256` 且 `payload.ex_date == str(dep.data_date)`；`daily_bar` 的 `source_key == "none"`、与快照 bar 的 close 一致且 `is_final`；无 supersedes 后继；`_materials_current()` 通过。
+
+### 8.6 未验证 5：迁移（已核实）
+
+`app.horizon_input_versions` 由迁移 `0037_tb172b1_horizon_input_evidence.py` 建（另有 `0038_tb172b1b_horizon_completion_evidence.py`）→ **表已存在，无需新迁移**。
+
+### 8.7 A 方案落地前提（按 03:10 裁定，A 为主）
+
+1. 读裸 `gbbq` 文件的入口（或打包 zip），**不硬编码 SHA256**。
+2. pytdx：装进 worker 容器，或把 1042 个 keys 内置为常量（后者涉及复制第三方密钥表，**许可需先确认**）。
+3. 事件登记成 `kind=ex_rights, source=tdx_gbbq` 版本行（`source_key` = payload.snapshot_sha256，`data_date` = ex_date，带 `persisted_receipt`）；日线登记成 `kind=daily_bar, source=mairui, source_key="none"` 版本行。
+4. 一个调用 `register_version()` 与 `produce_adjust_factors()` 的调度或 CLI。
+5. 许可与时效：文件每日更新，**须记录当次 SHA256 与取数时刻**；使用许可未验证，属实现前必须确认项。
+
+### 8.8 仍未验证
+
+1. gbbq 文件的使用许可（第三方客户端数据文件）。
+2. `gbbq.map` 的用途（是否提供 keys 或代码映射）——未读。
+3. `compute_adjust_factors()` 的具体算法与前复权锚点口径——未读。
+4. `transform_version`／`algo_audit`／`integrity_audit` 的取值来源——未读。
+5. `_materials_current()` 的判定细节——未读。
+6. 修复后 qfq 与外部前复权口径是否一致——无对照数据。
