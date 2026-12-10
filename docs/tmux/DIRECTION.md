@@ -927,3 +927,7 @@ DAILY-REPORT-NOSOURCE-ROOT-1210 第一步：只读逐项分类（详见 BACKLOG 
 - 流程里的中间步骤（方案 vN 写完、复审退回而 DIRECTION 已写明返修与复审人、按既定顺序转下一棒）只写 BOARD，组长自己往下派。
 - 同一件事的多行（BLOCK＋DECIDE＋「下一步怎么走」）合成一条，格式「ai.5｜单号｜状态｜结论｜路径」，要裁的另起一行「DECIDE｜…」，同一次发出。
 - 组员回执给组长的规矩不变（tmux-bridge send 直报 ai:0.5 并核送达）。
+
+## 2026-12-10 08:58 MST｜ai.1 会话过长
+- ai.1（Claude）单轮已连续 6h45m（自约 02:10 起把 BE-RETRY、DEPLOY 验收、QUOTES 方案四轮、QUOTES 实现串在同一轮），没卡住，但上下文过长、耗额度大。
+- QUOTES-FAIL-RULE-IMPL-1210 交单（PR #926 CI 已绿，本地 teardown ERROR 查清是否本单引入）后，ai.1 写交接到 cli-queue/handoff/ai1-1210.md，再开新会话；新会话先读该交接和本文件。以后每单交完再接下一单，不在一轮里串单。
