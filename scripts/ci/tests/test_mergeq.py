@@ -968,8 +968,8 @@ def test_stall_failure_and_inode_warning(tmp_path: Path) -> None:
     "base_edit_same_head", "base_edit_round_trip_without_runs",
     "base_edit_back_missing_new_ci", "base_edit_back_missing_new_scan",
     "base_edit_fresh_pair", "base_edit_old_retry", "base_edit_same_second",
-    "base_edit_automatic_latest", "base_edit_timeline_changed", "base_edit_timeline_unavailable",
-    "base_edit_timeline_bad_timestamp", "base_edit_timeline_duplicate", "moved_without_timeline",
+    "base_edit_automatic_latest", "base_edit_base_events_changed", "base_edit_base_events_unavailable",
+    "base_edit_base_events_bad_timestamp", "base_edit_base_events_duplicate", "moved_without_base_events",
 ])
 def test_merge_approval_requires_current_pr_workflows(tmp_path: Path, case: str) -> None:
     require_tools()
@@ -983,7 +983,7 @@ def test_merge_approval_requires_current_pr_workflows(tmp_path: Path, case: str)
     def base_change(seq, second, event="base_ref_changed"):
         return {"id": seq, "event": event, "created_at": stamp(second)}
 
-    timeline = [[]]
+    base_events = [[]]
     away_change = base_change(401, 0)
     back_change = base_change(402, 2)
 
@@ -1048,7 +1048,7 @@ def test_merge_approval_requires_current_pr_workflows(tmp_path: Path, case: str)
     if case in {"base_edit_back_missing_new_ci", "base_edit_back_missing_new_scan",
                 "base_edit_fresh_pair", "base_edit_old_retry", "base_edit_same_second"}:
         # The latest retarget is on the second page and Actions saw no intermediate base.
-        timeline = [[away_change], [back_change]]
+        base_events = [[away_change], [back_change]]
         if case in {"base_edit_back_missing_new_scan", "base_edit_fresh_pair",
                     "base_edit_old_retry", "base_edit_same_second"}:
             ci.update(created_at=stamp(3), run_started_at=stamp(3))
@@ -1059,13 +1059,13 @@ def test_merge_approval_requires_current_pr_workflows(tmp_path: Path, case: str)
         if case == "base_edit_same_second":
             scan.update(created_at=stamp(2), run_started_at=stamp(3))
     if case == "base_edit_automatic_latest":
-        timeline = [[away_change, base_change(402, 2, "automatic_base_change_succeeded")]]
-    if case == "base_edit_timeline_changed":
-        timeline = [[away_change]]
-    if case == "base_edit_timeline_bad_timestamp":
-        timeline = [[dict(back_change, created_at=None)]]
-    if case == "base_edit_timeline_duplicate":
-        timeline = [[away_change], [away_change]]
+        base_events = [[away_change, base_change(402, 2, "automatic_base_change_succeeded")]]
+    if case == "base_edit_base_events_changed":
+        base_events = [[away_change]]
+    if case == "base_edit_base_events_bad_timestamp":
+        base_events = [[dict(back_change, created_at=None)]]
+    if case == "base_edit_base_events_duplicate":
+        base_events = [[away_change], [away_change]]
 
     def jobs(r, label):
         return {"total_count": 1, "jobs": [{
@@ -1131,9 +1131,9 @@ def test_merge_approval_requires_current_pr_workflows(tmp_path: Path, case: str)
     if case == "future_sign":
         comment["createdAt"] = "2099-01-01T00:00:00Z"
     if case in {"moved", "old_scan", "scan_before_move", "move_unlinked", "old_still_running",
-                "ambiguous_move", "moved_without_timeline"}:
-        if case != "moved_without_timeline":
-            timeline = [[base_change(401, 1)]]
+                "ambiguous_move", "moved_without_base_events"}:
+        if case != "moved_without_base_events":
+            base_events = [[base_change(401, 1)]]
         old_link = dict(link, base={"repo": repo, "ref": "old-base"})
         other = dict(ci, id=105, pull_requests=[old_link], created_at=stamp(0),
                      run_started_at=stamp(0), updated_at=stamp(2))
@@ -1152,8 +1152,8 @@ def test_merge_approval_requires_current_pr_workflows(tmp_path: Path, case: str)
             other.update(status="in_progress", conclusion=None)
     ci_jobs = {"total_count": len(checks), "jobs": checks}
     index = {"workflow_runs": runs, "total_count": len(runs) + (case == "short_index")}
-    fixtures = {"pr": pr, "index": index, "101": ci_jobs, "102": range_jobs, "timeline": timeline,
-                "timeline-next": [[away_change, base_change(402, 0)]]}
+    fixtures = {"pr": pr, "index": index, "101": ci_jobs, "102": range_jobs, "base_events": base_events,
+                "base_events-next": [[away_change, base_change(402, 0)]]}
     for name, data in fixtures.items():
         (tmp_path / name).write_text(json.dumps(data))
     gh = tmp_path / "gh"
@@ -1161,13 +1161,13 @@ def test_merge_approval_requires_current_pr_workflows(tmp_path: Path, case: str)
 cd "$FIXTURE" || exit 1
 case "$*" in
   "pr view 12 -R test/example --json "*) cat pr ;;
-  "api --paginate --slurp repos/test/example/issues/12/timeline?per_page=100")
-      if test -f checked-timeline && test "$CASE" = base_edit_timeline_changed; then
-          cat timeline-next
+  "api --paginate --slurp repos/test/example/issues/12/events?per_page=100")
+      if test -f checked-base_events && test "$CASE" = base_edit_base_events_changed; then
+          cat base_events-next
       else
-          touch checked-timeline
-          cat timeline
-          if test "$CASE" = base_edit_timeline_unavailable; then exit 1; fi
+          touch checked-base_events
+          cat base_events
+          if test "$CASE" = base_edit_base_events_unavailable; then exit 1; fi
       fi ;;
   "api repos/test/example/actions/runs?head_sha=$HEAD&per_page=100")
       if test -f checked && test "$CASE" = changed_during_check; then exit 1; fi
@@ -1186,16 +1186,16 @@ esac
         before = run(command, env)
         assert before.returncode == 0 and before.stdout.strip() == HEAD_12, before.stderr
         (tmp_path / "pr").write_text(json.dumps({**pr, "baseRefName": "other"}))
-        (tmp_path / "timeline").write_text(json.dumps([[away_change]]))
+        (tmp_path / "base_events").write_text(json.dumps([[away_change]]))
         away = run(command, env)
         assert away.returncode != 0 and not away.stdout
         (tmp_path / "pr").write_text(json.dumps(pr))
-        (tmp_path / "timeline").write_text(json.dumps([[away_change, back_change]]))
+        (tmp_path / "base_events").write_text(json.dumps([[away_change, back_change]]))
     result = run(command, env)
     if case in {"valid", "old_cancelled", "later_retry", "docs", "moved", "ci_partial_steps",
                 "base_edit_fresh_pair"}:
         assert result.returncode == 0 and result.stdout.strip() == HEAD_12, result.stderr
     else:
         assert result.returncode != 0 and not result.stdout, result
-        if case == "base_edit_timeline_changed":
-            assert "换基时间线变化" in result.stderr
+        if case == "base_edit_base_events_changed":
+            assert "换基事件变化" in result.stderr

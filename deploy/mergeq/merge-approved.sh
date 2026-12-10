@@ -35,23 +35,23 @@ sha=$(printf '%s\n' "$pr" | jq -esr --argjson n "$1" '
   then .headRefOid else error("invalid PR") end
 ' 2>/dev/null) || error '内部错误：PR 数据无效'
 
-# Read the PR timeline independently of Actions, even when the head never moved.
+# Read the PR's Issue Events independently of Actions, even when the head never moved.
 read_base_changes() {
-  gh api --paginate --slurp "repos/$R/issues/$1/timeline?per_page=100" 2>/dev/null |
+  gh api --paginate --slurp "repos/$R/issues/$1/events?per_page=100" 2>/dev/null |
   jq -ecs '
     def positive: type == "number" and . > 0 and floor == .;
     if length == 1 and (.[0] | type == "array" and length > 0 and all(.[]; type == "array"))
-    then .[0] | add else error("invalid timeline pages") end |
+    then .[0] | add else error("invalid issue event pages") end |
     if all(.[]; type == "object" and (.event | type == "string" and length > 0))
     then map(select(.event == "base_ref_changed" or .event == "automatic_base_change_succeeded"))
-    else error("invalid timeline event") end |
+    else error("invalid issue event") end |
     if all(.[]; .id | positive) and length == (map(.id) | unique | length)
     then map({id, at:(.created_at | fromdateiso8601)})
     else error("invalid base change identity") end |
     {count:length, latest:max_by([.at,.id])}
   ' 2>/dev/null
 }
-base_changes=$(read_base_changes "$1") || deny '未批准：无法确认 PR 换基时间线'
+base_changes=$(read_base_changes "$1") || deny '未批准：无法确认 PR 换基事件'
 
 # 当前头的首次工作流时间不足以证明 CI。按路径核必要运行和关联，
 # 使用本次尝试的开始时间识别重新运行，禁止旧绿覆盖新取消/失败。
@@ -199,5 +199,5 @@ check_jobs ci && check_jobs scan || deny '未批准：无法确认当前尝试�
 again=$(required "$1") && [ "$again" = "$evidence" ] || deny '未批准：工作流状态变化或无法复核'
 current=$(read_pr "$1") && [ "$current" = "$pr" ] || deny '未批准：PR 状态变化或无法复核'
 current_base_changes=$(read_base_changes "$1") && [ "$current_base_changes" = "$base_changes" ] ||
-  deny '未批准：PR 换基时间线变化或无法复核'
+  deny '未批准：PR 换基事件变化或无法复核'
 printf '%s\n' "$sha"
