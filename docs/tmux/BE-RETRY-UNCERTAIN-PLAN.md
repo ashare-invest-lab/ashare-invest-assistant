@@ -1,7 +1,7 @@
 # BE-RETRY-UNCERTAIN-1209：结果不明／200 空按码日有界重试（方案）
 
-- 抬头：2026-12-10 03:50 MST（America/Denver）｜执行人：ai.1（Claude）｜来源：tmux 派单 `BE-RETRY-UNCERTAIN-1209`。这是第 3 版：第 2 版按派单 `BE-RETRY-UNCERTAIN-PLAN-REV-1210` 和 ai.3 的反证（阻断项 B1–B4）修订，第 3 版按派单 `BE-RETRY-UNCERTAIN-PLAN-REV2-1210` 和组长的复审（阻断项 B5）修订。
-- 状态：第 3 版于 2026-12-10 02:05 MST 裁定 PASS；**代码已按第 3 版实现**（同一分支，PR #921，draft），待非作者代码评审。第 1–8 节是评审通过的文字，没有改；实现与方案不一致或方案没写到的几处记在第 9 节。
+- 抬头：2026-12-10 05:52 MST（America/Denver）｜执行人：ai.1（Claude）｜来源：tmux 派单 `BE-RETRY-UNCERTAIN-1209`。这是第 3 版：第 2 版按派单 `BE-RETRY-UNCERTAIN-PLAN-REV-1210` 和 ai.3 的反证（阻断项 B1–B4）修订，第 3 版按派单 `BE-RETRY-UNCERTAIN-PLAN-REV2-1210` 和组长的复审（阻断项 B5）修订。
+- 状态：第 3 版于 2026-12-10 02:05 MST 裁定 PASS，**代码已按第 3 版实现**（同一分支，PR #921，draft），实现评审 PASS。2026-12-10 05:30 MST 裁定把登记位改为「父页 id＋代码」（派单 `BE-RETRY-UNCERTAIN-IMPL-FIX-1210`），第 3.2／3.3／3.4／3.6／3.7 节与第 4 节已按裁定同步改写；其余各节是评审通过的文字，没有改。实现与方案不一致或方案没写到的几处记在第 9 节。
 - 基线：`origin/main@9fe4a09e`，行号相对 `src/backend/`。写方案只读了代码；另在本机库跑过只读计数和逐笔核对（`BEGIN READ ONLY`，只出布尔值、计数和时间）。没有写入，没有真调麦蕊。
 
 ## 结论
@@ -78,17 +78,19 @@ B 类不要求后证。理由：本模式一次只处理一个码日，每一笔
 
 | 列 | 约束 | 含义 |
 |---|---|---|
-| `parent_outbox_id` | 主键，引用出箱 id | 登记位：一个父页一行 |
+| `parent_outbox_id` | 主键的一列，引用出箱 id | 父页是哪个出箱行 |
+| `code` | 主键的另一列，非空 | 这个父页下被重试的代码。例行批一个出箱行覆盖当天全部代码，所以登记位是「每个父页的每个码日一行」（2026-12-10 05:30 MST 裁定） |
 | `retry_outbox_id` | 唯一、非空，引用出箱 id | 当前那次重试意图 |
 | `retry_class`、`parent_kind`、`evidence`、`tag`、`registered_at` | 非空 | 审计：类别、父页种类、有无后证、tag、时间 |
 | `re_registrations` | 非空，默认 0 | 过期未发之后重新登记的次数 |
 
-- **登记在一个事务里完成**：取父页 id 上的咨询锁 → 查这个父页的全部重试意图 → 查登记表 → `enqueue` → 写登记行。任何一步失败整体回滚，意图和登记行同生同灭。
-- **唯一登记位**就是主键。即使两个申请绕过了咨询锁，也只有一个能插入，另一个报 `daily_bars_multiday_retry_already_registered`。
-- **权威查询**（锁内）：这个父页的所有重试意图里（出箱行，其运行的账本里 `retry.parent` 等于父页 id），只要有一行不是「终态过期未发」，就拒绝，报 `daily_bars_multiday_retry_already_registered`。
+- **登记在一个事务里完成**：取父页 id 上的咨询锁 → 查这个父页的这个码日的全部重试意图 → 查登记表里这个码日的那一行 → `enqueue` → 写登记行。任何一步失败整体回滚，意图和登记行同生同灭。
+- **唯一登记位**就是主键 `(parent_outbox_id, code)`。即使两个申请绕过了咨询锁，同一个码日也只有一个能插入，另一个报 `daily_bars_multiday_retry_already_registered`；同一父页下别的码日各有各的登记位，互不拒绝。
+- **权威查询**（锁内）：这个父页的这个码日的所有重试意图里（出箱行，其运行的账本里 `retry.parent` 等于父页 id、`retry.code` 等于代码），只要有一行不是「终态过期未发」，就拒绝，报 `daily_bars_multiday_retry_already_registered`。别的码日的意图不进这次查询，也不占这个登记位。
+- **咨询锁按父页**：锁比登记位粗，同一父页的几个码日串行登记，这是有意的；锁后按码日判定占位。
   - 终态过期未发：`status = failed`、`error_code = daily_bars_batch_expired`、`attempted_at` 为空、`reserved` 缺失或为 0、`finished_at` 非空（消费者取件时判过期，`daily_bars_consumer.py:510-511`）。
   - 其它一切 都算占着登记位：排队中、运行中、`halted`、没写 `finished_at`、曾保留额度、曾尝试（含发出后成功或失败）。**刚登记、还没被消费者保留的意图（`reserved` 尚未写入）也在内。**
-  - 登记表与查询必须一致：有登记行却找不到它指向的意图、登记行指向的意图属于别的父页、有意图却没有登记行，都报 `daily_bars_multiday_retry_registry_mismatch`。登记行指向的意图不是终态过期未发，属于上面那条「占着登记位」，报 `…_already_registered`。
+  - 登记表与查询必须一致（都按「父页＋代码」看）：有登记行却找不到它指向的意图、登记行指向的意图属于别的码日或别的父页、有意图却没有登记行，都报 `daily_bars_multiday_retry_registry_mismatch`。登记行指向的意图不是终态过期未发，属于上面那条「占着登记位」，报 `…_already_registered`。
 - 这条查询是**唯一**守卫。`allowance()` 和重复保留检查都不跨意图，第 1 版把它们当兜底是错的，已删。
 - 发送前（`check_page()` 的重试分支）再核一次：本意图就是登记表当前指向的那一个，否则 `daily_bars_unverified_attempt`，不发。
 
@@ -100,11 +102,11 @@ B 类不要求后证。理由：本模式一次只处理一个码日，每一笔
 - 选①不选②：②要改 `allowance()` 的签名或扫描范围，动的是一个「不满足就拒绝」的既有函数；①只加一条判断，并且和 3.3 的「再登记须换 tag 或换日」一致。
 - 附带结果：一个重试 tag 只服务一个码日。拿别的页用过的 tag 来登记，仍按现有规则被 `daily_bars_budget_mismatch` 拒绝。
 
-**权威查询没有索引（注记）**：按 `stats->retry->parent` 找这个父页的重试意图，现在没有索引，会顺序扫描。处理选「以登记表为准＋一致性校验」：登记表是登记位的记录依据（主键自带索引，并发下也只放行一个）；对意图的扫描是同一事务里的一致性校验，结果与登记表不一致就拒绝。登记是人工逐笔的低频操作，顺序扫描可以接受；实现时用 EXPLAIN 记录一次耗时，超过 1 秒再加部分索引，不在本方案里预先加。
+**权威查询没有索引（注记）**：按 `stats->retry->parent` 与 `stats->retry->code` 找这个码日的重试意图，现在没有索引，会顺序扫描。处理选「以登记表为准＋一致性校验」：登记表是登记位的记录依据（主键自带索引，并发下也只放行一个）；对意图的扫描是同一事务里的一致性校验，结果与登记表不一致就拒绝。登记是人工逐笔的低频操作，顺序扫描可以接受；实现时用 EXPLAIN 记录一次耗时，超过 1 秒再加部分索引，不在本方案里预先加。
 
 ### 3.3 重试意图的身份与再登记规则（阻断项 B3）
 
-- **身份**：一次重试意图就是一条出箱行。幂等键按现有规则生成（owner、交易日、窗口、代码、universe、登记日 `d=`、`md=` 作用域、额度上限、tag；`daily_bars_outbox.py:255-260`），账本里带 `retry.parent`。一个父页在同一时刻只有一个「当前意图」，就是登记表指向的那一个。
+- **身份**：一次重试意图就是一条出箱行。幂等键按现有规则生成（owner、交易日、窗口、代码、universe、登记日 `d=`、`md=` 作用域、额度上限、tag；`daily_bars_outbox.py:255-260`），账本里带 `retry.parent` 与 `retry.code`。一个父页的每个码日在同一时刻只有一个「当前意图」，就是登记表指向的那一个。
 - **再登记**：只有当前意图是终态过期未发时才允许，并且**必须换一个 tag，或等到下一个北京日**（二者任一都会让幂等键不同）。做法是新建意图、把登记行改指向新意图、`re_registrations` 加 1；旧的那条过期行不动。不复用旧意图重新武装。
 - 首次登记的 tag 也不得与父页的相同（3.2 的 tag 规则）。
 - 三种再申请的期望：
@@ -117,7 +119,7 @@ B 类不要求后证。理由：本模式一次只处理一个码日，每一笔
 
 ### 3.4 次数与间隔
 
-- **次数：每个父页最多一次发出过的重试**，由 3.2 的查询和登记位保证；重试页不能再当父页。过期未发的不算，因为它没扣额度。这个次数是本方案自定的，没有上游文档可引。
+- **次数：每个父页的每个码日最多一次发出过的重试**（2026-12-10 05:30 MST 裁定），由 3.2 的查询和登记位保证；同一例行批下的多个码日各自计数、各自重试，各用各的 tag。重试页不能再当父页。过期未发的不算，因为它没扣额度。这个次数是本方案自定的，没有上游文档可引。
 - **间隔下限：父页完成 60 秒之后。** 不到就拒绝（`daily_bars_multiday_retry_too_early`）。60 秒的出处是本系统现有的等待值：消费者收到响应后等 60 秒再续（`daily_bars_consumer.py:1004`），结果不明之后给许可的暂停也不短于 60 秒。上游一次在途请求多久落定，**未验证**。
 - **间隔上限：不设。** 只有一次，何时发由批准的时点决定；意图只在登记当日有效（消费者要求同日，否则 `daily_bars_batch_expired`，`daily_bars_consumer.py:725-727`），盘中与北京 17:00–17:45 照旧延后。要上限请裁定一个值。
 
@@ -126,7 +128,7 @@ B 类不要求后证。理由：本模式一次只处理一个码日，每一笔
 `check_page()` 现在的顺序是：键与作用域检查 → `allowance()` → 逐日 `protected()` → 503 分支（`daily_bars_multiday.py:516-542`）。重试分支插在 `allowance()` 之前，整体变成：
 
 1. 现有的键与作用域检查（`:516-521`），不动。
-2. **重试分支的核对**：按意图自己的账本重建批次（作用域前缀 `retry-`）；从账本里的 `retry.parent` 重新取父页，重跑 3.1 的全部证明；登记表里这个父页的当前意图就是本意图；本意图的 tag 不等于父页的 tag。任何一步不过都不发：一般报 `daily_bars_unverified_attempt`，tag 相同报 `daily_bars_multiday_retry_tag_conflicts_parent`。
+2. **重试分支的核对**：按意图自己的账本重建批次（作用域前缀 `retry-`）；从账本里的 `retry.parent` 与 `retry.code` 重新取父页，重跑 3.1 的全部证明；登记表里这个码日的当前意图就是本意图；本意图的 tag 不等于父页的 tag。任何一步不过都不发：一般报 `daily_bars_unverified_attempt`，tag 相同报 `daily_bars_multiday_retry_tag_conflicts_parent`。
 3. **`allowance(conn, batch, scope, binding)`**，位置不变（`:522-524`）。三个参数都是**本意图自己的**：tag 和作用域取本意图的账本，binding 取 `(owner, licence, item.receipt_id, item.receipt_digest)`（`:522`）。第 2 步已保证 tag 与父页不同，所以父页行不在这次扫描里，父页的回执与本次不同这件事到不了 `allowance()`；tag 下的行只有这个码日自己的重试意图。
 4. `protected()`（`:525-537`）：A 类传 `exempt_uncertain`，B 类传 `exempt_settled`；结果里不能有这个代码（没有别的已尝试页覆盖）。
 5. `guard_previous()` 放过父页（`daily_bars_multiday.py:546-566`；消费者 `:764-767`），其余检查照旧。
@@ -138,16 +140,16 @@ B 类不要求后证。理由：本模式一次只处理一个码日，每一笔
 1. 旧页不会重发：已尝试的 multiday 页再被取到只判 `daily_bars_uncertain_attempt_no_retry` 并落 HALT（`daily_bars_consumer.py:497-501`）。
 2. 默认路径没动：`prior_attempts()` 新增的参数默认不传，另外两个调用方（例行缺口自动补 `daily_bars_gapfill.py:232`、恢复批准 `daily_bars_consumer.py:575`）行为不变。
 3. 一条意图最多发一次：单页意图、`max_calls=1`，tag 账本按 `reserved` 计数；同一意图里重复保留会被 `daily_bars_duplicate_reservation` 挡（只在这一条意图内有效）。
-4. 跨意图靠登记位：一个父页在同一时刻只有一条当前意图，一生最多一条发出过（3.2）。两个不同 tag 或不同日期的申请，在第一笔发出之前和之后都被拒绝。
+4. 跨意图靠登记位：一个父页的每个码日在同一时刻只有一条当前意图，一生最多一条发出过（3.2）。同一码日的两个申请（不同 tag 或不同日期），在第一笔发出之前和之后都被拒绝。
 5. 旧页那一笔继续算数：父页的 `reserved=1` 留在它自己的 tag 账上，豁免只在读取时发生，不写回库里。
 6. 最坏情况：结果不明那一笔其实已被上游计费，再加这一笔，同一码日最多 2 笔，审计里写明。
 7. 103、429、503 不在此列：`daily_bars_ip_limited`（429／103）明确不合格；503 走已有的 `--recheck-settled-503`。
-8. 并发：同一父页的两个申请被咨询锁串行；锁被绕过时主键只放行一个。
+8. 并发：同一父页的申请被咨询锁串行（锁按父页）；锁被绕过时，同一个码日只有主键放行的一个。
 
 ### 3.7 审计记录
 
 - 登记表的一行（3.2）记父页、当前意图、类别、有无后证、tag、登记时间和重新登记次数。
-- 新意图的 `pipeline_runs.stats` 多一块 `retry`：`{parent, class, parent_kind, evidence, registered_at}`。只写在新行上。
+- 新意图的 `pipeline_runs.stats` 多一块 `retry`：`{parent, code, class, parent_kind, evidence, registered_at}`。只写在新行上。
 - CLI 预览与登记都打印 `retry_class=… retry_evidence=…`。
 - 回读 SQL 见文末：按类别列出登记行与当前意图的终态和账本，只出计数。
 
@@ -180,13 +182,13 @@ B 类不要求后证。理由：本模式一次只处理一个码日，每一笔
 - **A　A 类走通。** 造一页结果不明（同 `test_exact_network_unknown_leaves_other_pages_consumable`），记下父页整行。然后：
   1. 默认模式再排同一码日：0 页，报 `daily_bars_prior_reservation`。
   2. 不到 60 秒：`…_retry_too_early`，0 登记。
-  3. 60 秒后预览 `missing=1 estimated_pages=1 retry_class=uncertain_network_result`；apply 后意图 1 条、登记行 1 条，`stats.retry.parent` 等于父页 id。
+  3. 60 秒后预览 `missing=1 estimated_pages=1 retry_class=uncertain_network_result`；apply 后意图 1 条、登记行 1 条，`stats.retry.parent` 等于父页 id、`stats.retry.code` 等于代码。
   4. **换一张回执再登记**（当前重试 grant 的回执与父页不同）：仍通过，因为 binding 取自父页行。
   5. 消费者发送：恰 1 条新流水，旧流水仍是原来那 1 条；日线落库；码日不再缺。
   6. 父页整行与重试前逐字节相同。
   7. 发送之后再申请（同 tag、换 tag、隔日）：都是 `…_retry_already_registered`，0 新建。
   8. 重试页自己也结果不明：以它为父页，报 `…_retry_is_retry`。
-- **B　B 类走通。** 例行批父页：登记后 `check_page()` 通过并发送一次（走 `exempt_settled`），审计里 `evidence=none`。B2 形状用夹具造一页，同此。
+- **B　B 类走通。** 例行批父页：登记后 `check_page()` 通过并发送一次（走 `exempt_settled`），审计里 `evidence=none`。B2 形状用夹具造一页，同此。同一例行批下的两个码日：各自登记（登记行 2 条，各带自己的代码与意图），各自发送一次，同码日再申请（同 tag、换 tag、隔日）仍报 `…_already_registered`；一个码日的登记位坏了不影响另一个码日；两个码日同时登记都成功；登记位与意图的不一致仍按码日判定。
 - **C　登记守卫。**
   1. 第一笔登记之后、任何发送之前，用另一个 tag（再用另一个北京日）申请：`…_retry_already_registered`，意图仍 1 条，登记行不变。
   2. 第一笔已发出但缺口仍在（又返回空，或又结果不明）：第二笔仍被拒。
@@ -243,7 +245,7 @@ B 类不要求后证。理由：本模式一次只处理一个码日，每一笔
 - 不读密钥／私有样本／股东代码；本文、测试与报告不含真实证券代码、价格、持仓、金额、口令、令牌、user_id、licence_id。
 - 推 `ds/` 分支、开 draft PR、不自合。
 
-## 9. 实现记录（2026-12-10，按第 3 版实现后补；不改上面各节的机制）
+## 9. 实现记录（2026-12-10，按第 3 版实现后补；05:30 裁定后第 3.2／3.3／3.4／3.6／3.7 节与第 4 节已按裁定改写，其余机制不变）
 
 | 处 | 方案怎么写 | 实际 | 处理 |
 |---|---|---|---|
@@ -254,7 +256,7 @@ B 类不要求后证。理由：本模式一次只处理一个码日，每一笔
 | 同 tag、同北京日的再申请（3.3） | `enqueue` 返回 0，报 `…_intent_exists` | 预览不经过 `enqueue` | 守卫之后显式判一次，预览与 apply 报同一个标识；`enqueue` 返回 0 时登记行找不到新意图，报 `…_registry_mismatch` |
 | 证明不过的先后（3.1） | 没写 | 「已发出过一次」与「另有已尝试页覆盖」同时成立时，先报哪一个 | 先查登记位（`…_already_registered`），再查覆盖（`…_other_attempt_covers`） |
 | 发送前的 tag 规则（3.5） | 再核一次，相同报 `…_retry_tag_conflicts_parent` | `check_page()` 里按此实现；经消费者发送时，同 tag 的意图会更早被该 tag 的额度预检拒绝（父页那一笔记在这个 tag 上），标识是 `daily_bars_call_cap_reached` | 两处都保留，都不发 |
-| **B1 同一批次的多个码日（3.2）** | 登记位是父页出箱行，一个父页一行 | 例行批一个出箱行覆盖当天全部代码：第 2 节的 B1-1、B1-2 是同一行（完成时刻相同） | **按方案实现：同一例行批只能重试其中一个码日**，第二个报 `…_already_registered`（用例 `test_retry_slot_of_a_routine_batch_is_one_for_the_whole_batch`）。要让每个码日各占一个登记位，需把登记位改成「父页 id＋代码」，这是对已评审机制的改动，待裁定 |
+| **B1 同一批次的多个码日（3.2）** | 第 3 版写的是「父页出箱行，一个父页一行」 | 例行批一个出箱行覆盖当天全部代码：第 2 节的 B1-1、B1-2 是同一行（完成时刻相同），按第 3 版只能重试其中一个 | 2026-12-10 05:30 MST 裁定改为**复合主键（父页 id＋代码）**，已实现（派单 `BE-RETRY-UNCERTAIN-IMPL-FIX-1210`）：同一例行批的多个码日各自登记、各自重试；同父页同码日重复登记仍报 `…_already_registered`；咨询锁保留父页粒度；迁移仍是 `0059`（未合入，直接改，没有加 `0060`）。用例见第 4 节 B |
 
 另：登记表两个外键都是 `ON DELETE CASCADE`——删除用户的出箱行（`delete_user_data`）时登记随之删除，不会被登记行挡住（用例 `test_registration_does_not_block_deleting_the_owners_outbox_rows`）。权威查询没有索引（3.2 的注记），测试库上的耗时记在结果文件里，生产规模未测。
 

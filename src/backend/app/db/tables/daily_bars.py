@@ -117,9 +117,10 @@ halt_relatch_audit = Table(
 )
 
 
-#: BE-RETRY-UNCERTAIN-1209（方案 3.2）：每个父页一个登记位，是「一个父页至多一次发出过的重试」的
-#: 唯一依据。父页与当前重试意图都是出箱行；出箱行被删时登记随之删除（父页行没了，这个父页就再也
-#: 证明不了）。主键由登记方给出，不带服务端默认值。
+#: BE-RETRY-UNCERTAIN-1209（方案 3.2；2026-12-10 05:30 MST 裁定改复合键）：登记位是「父页出箱行＋
+#: 代码」，每个父页的每个码日一行，是「一个码日至多一次发出过的重试」的唯一依据。例行批一个出箱行
+#: 覆盖当天全部代码，所以键里必须有代码。父页与当前重试意图都是出箱行；出箱行被删时登记随之
+#: 删除（父页行没了，这个码日就再也证明不了）。主键由登记方给出，不带服务端默认值。
 retry_registry = Table(
     "daily_bars_retry_registry",
     metadata,
@@ -128,6 +129,7 @@ retry_registry = Table(
         ForeignKey("app.daily_bars_outbox.id", ondelete="CASCADE"),
         primary_key=True,
     ),
+    txt("code", nullable=False, primary_key=True),
     Column(
         "retry_outbox_id", UUID(as_uuid=True),
         ForeignKey("app.daily_bars_outbox.id", ondelete="CASCADE"), nullable=False,

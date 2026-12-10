@@ -215,7 +215,7 @@
     },
     {
       "migration_file": "0059_daily_bars_retry_registry.py",
-      "sha256_checksum": "41dd1a49f172fa23d02947affd997c008d3c49f489f4a7026a34b12f5b25ceda"
+      "sha256_checksum": "b7b8f99d5999d6c575dc0eddc6af1733310396a8fdb5ebde41e4057f10689f41"
     }
   ]
 }

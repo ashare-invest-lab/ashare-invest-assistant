@@ -384,8 +384,8 @@ def test_retry_of_settled_routine_batch_sends_once_through_the_settled_exemption
         "settled_empty", "routine_batch", proof, "RETRY")
     assert (slot["re_registrations"], slot["registered_at"]) == (0, NOW)
     assert ledger["retry"] == {
-        "parent": str(parent), "class": "settled_empty", "parent_kind": "routine_batch",
-        "evidence": proof, "registered_at": NOW.isoformat(),
+        "parent": str(parent), "code": code, "class": "settled_empty",
+        "parent_kind": "routine_batch", "evidence": proof, "registered_at": NOW.isoformat(),
     }
     assert not w.calls
     # B: check_page() passes through the settled exemption and the one call goes out.
@@ -398,15 +398,137 @@ def test_retry_of_settled_routine_batch_sends_once_through_the_settled_exemption
     assert len(registry(w)) == 1
 
 
-def test_retry_slot_of_a_routine_batch_is_one_for_the_whole_batch(evidence):  # noqa: F811
-    """The slot is the parent's outbox row (plan 3.2), so a routine batch holds exactly one."""
+def intents(w):
+    """Every retry intent with its outbox state and the code-day it was registered for."""
+    with w.engine.connect() as conn:
+        return conn.execute(
+            select(outbox.c.id, outbox.c.status, outbox.c.error_code, outbox.c.attempted_at,
+                   pipeline_runs.c.stats)
+            .join_from(outbox, pipeline_runs)
+            .where(pipeline_runs.c.stats.has_key("retry"))
+            .order_by(outbox.c.created_at)
+        ).mappings().all()
+
+
+def history_wires(w):
+    with w.engine.connect() as conn:
+        return conn.execute(select(requests.c.dedup_key, requests.c.status, requests.c.http_status)
+                            .where(requests.c.dataset == "daily_bars",
+                                   requests.c.endpoint_key == "daily_bars.history")).all()
+
+
+# The next Beijing day, inside the grant's validity.
+MORROW = NOW.replace(hour=8, minute=5) + timedelta(days=1)
+
+
+def test_each_code_of_one_routine_batch_gets_its_own_retry(evidence):  # noqa: F811
+    """Two code-days of one routine batch hold one slot each (plan 3.2, ruling of 05:30 MST)."""
     w = evidence
-    assert retry(w, tag="RETRY", code=CODES[0], apply=True).enqueued == 1
-    assert tick(w) == 1 and tick(w) == 0
+    first, second = CODES[0], CODES[1]
+    with w.engine.connect() as conn:
+        parent = conn.scalar(select(outbox.c.id).where(outbox.c.batch_kind == "daily"))
+    before = whole_rows(w, parent)
+    assert retry(w, tag="RETRY-A", code=first, apply=True).enqueued == 1
+    # The other code-day of the same parent has a slot of its own.
+    assert retry(w, tag="RETRY-B", code=second, apply=True).enqueued == 1
+    slots = {row["code"]: dict(row) for row in registry(w)}
+    assert sorted(slots) == sorted([first, second])
+    assert {row["parent_outbox_id"] for row in slots.values()} == {parent}
+    assert len({row["retry_outbox_id"] for row in slots.values()}) == 2
+    assert {row["tag"] for row in slots.values()} == {"RETRY-A", "RETRY-B"}
+    registered = {row["stats"]["retry"]["code"]: dict(row) for row in intents(w)}
+    assert set(registered) == {first, second}
+    for code, row in registered.items():
+        assert row["status"] == "pending" and row["attempted_at"] is None
+        assert slots[code]["retry_outbox_id"] == row["id"]
+        assert (row["stats"]["retry"]["parent"], row["stats"]["retry"]["parent_kind"]) == (
+            str(parent), "routine_batch")
+        assert row["stats"]["codes_filter"] == [code]
+    # Idempotent: a code-day that holds a slot does not get a second intent.
+    for tag, code in (("RETRY-A2", first), ("RETRY-B2", second), ("RETRY-A", first)):
+        with pytest.raises(DailyBarsPlanError,
+                           match="^daily_bars_multiday_retry_already_registered$"):
+            retry(w, tag=tag, code=code, apply=True)
+    assert {row["code"]: dict(row) for row in registry(w)} == slots
+    assert len(intents(w)) == 2
+    # Each is sent exactly once; the parent's rows are what they were.
+    assert not w.calls
+    assert tick(w) == 1 and tick(w) == 1 and tick(w) == 0
+    assert len(w.calls) == 2
+    assert saved(w) == {(first, DAY), (second, DAY)}
+    assert whole_rows(w, parent) == before
+    wires = history_wires(w)
+    for row in registered.values():
+        own = [wire for wire in wires if wire[0].startswith(f"transport:{row['id']}:")]
+        assert [(wire[1], wire[2]) for wire in own] == [("done", 200)]
+    # After the send there is no second retry for either code-day, whatever the tag or the day.
+    for tag, code, now in (("RETRY-A", first, NOW), ("RETRY-C", first, NOW),
+                           ("RETRY-B", second, MORROW), ("RETRY-C", second, MORROW)):
+        with pytest.raises(DailyBarsPlanError,
+                           match="^daily_bars_multiday_retry_already_registered$"):
+            retry(w, tag=tag, code=code, now=now, apply=True)
+    assert {row["code"]: dict(row) for row in registry(w)} == slots
+    assert sorted(row["status"] for row in intents(w)) == ["done", "done"]
+    # A code the parent never asked for is not a code-day of this parent.
+    with pytest.raises(DailyBarsPlanError, match="^daily_bars_multiday_retry_parent_unverified$"):
+        retry(w, tag="RETRY-X", code=CODES[2], apply=True)
+    assert len(registry(w)) == 2 and len(intents(w)) == 2
+
+
+def test_two_codes_of_one_batch_register_at_the_same_time(evidence):  # noqa: F811
+    """The lock is per parent, coarser than the slot: both code-days still get theirs."""
+    w = evidence
+
+    def register(tag, code):
+        with w.engine.begin() as conn:
+            return schedule(conn, owner=OWNER, codes=[code], start=DAY, end=DAY,
+                            batch=MultidayBatch(tag, 1, 1, retry_failed_page=True), now=NOW,
+                            apply=True, grant_reader=lambda _: w.grant).enqueued
+
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(register, "RETRY-A", CODES[0])
+        second = pool.submit(register, "RETRY-B", CODES[1])
+        assert first.result() == 1 and second.result() == 1
+    assert sorted(row["code"] for row in registry(w)) == sorted(CODES[:2])
+    assert len({row["retry_outbox_id"] for row in registry(w)}) == 2
+    assert {row["stats"]["retry"]["code"] for row in intents(w)} == set(CODES[:2])
+
+
+def test_a_broken_slot_of_one_code_leaves_the_other_code_of_the_batch_alone(evidence):  # noqa: F811
+    from app.db.tables.daily_bars import retry_registry as table
+
+    w = evidence
+    first, second = CODES[0], CODES[1]
+    assert retry(w, tag="RETRY-A", code=first, apply=True).enqueued == 1
+    assert retry(w, tag="RETRY-B", code=second, apply=True).enqueued == 1
+    by_code = {row["stats"]["retry"]["code"]: row["id"] for row in intents(w)}
+    first_intent, second_intent = by_code[first], by_code[second]
+    with w.engine.begin() as conn:
+        conn.execute(delete(table).where(table.c.retry_outbox_id == second_intent))
+    # An intent without its slot: refused at registration and not sent.
+    with pytest.raises(DailyBarsPlanError, match="^daily_bars_multiday_retry_registry_mismatch$"):
+        retry(w, tag="RETRY-B2", code=second, apply=True)
+    for _ in range(4):
+        tick(w)
+    by_id = {row["id"]: row for row in intents(w)}
+    assert (by_id[first_intent]["status"], by_id[first_intent]["error_code"]) == ("done", None)
+    assert (by_id[second_intent]["status"], by_id[second_intent]["error_code"]) == (
+        "failed", "daily_bars_unverified_attempt")
+    assert len(w.calls) == 1 and saved(w) == {(first, DAY)}
+    # The first code-day's slot is untouched by the other one's damage.
+    assert registry(w)[0]["code"] == first
     with pytest.raises(DailyBarsPlanError, match="^daily_bars_multiday_retry_already_registered$"):
-        retry(w, tag="RETRY-B", code=CODES[1], apply=True)
-    assert len(registry(w)) == 1
-    assert saved(w) == {(CODES[0], DAY)}
+        retry(w, tag="RETRY-A2", code=first, now=MORROW, apply=True)
+    assert len(intents(w)) == 2
+
+
+def test_one_retry_tag_still_serves_one_code_day(evidence):  # noqa: F811
+    w = evidence
+    assert retry(w, tag="SHARED", code=CODES[0], apply=True).enqueued == 1
+    # The tag's budget and scope belong to the first code-day (existing rule of allowance()).
+    with pytest.raises(DailyBarsPlanError, match="^daily_bars_budget_mismatch$"):
+        retry(w, tag="SHARED", code=CODES[1], apply=True)
+    assert len(registry(w)) == 1 and len(intents(w)) == 1
 
 
 @pytest.mark.parametrize("change", ["wire_status", "wire_licence", "unsettled"])

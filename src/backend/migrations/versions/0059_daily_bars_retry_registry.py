@@ -1,4 +1,4 @@
-"""BE-RETRY-UNCERTAIN-1209（方案 3.2）：每个父页一个重试登记位。只加表，不动旧表。"""
+"""BE-RETRY-UNCERTAIN-1209（方案 3.2）：重试登记位，父页出箱行＋代码一行。只加表，不动旧表。"""
 
 import sqlalchemy as sa
 from alembic import op
@@ -18,6 +18,7 @@ def upgrade() -> None:
     op.create_table(
         TABLE,
         sa.Column("parent_outbox_id", postgresql.UUID(), nullable=False),
+        sa.Column("code", sa.Text(), nullable=False),
         sa.Column("retry_outbox_id", postgresql.UUID(), nullable=False),
         sa.Column("retry_class", sa.Text(), nullable=False),
         sa.Column("parent_kind", sa.Text(), nullable=False),
@@ -27,7 +28,9 @@ def upgrade() -> None:
         sa.Column(
             "re_registrations", sa.Integer(), server_default=sa.text("0"), nullable=False
         ),
-        sa.PrimaryKeyConstraint("parent_outbox_id", name=op.f("pk_daily_bars_retry_registry")),
+        sa.PrimaryKeyConstraint(
+            "parent_outbox_id", "code", name=op.f("pk_daily_bars_retry_registry")
+        ),
         sa.ForeignKeyConstraint(
             ["parent_outbox_id"], [OUTBOX_ID], ondelete="CASCADE",
             name=op.f("fk_daily_bars_retry_registry_parent_outbox_id_daily_bars_outbox"),

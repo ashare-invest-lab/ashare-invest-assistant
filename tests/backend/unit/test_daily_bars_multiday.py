@@ -1101,7 +1101,7 @@ def test_retry_of_unknown_result_page_is_registered_once_and_sent_once(
     intent, = intents(w)
     assert intent["status"] == "pending" and intent["attempted_at"] is None
     assert intent["stats"]["retry"] == {
-        "parent": str(parent), "class": "uncertain_network_result",
+        "parent": str(parent), "code": code, "class": "uncertain_network_result",
         "parent_kind": "multiday_page", "evidence": "none", "registered_at": later.isoformat(),
     }
     assert intent["stats"]["multiday"].startswith("retry-")
@@ -1261,7 +1261,9 @@ def test_retry_slot_is_taken_by_exactly_one_of_two_concurrent_registrations(mark
     assert len(ledger(w)) == 2
 
 
-@pytest.mark.parametrize("broken", ["points_elsewhere", "missing", "ledger_names_another_parent"])
+@pytest.mark.parametrize("broken", [
+    "points_elsewhere", "missing", "ledger_names_another_parent", "ledger_names_another_code",
+])
 def test_retry_refuses_when_the_slot_and_the_intents_disagree(market, monkeypatch, broken):
     from app.db.tables.daily_bars import retry_registry as table
 
@@ -1274,10 +1276,13 @@ def test_retry_refuses_when_the_slot_and_the_intents_disagree(market, monkeypatc
             conn.execute(update(table).values(retry_outbox_id=registry(w)[0]["parent_outbox_id"]))
         elif broken == "missing":
             conn.execute(delete(table))
-        else:
+        elif broken == "ledger_names_another_parent":
             conn.execute(update(pipeline_runs).where(pipeline_runs.c.stats.has_key("retry")).values(
                 stats=pipeline_runs.c.stats.concat(
                     {"retry": {"parent": str(uuid.uuid4()), "class": "settled_empty"}})))
+        else:
+            conn.execute(update(pipeline_runs).where(pipeline_runs.c.stats.has_key("retry")).values(
+                stats=pipeline_runs.c.stats.concat({"retry": {"code": CODES[4]}})))
     # C4: a slot that names another row, or an intent without a slot.
     refuse(w, "retry_registry_mismatch", tag="RETRY-2", now=later, apply=True)
     assert len(intents(w)) == 1
@@ -1541,7 +1546,9 @@ def test_retry_readback_sql_counts_what_the_tests_assert(market, monkeypatch, re
         explain = conn.execute(text(
             "EXPLAIN (ANALYZE, FORMAT JSON) SELECT o.id FROM app.daily_bars_outbox o "
             "JOIN app.pipeline_runs r ON r.id = o.pipeline_run_id "
-            "WHERE (r.stats->'retry'->>'parent') = :parent"), {"parent": str(parent)}).scalar()
+            "WHERE (r.stats->'retry'->>'parent') = :parent "
+            "AND (r.stats->'retry'->>'code') = :code"),
+            {"parent": str(parent), "code": CODES[0]}).scalar()
         indexed = conn.scalar(text(
             "SELECT count(*) FROM pg_indexes WHERE tablename IN ('daily_bars_outbox', "
             "'pipeline_runs') AND indexdef LIKE '%retry%'"))
@@ -1695,7 +1702,8 @@ def test_retry_slot_survives_a_bypassed_advisory_lock(market, monkeypatch):
                        window_trading_days=1, codes=CODES[:1],
                        call_cap={"tag": tag, "max_calls": 1}, now=when,
                        multiday=f"{scope}:{session_digest((DAYS[0],))}:{DAYS[0]}",
-                       grant_reader=lambda _: w.grant, retry={"parent": str(parent)}) == 1
+                       grant_reader=lambda _: w.grant,
+                       retry={"parent": str(parent), "code": CODES[0]}) == 1
 
     def register(conn, tag, when):
         multi._retry_register(conn, parent=proven, owner=OWNER, tag=tag, now=when)
@@ -1764,4 +1772,6 @@ def test_enqueue_refuses_a_retry_record_that_is_not_one_code_one_day_one_call(ma
                     {"call_cap": {"tag": "RETRY", "max_calls": 2}}):
         with pytest.raises(ValueError, match="a retry needs one code, one day"):
             put(retry=record, **changes)
+    with pytest.raises(ValueError, match="a retry record must name the code of its batch"):
+        put(retry={"parent": str(uuid.uuid4()), "code": CODES[1]})
     assert not ledger(w)

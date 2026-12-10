@@ -628,10 +628,14 @@ def retry_parent(
     raise DailyBarsPlanError("daily_bars_multiday_retry_parent_unverified")
 
 
-def _retry_intents(conn: Connection, parent: uuid.UUID) -> list[RowMapping]:
-    """Every outbox row whose ledger names this parent (plan 3.2). No index yet (plan note)."""
+def _retry_intents(conn: Connection, parent: uuid.UUID, code: str) -> list[RowMapping]:
+    """Every outbox row whose ledger names this code-day of this parent (plan 3.2).
+
+    No index on the audit block yet (plan note); registration is a rare, manual step.
+    """
+    audit = pipeline_runs.c.stats["retry"]
     return list(conn.execute(
-        ITEMS.where(pipeline_runs.c.stats["retry"]["parent"].astext == str(parent))
+        ITEMS.where(audit["parent"].astext == str(parent), audit["code"].astext == code)
     ).mappings().all())
 
 
@@ -645,21 +649,25 @@ def _expired_unsent(row: RowMapping) -> bool:
     )
 
 
-def _registry_row(conn: Connection, parent: uuid.UUID) -> RowMapping | None:
+def _registry_row(conn: Connection, parent: uuid.UUID, code: str) -> RowMapping | None:
+    """The registry slot of one code-day: a routine batch holds one per code."""
     return conn.execute(
-        select(retry_registry).where(retry_registry.c.parent_outbox_id == parent)
+        select(retry_registry).where(
+            retry_registry.c.parent_outbox_id == parent, retry_registry.c.code == code,
+        )
     ).mappings().first()
 
 
-def _retry_guard(conn: Connection, parent: uuid.UUID) -> list[RowMapping]:
+def _retry_guard(conn: Connection, parent: uuid.UUID, code: str) -> list[RowMapping]:
     """The one registration guard, run under the parent's advisory lock (plan 3.2).
 
-    The registry slot and the parent's intents must agree, and every intent must be a
-    terminal expired-unsent one; anything else is still holding the slot. Returns the
-    parent's intents (all expired and unsent when this returns).
+    The registry slot of this code-day and its intents must agree, and every intent must
+    be a terminal expired-unsent one; anything else is still holding the slot. Another
+    code-day of the same parent has a slot of its own and is not looked at. Returns the
+    intents (all expired and unsent when this returns).
     """
-    current = _registry_row(conn, parent)
-    intents = _retry_intents(conn, parent)
+    current = _registry_row(conn, parent, code)
+    intents = _retry_intents(conn, parent, code)
     ids = {row["id"] for row in intents}
     if (current is None) != (not ids):
         raise DailyBarsPlanError("daily_bars_multiday_retry_registry_mismatch")
@@ -674,12 +682,13 @@ def _retry_guard(conn: Connection, parent: uuid.UUID) -> list[RowMapping]:
 def _retry_register(
     conn: Connection, *, parent: RetryParent, owner: uuid.UUID, tag: str, now: dt.datetime,
 ) -> None:
-    """Point the parent's slot at the intent enqueued in this same transaction (plan 3.2, 3.3)."""
+    """Point the code-day's slot at the intent enqueued in this transaction (plan 3.2, 3.3)."""
     stats = pipeline_runs.c.stats
     intents = conn.execute(
         select(outbox.c.id).join_from(outbox, pipeline_runs).where(
             outbox.c.user_id == owner, outbox.c.trade_date == parent.day,
             outbox.c.created_at == now, stats["retry"]["parent"].astext == str(parent.outbox_id),
+            stats["retry"]["code"].astext == parent.code,
         )
     ).scalars().all()
     if len(intents) != 1:
@@ -690,13 +699,14 @@ def _retry_register(
         "registered_at": now,
     }
     try:
+        slot = (retry_registry.c.parent_outbox_id == parent.outbox_id)
         moved = conn.execute(retry_registry.update().where(
-            retry_registry.c.parent_outbox_id == parent.outbox_id,
+            slot, retry_registry.c.code == parent.code,
         ).values(re_registrations=retry_registry.c.re_registrations + 1, **values)).rowcount
         if moved:
             return
         conn.execute(insert(retry_registry).values(
-            parent_outbox_id=parent.outbox_id, re_registrations=0, **values))
+            parent_outbox_id=parent.outbox_id, code=parent.code, re_registrations=0, **values))
     except IntegrityError:
         # A second applicant that got past the advisory lock: the primary key lets one in.
         raise DailyBarsPlanError("daily_bars_multiday_retry_already_registered") from None
@@ -801,12 +811,14 @@ def _retry_prepare(
         raise DailyBarsPlanError("daily_bars_multiday_retry_tag_conflicts_parent")
     if now < parent.finished_at + RETRY_DELAY:
         raise DailyBarsPlanError("daily_bars_multiday_retry_too_early")
+    # The lock keeps the parent's granularity: coarser than the slot and still correct,
+    # because what occupies a slot is judged per code-day below.
     conn.execute(
         text("SELECT pg_advisory_xact_lock(hashtext('multiday-retry'),hashtext(:parent))"),
         {"parent": str(parent.outbox_id)},
     )
     # The slot comes before the coverage read: once a retry was sent, that is what refuses.
-    intents = _retry_guard(conn, parent.outbox_id)
+    intents = _retry_guard(conn, parent.outbox_id, parent.code)
     today = now.astimezone(BEIJING).date()
     for row in intents:
         cap = row["stats"].get("call_cap")
@@ -821,7 +833,8 @@ def _retry_prepare(
     if code in covered:
         raise DailyBarsPlanError("daily_bars_multiday_retry_other_attempt_covers")
     return parent, {
-        "parent": str(parent.outbox_id), "class": parent.retry_class,
+        "parent": str(parent.outbox_id), "code": parent.code,
+        "class": parent.retry_class,
         "parent_kind": parent.parent_kind, "evidence": parent.evidence,
         "registered_at": now.isoformat(),
     }
@@ -835,20 +848,23 @@ def _retry_send_check(
 
     record = item["stats"].get("retry")
     named = record.get("parent") if isinstance(record, dict) else None
+    named_code = record.get("code") if isinstance(record, dict) else None
     cap = parse_call_cap(item["stats"]["call_cap"])
     try:
         parent = retry_parent(
             conn, owner=item["user_id"], licence=item["source_licence_id"], code=code,
             day=day, now=now,
         )
-        if not isinstance(named, str) or parent.outbox_id != uuid.UUID(named):
+        if (not isinstance(named, str) or parent.outbox_id != uuid.UUID(named)
+                or named_code != code):
             raise DailyBarsPlanError("daily_bars_unverified_attempt")
     except (DailyBarsPlanError, ValueError):
-        # A parent that no longer proves, a ledger without a parent, an unparsable id.
+        # A parent that no longer proves, a ledger without a parent or with another
+        # code, an unparsable id.
         raise DailyBarsPlanError("daily_bars_unverified_attempt") from None
     if parent.tag == cap["tag"]:
         raise DailyBarsPlanError("daily_bars_multiday_retry_tag_conflicts_parent")
-    current = _registry_row(conn, parent.outbox_id)
+    current = _registry_row(conn, parent.outbox_id, code)
     if current is None or current["retry_outbox_id"] != item["id"]:
         raise DailyBarsPlanError("daily_bars_unverified_attempt")
     return parent

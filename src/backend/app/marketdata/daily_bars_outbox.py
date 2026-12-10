@@ -225,6 +225,9 @@ def _enqueue(
         or call_cap["max_calls"] != 1
     ):
         raise ValueError("a retry needs one code, one day and a single-call backfill batch")
+    if retry is not None and (codes is None or retry.get("code") != codes[0]):
+        # The registry slot is (parent, code): the record must name the code it retries.
+        raise ValueError("a retry record must name the code of its batch")
     ingest.validate_backfill_universe(
         universe, batch_kind, codes,
         capped_list=call_cap is not None, window_trading_days=window_trading_days,
