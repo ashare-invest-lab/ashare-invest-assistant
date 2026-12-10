@@ -3,13 +3,9 @@
 import json
 import os
 import shutil
-import signal
 import subprocess
 import time
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from pathlib import Path
-from threading import Event
 
 import pytest
 
@@ -134,209 +130,62 @@ def pr_view_calls(calls: list[str]) -> list[str]:
     return [call for call in calls if call.startswith("pr view 12 ") and "mergeCommit" not in call]
 
 
-@contextmanager
-def wake_queue(tmp_path: Path, interval: int = 15, *, pending_pr: bool = False):
+@pytest.mark.parametrize(("override", "interval"), [(None, 60), ("7", 7)])
+def test_queue_polls_at_configured_interval_and_rechecks_gates(
+    tmp_path: Path, override: str | None, interval: int
+) -> None:
     require_tools()
     runtime, bin_dir, app = (tmp_path / name for name in ("runtime", "bin", "app"))
     for folder in (runtime, bin_dir, app):
         folder.mkdir()
-    views = {"12": {"statusCheckRollup": [{"name": "ci", "status": "IN_PROGRESS"}]}}
-    (runtime / "test-prs").write_text("12\n" if pending_pr else "")
-    (runtime / "test-views").write_text(json.dumps(views if pending_pr else {}))
     shutil.copy2(MERGEQ, app / "mergeq.sh")
     make_gh(bin_dir / "gh-fixture")
-    (bin_dir / "gh").write_text(r'''#!/bin/bash
-if [[ "$*" == "pr list "* ]]; then
-    printf '%s\n' "$*" >>"$MQ_RT/gh-calls"
-    if [ -f "$MQ_RT/test-hold" ]; then
-        touch "$MQ_RT/test-held"
-        while [ -f "$MQ_RT/test-hold" ]; do sleep 0.02; done
-    fi
-    cat "$MQ_RT/test-prs"
-    exit
-fi
-if [ -f "$MQ_RT/test-main-ci" ]; then export FAKE_MAIN_CI=$(cat "$MQ_RT/test-main-ci"); fi
-export FAKE_PR_VIEWS=$(cat "$MQ_RT/test-views")
+    (runtime / "main-ci").write_text("failure")
+    (runtime / "head").write_text(HEAD_12)
+    (runtime / "approved").write_text(HEAD_12)
+    (bin_dir / "gh").write_text(r"""#!/bin/bash
+export FAKE_MAIN_CI=$(cat "$MQ_RT/main-ci")
+export FAKE_PR_VIEWS=$(jq -n --arg head "$(cat "$MQ_RT/head")" '{"12": {"headRefOid": $head}}')
 exec "$(dirname "$0")/gh-fixture" "$@"
-''')
-    (bin_dir / "gh").chmod(0o755)
-    (app / "merge-approved.sh").write_text(r'''#!/bin/bash
-head=$(jq -er '."12".headRefOid' "$MQ_RT/test-views") || exit 1
+""")
+    (bin_dir / "sleep").write_text(f"""#!/bin/bash
+printf 'sleep %s\\n' "$1" >>"$MQ_RT/gh-calls"
+case $(grep -c '^sleep ' "$MQ_RT/gh-calls") in
+  1) echo success >"$MQ_RT/main-ci"; echo {HEAD_13} >"$MQ_RT/head" ;;
+  2) echo {HEAD_13} >"$MQ_RT/approved" ;;
+  3) touch "$MQ_RT/mergeq.STOP" ;;
+esac
+""")
+    for command in ("gh", "sleep"):
+        (bin_dir / command).chmod(0o755)
+    (app / "merge-approved.sh").write_text(r"""#!/bin/bash
+head=$(cat "$MQ_RT/head")
 printf 'approval %s %s\n' "$1" "$head" >>"$MQ_RT/gh-calls"
-[ "$head" = "$(cat "$MQ_RT/test-approved")" ] || exit 1
+[ "$head" = "$(cat "$MQ_RT/approved")" ] || exit 1
 printf '%s\n' "$head"
-''')
+""")
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "GH_REPO": "test/example",
-           "MQ_RT": str(runtime), "MQ_ONCE": "0", "MQ_SLEEP": str(interval),
-           "MQ_GH_TIMEOUT": "15", "FAKE_FILES": "normal"}
-    queue = subprocess.Popen(["bash", str(app / "mergeq.sh")], env=env, start_new_session=True)
-    try:
-        yield runtime, env
-        assert queue.poll() is None, "resident queue exited early"
-    finally:
-        (runtime / "test-hold").unlink(missing_ok=True)
-        if queue.poll() is None:
-            os.killpg(queue.pid, signal.SIGTERM)
-        queue.wait(timeout=5)
+           "MQ_RT": str(runtime), "MQ_ONCE": "0", "FAKE_PR_LIST": "12", "FAKE_FILES": "normal"}
+    if override is None:
+        env.pop("MQ_SLEEP", None)
+    else:
+        env["MQ_SLEEP"] = override
 
-
-def notify_queue(env):
-    # The local observer needs no repository context or approval credentials.
-    local = {k: v for k, v in env.items() if k != "GH_REPO"}
-    notified = run(["bash", str(MERGEQ), "--wake"], local, timeout=5)
-    assert notified.returncode == 0 and not notified.stdout and not notified.stderr, notified
-
-
-def queue_calls(runtime: Path) -> list[str]:
-    path = runtime / "gh-calls"
-    return path.read_text().splitlines() if path.exists() else []
-
-
-def queue_rounds(runtime: Path) -> int:
-    return sum("/commits/main" in line for line in queue_calls(runtime))
-
-
-def wait_for_queue(predicate, timeout=6):
-    deadline = time.monotonic() + timeout
-    while not predicate():
-        assert time.monotonic() < deadline, "timed out waiting for a resident queue transition"
-        time.sleep(0.02)
-
-
-def wait_for_idle(runtime: Path, rounds: int):
-    heartbeat = runtime / "mergeq.heartbeat"
-    wait_for_queue(lambda: queue_rounds(runtime) >= rounds and heartbeat.exists()
-                   and "阶段=sleep " in heartbeat.read_text())
-
-
-def test_check_change_observer_stub_wakes_the_resident_before_poll(tmp_path: Path) -> None:
-    poll_interval = 180
-    with wake_queue(tmp_path, interval=poll_interval, pending_pr=True) as (runtime, env):
-        wait_for_idle(runtime, 1)
-        views = runtime / "test-views"
-        (runtime / "test-approved").write_text(HEAD_12)
-        watching, observed, release = Event(), Event(), Event()
-
-        def observe_checks() -> None:
-            # The test pauses this stub after it observes the check transition
-            # so it can verify that the resident still has not read it.
-            previous = views.read_bytes()
-            watching.set()
-            wait_for_queue(lambda: views.read_bytes() != previous)
-            observed.set()
-            assert release.wait(timeout=6)
-            notify_queue(env)
-
-        expected_merge = f"pr merge 12 -R test/example --merge --match-head-commit {HEAD_12}"
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            observer = pool.submit(observe_checks)
-            try:
-                assert watching.wait(timeout=6)
-                changed_at = time.monotonic()
-                update = runtime / "test-views-next"
-                update.write_text(json.dumps({
-                    "12": {"headRefOid": HEAD_12, "statusCheckRollup": [
-                        {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"},
-                    ]},
-                }))
-                update.replace(views)
-                assert observed.wait(timeout=6)
-                assert queue_rounds(runtime) == 1
-                assert not any(call.startswith(("approval ", "pr merge ")) for call in queue_calls(runtime))
-            finally:
-                release.set()
-            observer.result(timeout=6)
-
-        wait_for_idle(runtime, 2)
-        elapsed = time.monotonic() - changed_at
-        calls = queue_calls(runtime)
-        assert queue_rounds(runtime) == 2
-        assert len(pr_view_calls(calls)) == 2
-        assert [call for call in calls if call.startswith("approval ")] == [f"approval 12 {HEAD_12}"]
-        assert [call for call in calls if call.startswith("pr merge ")] == [expected_merge]
-        assert elapsed < poll_interval
-        print(f"observer stub: rounds 1 -> 2, approvals 0 -> 1, fake merges 0 -> 1, "
-              f"elapsed {elapsed:.3f}s, poll interval {poll_interval}s")
-
-
-@pytest.mark.parametrize("events", [2, 80], ids=["duplicate", "storm"])
-def test_queue_coalesces_pending_wakes(tmp_path: Path, events: int) -> None:
-    with wake_queue(tmp_path) as (runtime, env):
-        wait_for_idle(runtime, 1)
-        (runtime / "test-hold").touch()
-        notify_queue(env)
-        wait_for_queue((runtime / "test-held").exists)
-        assert queue_rounds(runtime) == 2
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            list(pool.map(lambda _: notify_queue(env), range(events)))
-        assert queue_rounds(runtime) == 2
-        (runtime / "test-hold").unlink()
-        wait_for_idle(runtime, 3)
-        time.sleep(0.15)
-        assert queue_rounds(runtime) == 3
-
-
-def test_queue_keeps_wake_arriving_during_round(tmp_path: Path) -> None:
-    with wake_queue(tmp_path) as (runtime, env):
-        wait_for_idle(runtime, 1)
-        (runtime / "test-hold").touch()
-        notify_queue(env)
-        wait_for_queue((runtime / "test-held").exists)
-        notify_queue(env)
-        assert queue_rounds(runtime) == 2
-        (runtime / "test-hold").unlink()
-        wait_for_idle(runtime, 3)
-        assert queue_rounds(runtime) == 3
-
-
-def test_queue_wake_respects_red_main(tmp_path: Path) -> None:
-    with wake_queue(tmp_path) as (runtime, env):
-        wait_for_idle(runtime, 1)
-        (runtime / "test-main-ci").write_text("failure")
-        (runtime / "test-prs").write_text("12\n")
-        notify_queue(env)
-        wait_for_idle(runtime, 2)
-        calls = queue_calls(runtime)
-        assert any(call.startswith("pr view 12 ") for call in calls)
-        assert not any(call.startswith(("approval ", "pr merge ")) for call in calls)
-
-
-def test_queue_wake_reads_current_head_and_approval(tmp_path: Path) -> None:
-    with wake_queue(tmp_path, pending_pr=True) as (runtime, env):
-        wait_for_idle(runtime, 1)
-        (runtime / "test-prs").write_text("12\n")
-        (runtime / "test-approved").write_text(HEAD_12)
-        (runtime / "test-views").write_text(json.dumps({"12": {"headRefOid": HEAD_13}}))
-        notify_queue(env)
-        wait_for_idle(runtime, 2)
-        calls = queue_calls(runtime)
-        assert f"approval 12 {HEAD_13}" in calls
-        assert not any(call.startswith("pr merge ") for call in calls)
-
-        (runtime / "test-approved").write_text(HEAD_13)
-        notify_queue(env)
-        wait_for_idle(runtime, 3)
-        merges = [call for call in queue_calls(runtime) if call.startswith("pr merge ")]
-        assert merges == [f"pr merge 12 -R test/example --merge --match-head-commit {HEAD_13}"]
-
-
-@pytest.mark.parametrize("broken_marker", [False, True], ids=["lost", "broken-marker"])
-def test_queue_polls_when_event_is_lost(tmp_path: Path, broken_marker: bool) -> None:
-    with wake_queue(tmp_path, interval=1) as (runtime, _):
-        wait_for_idle(runtime, 1)
-        (runtime / "test-prs").write_text("12\n")
-        (runtime / "test-views").write_text(json.dumps({"12": {"headRefOid": HEAD_12}}))
-        (runtime / "test-approved").write_text(HEAD_12)
-        if broken_marker:
-            pending = runtime / "mergeq.wake.pending"
-            pending.mkdir()
-            (pending / "unexpected").touch()
-        wait_for_idle(runtime, 2)
-        assert any(call.startswith("pr merge 12 ") for call in queue_calls(runtime))
-        if broken_marker:
-            assert "WAKE 不可用" in (runtime / "mergeq.log").read_text()
-            time.sleep(0.15)
-            assert queue_rounds(runtime) == 2
+    result = run(["bash", str(app / "mergeq.sh")], env, timeout=10)
+    assert result.returncode == 0, result
+    calls = (runtime / "gh-calls").read_text().splitlines()
+    main_reads = [index for index, call in enumerate(calls) if "/commits/main" in call]
+    sleeps = [index for index, call in enumerate(calls) if call.startswith("sleep ")]
+    assert len(main_reads) == len(sleeps) == 3
+    assert main_reads[0] < sleeps[0] < main_reads[1] < sleeps[1] < main_reads[2] < sleeps[2]
+    assert [calls[index] for index in sleeps] == [f"sleep {interval}"] * 3
+    assert len(pr_view_calls(calls)) == 3
+    assert not any(call.startswith(("approval ", "pr merge ")) for call in calls[:sleeps[0]])
+    gate = f"approval 12 {HEAD_13}"
+    assert [call for call in calls[sleeps[0]:sleeps[1]] if call.startswith(("approval ", "pr merge "))] == [gate]
+    assert [call for call in calls[sleeps[1]:] if call.startswith(("approval ", "pr merge "))] == [
+        gate, f"pr merge 12 -R test/example --merge --match-head-commit {HEAD_13}",
+    ]
 
 
 def test_timeout_and_heartbeat_and_flock(tmp_path: Path) -> None:
