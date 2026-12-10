@@ -760,3 +760,6 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
 ## 22:08 DEPLOY-8080 前端（12-09 22:08 MST，编排者）
 编排者以 root 跑 `AIA_FRONTEND_IMAGE=aia-frontend:sync-1209 bash deploy/scripts/compose.sh up -d --no-deps nginx`：rc=1，compose 新建了 7877a1b59940_aia-local-nginx-1 而非替换旧容器，绑 127.0.0.1:8080 时端口已被旧容器占用失败。现状：aia-local-nginx-1 仍为 sync-1208a、healthy，8080 返回 200，未受影响。
 派 mcode：只读查清 compose 为何没认出现有 nginx 容器（project 名／标签／compose 文件差异），给出最小切换做法写 pane/DEPLOY-8080-FE-SWITCH-1209.md；遗留的 7877a1b59940_ 未运行容器可删（非用户数据）。需要 root 的那一步写成一条命令交编排者执行，不要自己反复试。后端部分照常交 ai.2 验收。
+
+## 22:12 DEPLOY-8080 前端切换授权（12-09 22:12 MST，编排者）
+授权 mcode 执行 pane/DEPLOY-8080-FE-SWITCH-1209.md 的一条切换命令（rm 旧 nginx 容器→改名 compose 已建容器→补 aia-local_edge 别名 nginx→start）。执行前记下旧容器 inspect 留底；切换后 8080 非 200 或 unhealthy 超 2 分钟，立即按回退命令交编排者（需 root）。成功后 ai.2 独立验收前端页面（登录页、日报页、采集状态页）并核 compose ps 能认出该容器。
