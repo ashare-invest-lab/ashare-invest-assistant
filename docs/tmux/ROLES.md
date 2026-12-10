@@ -19,7 +19,7 @@
   - Codex：`codex --dangerously-bypass-approvals-and-sandbox`
   - Claude：`claude --dangerously-skip-permissions`
   - Kimi：`kimi --auto`（Never Ask，必须带）
-  - opencode：`opencode -m <当前模型>`（沿用该席原模型参数）
+  - opencode：`opencode`，起来后用 /models 选 DeepSeek V4.1 Flash（不要沿用旧的 -m MiniMax-M2.5 参数）
   - mcode：`/home/ys0210/.minimax-code/bin/mcode`
   - 新会话第一句发：「读 git show origin/orch/tmux-direction:docs/tmux/ROLES.md 你这一席，再读同分支 DIRECTION.md 最近 3 节和 cli-queue/handoff/ 里你的交接，然后向 ai:0.5 回执已就位。」
 
