@@ -43,7 +43,7 @@ DEFAULT_PAGE_DAYS = 8
 MAX_PAGE_DAYS = 10
 MAX_CALLS_PER_TAG = 500
 SETTLED_503_PREFIX = "503-"
-#: BE-RETRY-UNCERTAIN-1209（docs/tmux/BE-RETRY-UNCERTAIN-PLAN.md）。一个父页完成这么久之后
+#: BE-RETRY-UNCERTAIN-1209（方案 3.4）。一个父页完成这么久之后
 #: 才允许登记一次重试。60 秒是本系统现有的等待值（消费者收到响应后等 60 秒再续）；
 #: 上游一次在途请求多久落定未验证。
 RETRY_DELAY = dt.timedelta(seconds=60)

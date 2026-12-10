@@ -934,7 +934,7 @@ def test_confirmed_limit_requires_consistent_settlement_and_one_wire(
 
 
 # ---------------------------------------------------------------- BE-RETRY-UNCERTAIN-1209
-# The explicit retry of one code-day (docs/tmux/BE-RETRY-UNCERTAIN-PLAN.md, section 4). Every
+# The explicit retry of one code-day (plan BE-RETRY-UNCERTAIN-1209, section 4). Every
 # upstream answer below is the fake wire of ``market``: nothing calls Mairui.
 
 LATER = NOW + dt.timedelta(seconds=60)

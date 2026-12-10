@@ -318,7 +318,7 @@ def test_cleared_503_requires_one_call(cap, page_days):
 
 # ------------------------------------------------- BE-RETRY-UNCERTAIN-1209 (class B1)
 # The explicit retry of one code-day whose routine batch got an empty 200 answer
-# (docs/tmux/BE-RETRY-UNCERTAIN-PLAN.md, plan 3.1 B1, section 4 B). The fixture's upstream is the
+# (plan BE-RETRY-UNCERTAIN-1209, 3.1 B1, section 4 B). The fixture's upstream is the
 # fake wire of ``world``: nothing calls Mairui.
 
 
