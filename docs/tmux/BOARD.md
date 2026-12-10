@@ -48,3 +48,5 @@
 2026-12-09 21:44 MST｜G1BF-DRIVER-FIX3-SPOT-1209｜WIP｜已派 ai.1（非 DeepSeek）抽查 cli/G1BF-DRIVER-FIX-1209@0e37807f（自报自测 17 过 0 失），结论 PASS/BLOCK｜pane/G1BF-DRIVER-FIX3-SPOT-1209.md
 2026-12-09 21:44 MST｜ai.4｜IDLE｜回执已直报并核送达；TMUX-BACKLOG（13:22 版）无 ai.4 条目，Claude 三项已全部完成，DeepSeek 两项已交、第三项为常驻预检——请编排者补单｜—
 2026-12-09 21:44 MST｜G1BF-COUNT-SQL-REVIEW-1209｜BLOCKED｜Claude 复核完成：两日 4／2 原样复跑无误、范围与 P1 逐行相同；1／2／6 通过，3 通过但有缺陷，4／5／7 不通过。口径三处待编排者裁定（mcode 不自行改结论）：①「结果不明」收进从未发出的请求（req 第 43–52 行、分类第 63 行，含 pre_send 标记行与 dropped 行）②「未发」漏掉只有跨日请求盖住目标日的码（第 51、67 行）③「停牌（无行）」判据恒为空、不可判定（第 54–57 行，is_suspended 全为空）；另第 67 等行文本比较依赖会话 datestyle、日期写死五份拷贝、非开市日无输出｜cli/G1BF-COUNT-SQL-REVIEW-1209@b3b071f7
+2026-12-09 21:46 MST｜DEPLOY-8080-1209｜BLOCKED｜ai.0 报「现役 .git 只读、无法建回退引用」，部署停在合并前；mcode 核实：文件系统 rw、.git 与 .git/worktrees 均可写（是其会话沙箱／审批限制，非真实只读），运行树仍 b0eff0d3、工作树干净、未建回退分支、六个 aia-local 容器全 healthy，三项验收未执行；回执由 mcode 从窗格读到（其 tmux-bridge 发送需审批被拒，送达未确认）；ai.0 窗格另提示 weekly limit 仅剩 2%｜待编排者裁定执行人（mcode 代跑／给 ai.0 写权限／改派）
+2026-12-09 21:46 MST｜回执通路｜注意｜ai.0 会话禁止审批，tmux-bridge 发送被拒；其回执由 mcode 扫窗格代收｜—
