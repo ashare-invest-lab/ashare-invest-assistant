@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""rcpt-guard: submit pending tmux-bridge receipts in ai:0.0-ai:0.5.
+
+Every 15 seconds it reads the input area of each watched pane. Only when that
+input contains the literal '[tmux-bridge from:' header does it act: after the
+same content is seen twice in a row it sends one Enter, at most three Enters
+for the same content, then records STUCK and stops acting until the content
+changes. Input without the header (a human typing) is never touched.
+
+Log: ~/.local/state/tmux-bridge/guard.log -- time, pane, id, action only.
+"""
+import argparse
+import datetime as dt
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+TMUX = os.environ.get("RCPT_GUARD_TMUX", "/usr/local/bin/tmux")
+STATE = Path(os.environ.get("XDG_STATE_HOME", str(Path.home() / ".local/state"))) / "tmux-bridge"
+DEFAULT_TARGETS = [f"ai:0.{n}" for n in range(6)]
+LOG = Path(os.environ.get("RCPT_GUARD_LOG", str(STATE / "guard.log")))
+PID = Path(os.environ.get("RCPT_GUARD_PID", str(STATE / "guard.pid")))
+INTERVAL = float(os.environ.get("RCPT_GUARD_INTERVAL", "15"))
+HEADER = "[tmux-bridge from:"
+ID_RE = re.compile(r"\[tmux-bridge from:[^\]]*?id:([0-9a-f]+)\]")
+PROMPTS = ("\u203a", "\u276f")
+
+
+def targets():
+    raw = os.environ.get("RCPT_GUARD_TARGETS")
+    return [x.strip() for x in raw.split(",") if x.strip()] if raw else list(DEFAULT_TARGETS)
+
+
+def is_sep(s):
+    t = s.strip()
+    if not t:
+        return False
+    for ch in t:
+        if ch.isspace():
+            continue
+        if 0x2500 <= ord(ch) <= 0x257F:
+            continue
+        return False
+    return True
+
+
+def input_text(target):
+    try:
+        cap = subprocess.run(
+            [TMUX, "capture-pane", "-p", "-J", "-t", target, "-S", "-40"],
+            capture_output=True, text=True, timeout=10,
+        )
+    except Exception:
+        return None
+    if cap.returncode != 0:
+        return None
+    lines = cap.stdout.splitlines()
+    idx = None
+    for i in range(len(lines) - 1, -1, -1):
+        s = lines[i].lstrip()
+        if s and s[0] in PROMPTS:
+            idx = i
+            break
+    if idx is None:
+        return None
+    parts = [lines[idx].lstrip()[1:]]
+    for j in range(idx + 1, len(lines)):
+        if is_sep(lines[j]):
+            break
+        parts.append(lines[j].strip())
+    return "".join(parts).strip()
+
+
+def log(target, cid, action):
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with LOG.open("a", encoding="utf-8") as f:
+        f.write(f"{stamp}\t{target}\t{cid or '-'}\t{action}\n")
+
+
+def send_enter(target):
+    try:
+        subprocess.run(
+            [TMUX, "send-keys", "-t", target, "Enter"],
+            capture_output=True, timeout=10,
+        )
+    except Exception:
+        pass
+
+
+def run():
+    watched = targets()
+    state = {t: {"last": None, "enters": 0, "stuck": False} for t in watched}
+    while True:
+        for target in watched:
+            st = state[target]
+            text = input_text(target)
+            if text is None or HEADER not in text:
+                st["last"] = None
+                st["enters"] = 0
+                st["stuck"] = False
+                continue
+            match = ID_RE.search(text)
+            cid = match.group(1) if match else None
+            if text != st["last"]:
+                st["last"] = text
+                st["enters"] = 0
+                st["stuck"] = False
+                continue
+            if st["enters"] < 3:
+                send_enter(target)
+                st["enters"] += 1
+                log(target, cid, "enter")
+            elif not st["stuck"]:
+                log(target, cid, "stuck")
+                st["stuck"] = True
+        time.sleep(INTERVAL)
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def start():
+    STATE.mkdir(parents=True, exist_ok=True)
+    if PID.exists():
+        try:
+            pid = int(PID.read_text().strip())
+        except ValueError:
+            pid = 0
+        if pid and alive(pid):
+            print(f"rcpt-guard already running pid={pid}")
+            return 0
+        PID.unlink(missing_ok=True)
+    out = STATE / "guard.out"
+    with out.open("ab") as handle:
+        proc = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "run"],
+            stdin=subprocess.DEVNULL, stdout=handle, stderr=handle,
+            start_new_session=True, close_fds=True,
+        )
+    PID.write_text(str(proc.pid))
+    print(f"rcpt-guard started pid={proc.pid} targets={','.join(targets())}")
+    return 0
+
+
+def stop():
+    if not PID.exists():
+        print("rcpt-guard not running")
+        return 0
+    try:
+        pid = int(PID.read_text().strip())
+    except ValueError:
+        pid = 0
+    if pid:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    PID.unlink(missing_ok=True)
+    print(f"rcpt-guard stopped pid={pid}")
+    return 0
+
+
+def status():
+    if not PID.exists():
+        print("rcpt-guard not running")
+        return 1
+    try:
+        pid = int(PID.read_text().strip())
+    except ValueError:
+        print("rcpt-guard pid file invalid")
+        return 1
+    print(f"rcpt-guard pid={pid} alive={alive(pid)} targets={','.join(targets())} log={LOG}")
+    return 0 if alive(pid) else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="rcpt-guard")
+    parser.add_argument("command", choices=("run", "start", "stop", "status"))
+    args = parser.parse_args()
+    return {"run": lambda: run() or 0, "start": start, "stop": stop, "status": status}[args.command]()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
