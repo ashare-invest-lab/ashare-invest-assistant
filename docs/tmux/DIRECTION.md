@@ -756,3 +756,7 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
 
 ## 22:00 #920 已合入（12-09 22:00 MST，编排者）
 #920 由 ai.2 独立评审 APPROVE、同头 CI 27 绿，编排者已普通合入 main@9fe4a09e。DEPLOY-8080-1209 目标改为 **main@9fe4a09e**：mcode 把 main-live 再普通 merge 到 9fe4a09e（回退点＝4441eb48），普通重启后端相关容器；前端镜像按 21:55 裁定直接用 9fe4a09e 构建（一次构建，不先建 224faf3f 版）。告警开关保持默认 False，不打开。ai.2 验收追加一项：/admin/ingest/status 返回里出现 receipt 段且无报错。
+
+## 22:08 DEPLOY-8080 前端（12-09 22:08 MST，编排者）
+编排者以 root 跑 `AIA_FRONTEND_IMAGE=aia-frontend:sync-1209 bash deploy/scripts/compose.sh up -d --no-deps nginx`：rc=1，compose 新建了 7877a1b59940_aia-local-nginx-1 而非替换旧容器，绑 127.0.0.1:8080 时端口已被旧容器占用失败。现状：aia-local-nginx-1 仍为 sync-1208a、healthy，8080 返回 200，未受影响。
+派 mcode：只读查清 compose 为何没认出现有 nginx 容器（project 名／标签／compose 文件差异），给出最小切换做法写 pane/DEPLOY-8080-FE-SWITCH-1209.md；遗留的 7877a1b59940_ 未运行容器可删（非用户数据）。需要 root 的那一步写成一条命令交编排者执行，不要自己反复试。后端部分照常交 ai.2 验收。
