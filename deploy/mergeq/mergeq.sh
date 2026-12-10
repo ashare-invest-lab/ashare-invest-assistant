@@ -17,11 +17,35 @@ MQ_ONCE="${MQ_ONCE:-0}"
 WAIT_LOG_MIN="${MQ_WAIT_LOG_MIN:-30}"
 GAP_WARN="${MQ_GAP_WARN:-300}"
 DEPENDENCY_COMPARE_BUDGET="${MQ_DEPENDENCY_COMPARE_BUDGET:-90}"
+WAKE_PENDING="$RT/mergeq.wake.pending"
+WAKE_FIFO="$RT/mergeq.wake.fifo"
+
+# A local status observer invokes --wake with the resident's MQ_RT after a change.
+# The directory is the pending bit. The FIFO only interrupts an idle wait.
+if [ "${1:-}" = --wake ]; then
+  [ "$#" -eq 1 ] || exit 2
+  if mkdir "$WAKE_PENDING" 2>/dev/null; then
+    if [ -p "$WAKE_FIFO" ] && [ ! -L "$WAKE_FIFO" ]; then
+      timeout 1 bash -c 'printf "\n" >"$1"' bash "$WAKE_FIFO" || true
+    fi
+  elif [ ! -d "$WAKE_PENDING" ]; then
+    exit 1
+  fi
+  exit 0
+fi
 
 exec 9>"$RT/mergeq.lock"
 if ! flock -n 9; then
   printf '%s 已有实例，退出\n' "$(date '+%F %T')" >>"$L"
   exit 0
+fi
+
+wake_fd=""
+if [ "$MQ_ONCE" != 1 ]; then
+  if [ ! -e "$WAKE_FIFO" ]; then mkfifo -m 600 "$WAKE_FIFO" 2>/dev/null || true; fi
+  if [ -p "$WAKE_FIFO" ] && [ ! -L "$WAKE_FIFO" ]; then
+    exec {wake_fd}<>"$WAKE_FIFO" || wake_fd=""
+  fi
 fi
 
 GH_REPO="${GH_REPO:?请通过环境变量 GH_REPO 指定仓库}"
@@ -167,8 +191,21 @@ dependency_skip_reason(){
 end_round(){
   local stage="${1:-sleep}" explanation="${2:-}";
   hb "$stage" "$explanation"
-  sleep "$MQ_SLEEP"
-  [ "$MQ_ONCE" = 1 ] && exit 0
+  if [ "$MQ_ONCE" = 1 ]; then
+    sleep "$MQ_SLEEP"
+    exit 0
+  fi
+  if [ -z "$wake_fd" ]; then
+    sleep "$MQ_SLEEP"
+    return
+  fi
+  local deadline=$((SECONDS + MQ_SLEEP)) remaining
+  while [ ! -d "$WAKE_PENDING" ]; do
+    remaining=$((deadline - SECONDS))
+    [ "$remaining" -gt 0 ] || return 0
+    # A delayed FIFO write may belong to a bit an earlier round already consumed.
+    IFS= read -r -t "$remaining" -u "$wake_fd" _ || return 0
+  done
 }
 
 previous_round=0
@@ -187,6 +224,12 @@ while true; do
   if [ -f "$RT/mergeq.STOP" ]; then
     printf '%s STOP\n' "$(date '+%F %T')" >>"$L"
     exit 0
+  fi
+  # A notification arriving during this round leaves the bit set for the next round.
+  if [ -n "$wake_fd" ] && [ -d "$WAKE_PENDING" ] && ! rmdir "$WAKE_PENDING" 2>/dev/null; then
+    printf '%s WAKE 不可用，恢复定时检查\n' "$(date '+%F %T')" >>"$L"
+    exec {wake_fd}>&-
+    wake_fd=""
   fi
 
   hb "取 main" "仓库=$R"
