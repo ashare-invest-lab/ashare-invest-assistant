@@ -6,18 +6,19 @@ import datetime as dt
 import hashlib
 import re
 import uuid
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from redis.exceptions import RedisError
-from sqlalchemy import Connection, Text, any_, bindparam, func, select, text
+from sqlalchemy import Connection, Text, any_, bindparam, func, insert, select, text
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.engine import RowMapping
+from sqlalchemy.exc import IntegrityError
 
-from app.db.tables.daily_bars import outbox
+from app.db.tables.daily_bars import outbox, retry_registry
 from app.db.tables.market import (
     daily_bars,
     securities,
@@ -42,6 +43,12 @@ DEFAULT_PAGE_DAYS = 8
 MAX_PAGE_DAYS = 10
 MAX_CALLS_PER_TAG = 500
 SETTLED_503_PREFIX = "503-"
+#: BE-RETRY-UNCERTAIN-1209（docs/tmux/BE-RETRY-UNCERTAIN-PLAN.md）。一个父页完成这么久之后
+#: 才允许登记一次重试。60 秒是本系统现有的等待值（消费者收到响应后等 60 秒再续）；
+#: 上游一次在途请求多久落定未验证。
+RETRY_DELAY = dt.timedelta(seconds=60)
+#: A parent's own scope carries no mode prefix (the retry's scope is ``retry-`` plus a digest).
+PARENT_SCOPE = re.compile(r"[0-9a-f]{64}:[0-9a-f]{64}:\d{4}-\d{2}-\d{2}")
 
 
 @dataclass(frozen=True)
@@ -51,6 +58,7 @@ class MultidayBatch:
     page_days: int = DEFAULT_PAGE_DAYS
     recheck_settled_empty: bool = False
     recheck_settled_503: bool = False
+    retry_failed_page: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.tag, str) or not re.fullmatch(r"[A-Z0-9][A-Z0-9_-]{0,31}", self.tag):
@@ -63,6 +71,11 @@ class MultidayBatch:
             self.recheck_settled_empty or self.page_days != 1 or self.max_calls != 1
         ):
             raise DailyBarsPlanError("daily_bars_503_single_call_only")
+        if self.retry_failed_page and (
+            self.recheck_settled_empty or self.recheck_settled_503
+            or self.page_days != 1 or self.max_calls != 1
+        ):
+            raise DailyBarsPlanError("daily_bars_multiday_retry_single_call_only")
 
 
 def held(conn: Connection, now: dt.datetime, halt: Path, paused: Callable[[], bool] | None) -> bool:
@@ -169,6 +182,9 @@ class Schedule:
     limit_issue: str | None
     protected: int
     uncertain_days: int
+    #: Only set in the explicit retry mode: what the one registered page is a retry of.
+    retry_class: str | None = None
+    retry_evidence: str | None = None
 
 
 def _scope(
@@ -182,6 +198,10 @@ def _scope(
         return "empty-" + digest
     if batch.recheck_settled_503:
         return SETTLED_503_PREFIX + digest
+    if batch.retry_failed_page:
+        from app.marketdata.daily_bars_outbox import RETRY_PREFIX
+
+        return RETRY_PREFIX + digest
     return digest
 
 
@@ -225,6 +245,8 @@ def schedule(
         raise DailyBarsPlanError("daily_bars_empty_recheck_single_day_only")
     if batch.recheck_settled_503 and (len(ordered) != 1 or start != end):
         raise DailyBarsPlanError("daily_bars_503_single_call_only")
+    if batch.retry_failed_page and (len(ordered) != 1 or start != end):
+        raise DailyBarsPlanError("daily_bars_multiday_retry_single_call_only")
     if not ordered:
         raise DailyBarsPlanError("daily_bars_multiday_empty_list")
     for code in ordered:
@@ -243,6 +265,14 @@ def schedule(
     }, grant, now):
         raise DailyBarsPlanError("data_licence_unavailable")
     scope = _scope(owner, grant.licence_id, start, end, ordered, batch)
+    retry_of: RetryParent | None = None
+    retry_record: dict[str, str] | None = None
+    if batch.retry_failed_page:
+        # Prove the parent and take its registration slot before any allowance is read (3.2, 3.5).
+        retry_of, retry_record = _retry_prepare(
+            conn, owner=owner, licence=grant.licence_id, code=ordered[0], day=start,
+            now=now, batch=batch,
+        )
     if apply:
         from app.marketdata.daily_bars_outbox import batch_budget
 
@@ -264,7 +294,8 @@ def schedule(
     binding = (owner, grant.licence_id, grant.receipt_id, grant.digest)
     available = allowance(conn, batch, scope, binding)
     # One history lookup per session, independent of the number of symbols.
-    excluded = {d: protected(conn, owner, d, grant.licence_id, batch, codes=ordered, now=now)
+    excluded = {d: protected(conn, owner, d, grant.licence_id, batch, codes=ordered, now=now,
+                            retry=retry_of)
                 for d in days}
     missing_by_code = _missing_days_by_code(conn, ordered, start, end)
     cells = pages = enqueued = skipped = 0
@@ -291,14 +322,25 @@ def schedule(
                         window_trading_days=len(page), codes=[code], call_cap=cap, now=now,
                         multiday=f"{scope}:{session_digest(page)}:{page[0]}",
                         history_expires_at=history_expires_at,
-                        grant_reader=lambda _: grant,
+                        grant_reader=lambda _: grant, retry=retry_record,
                     )
     issue = None
-    if cells and not pages:
+    if batch.retry_failed_page:
+        # Never a normal "0 pages" line here: the driver reads it as nothing to do (3.9).
+        if pages != 1:
+            raise DailyBarsPlanError("daily_bars_multiday_retry_not_missing")
+    elif cells and not pages:
         issue = "daily_bars_unverified_attempt" if uncertain else "daily_bars_prior_reservation"
     elif pages and not available:
         issue = fetcher.CALL_CAP_REACHED
-    return Schedule(cells, pages, enqueued, available, issue, skipped, len(uncertain))
+    if apply and retry_of is not None:
+        # No fresh intent to point at (its key was taken) is a mismatch: nothing is registered.
+        _retry_register(conn, parent=retry_of, owner=owner, tag=batch.tag, now=now)
+    return Schedule(
+        cells, pages, enqueued, available, issue, skipped, len(uncertain),
+        retry_class=retry_of.retry_class if retry_of is not None else None,
+        retry_evidence=retry_of.evidence if retry_of is not None else None,
+    )
 
 
 def _page_key(item: RowMapping, code: str, days: Sequence[dt.date], batch: MultidayBatch) -> str:
@@ -321,7 +363,9 @@ def _failed_wire_matches(
     """Prove the intent's only wire, including its actual settlement and bounded response."""
     stats = item["stats"]
     if (
-        not re.fullmatch(r"[0-9a-f]{64}:[0-9a-f]{64}:\d{4}-\d{2}-\d{2}", stats["multiday"])
+        # A retry page (scope ``retry-…``) is an ordinary one-day page here too.
+        not re.fullmatch(r"(?:retry-)?[0-9a-f]{64}:[0-9a-f]{64}:\d{4}-\d{2}-\d{2}",
+                         stats["multiday"])
         or stats.get("codes_filter") != [page[0]] or stats.get("plan") != [list(page)]
         or stats.get("transport_evidence_write_failed") or stats.get("recovery_hard_halt")
         or type(stats.get("reserved")) is not int or stats["reserved"] != 1
@@ -415,6 +459,249 @@ def _isolated_failure(
     )
 
 
+@dataclass(frozen=True)
+class RetryParent:
+    """The one finished attempt that an explicit retry of one code-day names (plan 3.1).
+
+    Every field is rebuilt from that attempt's own outbox, run and wire rows; ``code`` and
+    ``day`` are what it was proven for.
+    """
+
+    outbox_id: uuid.UUID
+    code: str
+    day: dt.date
+    parent_kind: str
+    retry_class: str
+    tag: str | None
+    finished_at: dt.datetime
+    evidence: str
+
+    @property
+    def settled(self) -> bool:
+        return self.retry_class == "settled_empty"
+
+
+def _one_page(stats: Mapping[str, object], code: str) -> list[str] | None:
+    """The ledger's only page when it is three strings asking for this code, else None."""
+    plan = stats.get("plan")
+    if not isinstance(plan, list) or len(plan) != 1:
+        return None
+    page = plan[0]
+    if not isinstance(page, list) or len(page) != 3 or not all(isinstance(x, str) for x in page):
+        return None
+    return page if page[0] == code else None
+
+
+def _settled_empty_page(
+    conn: Connection, row: RowMapping, page: list[str], batch: MultidayBatch,
+    binding: tuple[uuid.UUID, uuid.UUID, uuid.UUID, str],
+) -> dt.datetime | None:
+    """When the one call of a one-day page was answered 200 without rows, else None.
+
+    ``page`` is the ledger's only page for one code (``_one_page``). This is the page the
+    consumer already settles as ``missing=1 / empty_response``. It is proven from the page's
+    own rows the way an unknown-result page is (``_isolated_failure``), with the answered wire
+    (done, 200, no provider code) in place of the failed one.
+    """
+    from app.ingest.daily_bars import KIND
+
+    stats = row["stats"]
+    code, day = page[0], row["trade_date"]
+    date = str(day)
+    if (
+        row["status"] != "failed"
+        or row["finished_at"] is None or row["parent_finished"] is None
+        or row["parent_status"] != "partial"
+        or row["parent_error"] != "daily_bars_multiday_incomplete"
+        or row["error_code"] != "daily_bars_multiday_incomplete"
+        or row["kind"] != KIND or row["batch_kind"] != "backfill" or row["batch_seq"] != 0
+        or (row["run_kind"], row["step"], row["run_date"])
+        != ("daily_batch", "daily_bars.fetch", day)
+        or (row["user_id"], row["source_licence_id"], row["receipt_id"], row["receipt_digest"])
+        != binding or stats.get("user_id") != str(row["user_id"])
+        or stats.get("universe") != "multiday_history" or stats.get("window_trading_days") != 1
+        or page != [code, date, date]
+        or not re.fullmatch(r"[0-9]{6}\.(?:SH|SZ)", code)
+        or stats.get("codes_filter") != [code]
+        or stats.get("codes") != 1
+        or type(stats.get("reserved")) is not int or stats["reserved"] != 1
+        or type(stats.get("settled")) is not int or stats["settled"] != 1
+        or stats.get("missing") != 1 or stats.get("missing_dates") != [date]
+        or stats.get("issues") != [f"daily_bars_missing:{code}"]
+        or stats.get("target_results") != [
+            {"code": code, "trade_date": date, "missing_reason": "empty_response"}]
+        or any(stats.get(key) != 0 for key in ("inserted", "unchanged", "conflicts", "suspended"))
+        or stats.get("transport_evidence_write_failed") or stats.get("recovery_hard_halt")
+        or "response" in stats or "network_result" in stats
+        or not PARENT_SCOPE.fullmatch(str(stats.get("multiday", "")))
+        or row["idempotency_key"] != _page_key(row, code, (day,), batch)
+    ):
+        return None
+    r = ingest_request_log.c
+    expected = f"transport:{row['id']}:{code}:{day}:{day}:"
+    wires = conn.execute(select(
+        r.id, r.dedup_key, r.licence_id, r.requester, r.priority, r.symbols_count, r.status,
+        r.http_status, r.mairui_code, r.finished_at, r.requested_at,
+    ).where(
+        r.dataset == "daily_bars", r.endpoint_key == "daily_bars.history",
+        r.requested_at >= row["created_at"],
+        r.dedup_key.startswith(expected, autoescape=True),
+        ~r.dedup_key.endswith(":pre_send", autoescape=True),
+    ).limit(2)).all()
+    if len(wires) != 1:
+        return None
+    wire, = wires
+    settled = wire.finished_at
+    if (
+        re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}",
+                     wire.dedup_key[len(expected):]) is None
+        or wire.licence_id != row["source_licence_id"] or wire.requester != "ingest"
+        or wire.priority != "P2" or wire.symbols_count != 1
+        or wire.status != "done" or wire.http_status != 200 or wire.mairui_code is not None
+        or wire.id != uuid.uuid5(uuid.NAMESPACE_URL, wire.dedup_key)
+        or not isinstance(settled, dt.datetime)
+        or not row["attempted_at"] <= wire.requested_at <= settled
+    ):
+        return None
+    return settled
+
+
+def retry_parent(
+    conn: Connection, *, owner: uuid.UUID, licence: uuid.UUID, code: str, day: dt.date,
+    now: dt.datetime,
+) -> RetryParent:
+    """Prove the one finished attempt that a retry of this code-day may name (plan 3.1).
+
+    Class A is a one-day page whose single call ended with an unknown network result. Class B
+    is an empty 200 answer: from a one-day page (B2) or from the routine batch (B1). A page
+    that is itself a retry, and every other failure (limit answers, business errors, stopped
+    lists), proves nothing. The binding and the batch are the parent row's own, so the retry's
+    receipt may differ from the parent's.
+    """
+    from app.ingest.daily_bars_empty import _later_close, settled_empty_parents
+    from app.marketdata.daily_bars_outbox import parse_call_cap
+
+    run = pipeline_runs.c
+    candidates = conn.execute(
+        ITEMS.add_columns(run.status.label("parent_status"), run.error.label("parent_error"),
+                          run.finished_at.label("parent_finished")).where(
+            outbox.c.user_id == owner, outbox.c.source_licence_id == licence,
+            outbox.c.trade_date == day, outbox.c.batch_kind == "backfill",
+            outbox.c.window_trading_days == 1, outbox.c.status == "failed",
+            outbox.c.attempted_at.is_not(None), outbox.c.finished_at.is_not(None),
+            outbox.c.finished_at <= now, run.stats["universe"].astext == "multiday_history",
+        ).order_by(outbox.c.finished_at)
+    ).mappings().all()
+    for row in candidates:
+        if _one_page(row["stats"], code) is not None and "retry" in row["stats"]:
+            # A retry page is never a parent: its own slot is the only thing that counts.
+            raise DailyBarsPlanError("daily_bars_multiday_retry_is_retry")
+    for row in candidates:
+        page = _one_page(row["stats"], code)
+        if page is None:
+            continue
+        try:
+            cap = parse_call_cap(row["stats"].get("call_cap"))
+        except ValueError:
+            continue
+        parent_batch = MultidayBatch(cap["tag"], cap["max_calls"])
+        binding = (row["user_id"], row["source_licence_id"], row["receipt_id"],
+                   row["receipt_digest"])
+        if (row["parent_error"] == "daily_bars_network"
+                and _isolated_failure(conn, row, parent_batch, binding)):
+            return RetryParent(row["id"], code, day, "multiday_page", "uncertain_network_result",
+                               parent_batch.tag, row["finished_at"], "none")
+        if row["parent_error"] == "daily_bars_multiday_incomplete":
+            settled = _settled_empty_page(conn, row, page, parent_batch, binding)
+            if settled is not None:
+                later = _later_close(conn, code, day, licence, settled, now)
+                return RetryParent(row["id"], code, day, "multiday_page", "settled_empty",
+                                   parent_batch.tag, row["finished_at"],
+                                   "later_close" if later else "none")
+    routine = settled_empty_parents(conn, owner, day, licence, [code], now).get(code)
+    if routine is not None:
+        finished = conn.scalar(select(outbox.c.finished_at).where(outbox.c.id == routine[0]))
+        if finished is not None:
+            later = _later_close(conn, code, day, licence, routine[1], now)
+            return RetryParent(routine[0], code, day, "routine_batch", "settled_empty", None,
+                               finished, "later_close" if later else "none")
+    raise DailyBarsPlanError("daily_bars_multiday_retry_parent_unverified")
+
+
+def _retry_intents(conn: Connection, parent: uuid.UUID) -> list[RowMapping]:
+    """Every outbox row whose ledger names this parent (plan 3.2). No index yet (plan note)."""
+    return list(conn.execute(
+        ITEMS.where(pipeline_runs.c.stats["retry"]["parent"].astext == str(parent))
+    ).mappings().all())
+
+
+def _expired_unsent(row: RowMapping) -> bool:
+    """The consumer ended this intent before any reservation: no call was possible (plan 3.2)."""
+    reserved = row["stats"].get("reserved")
+    return (
+        row["status"] == "failed" and row["error_code"] == "daily_bars_batch_expired"
+        and row["attempted_at"] is None and row["finished_at"] is not None
+        and (reserved is None or (type(reserved) is int and reserved == 0))
+    )
+
+
+def _registry_row(conn: Connection, parent: uuid.UUID) -> RowMapping | None:
+    return conn.execute(
+        select(retry_registry).where(retry_registry.c.parent_outbox_id == parent)
+    ).mappings().first()
+
+
+def _retry_guard(conn: Connection, parent: uuid.UUID) -> list[RowMapping]:
+    """The one registration guard, run under the parent's advisory lock (plan 3.2).
+
+    The registry slot and the parent's intents must agree, and every intent must be a
+    terminal expired-unsent one; anything else is still holding the slot. Returns the
+    parent's intents (all expired and unsent when this returns).
+    """
+    current = _registry_row(conn, parent)
+    intents = _retry_intents(conn, parent)
+    ids = {row["id"] for row in intents}
+    if (current is None) != (not ids):
+        raise DailyBarsPlanError("daily_bars_multiday_retry_registry_mismatch")
+    if current is not None and current["retry_outbox_id"] not in ids:
+        raise DailyBarsPlanError("daily_bars_multiday_retry_registry_mismatch")
+    for row in intents:
+        if not _expired_unsent(row):
+            raise DailyBarsPlanError("daily_bars_multiday_retry_already_registered")
+    return intents
+
+
+def _retry_register(
+    conn: Connection, *, parent: RetryParent, owner: uuid.UUID, tag: str, now: dt.datetime,
+) -> None:
+    """Point the parent's slot at the intent enqueued in this same transaction (plan 3.2, 3.3)."""
+    stats = pipeline_runs.c.stats
+    intents = conn.execute(
+        select(outbox.c.id).join_from(outbox, pipeline_runs).where(
+            outbox.c.user_id == owner, outbox.c.trade_date == parent.day,
+            outbox.c.created_at == now, stats["retry"]["parent"].astext == str(parent.outbox_id),
+        )
+    ).scalars().all()
+    if len(intents) != 1:
+        raise DailyBarsPlanError("daily_bars_multiday_retry_registry_mismatch")
+    values: dict[str, object] = {
+        "retry_outbox_id": intents[0], "retry_class": parent.retry_class,
+        "parent_kind": parent.parent_kind, "evidence": parent.evidence, "tag": tag,
+        "registered_at": now,
+    }
+    try:
+        moved = conn.execute(retry_registry.update().where(
+            retry_registry.c.parent_outbox_id == parent.outbox_id,
+        ).values(re_registrations=retry_registry.c.re_registrations + 1, **values)).rowcount
+        if moved:
+            return
+        conn.execute(insert(retry_registry).values(
+            parent_outbox_id=parent.outbox_id, re_registrations=0, **values))
+    except IntegrityError:
+        # A second applicant that got past the advisory lock: the primary key lets one in.
+        raise DailyBarsPlanError("daily_bars_multiday_retry_already_registered") from None
+
+
 def allowance(conn: Connection, batch: MultidayBatch, scope: str,
               binding: tuple[uuid.UUID, uuid.UUID, uuid.UUID, str]) -> int:
     from app.ingest.daily_market_close import settled_gap
@@ -449,12 +736,24 @@ def allowance(conn: Connection, batch: MultidayBatch, scope: str,
 def protected(
     conn: Connection, owner: uuid.UUID, day: dt.date, licence: uuid.UUID, batch: MultidayBatch,
     *, codes: Sequence[str] = (), now: dt.datetime | None = None,
+    retry: RetryParent | None = None,
 ) -> set[str] | None:
     from app.ingest.daily_bars_consumer import HALT_CLEARED, ITEMS, _cleared_listed_prefix
     from app.ingest.daily_bars_empty import confirmed_empty
     from app.marketdata.daily_bars_recovery import prior_attempts
 
     parents = {}
+    uncertain: dict[str, uuid.UUID] = {}
+    if batch.retry_failed_page:
+        # Only the one named page is left out, and only for the caller that proved it (3.1):
+        # an unknown-result page through ``exempt_uncertain``, a settled one through
+        # ``exempt_settled``. Every other covering row still excludes the code.
+        if (retry is None or len(codes) != 1 or codes[0] != retry.code or day != retry.day):
+            raise DailyBarsPlanError("daily_bars_unverified_attempt")
+        if retry.settled:
+            parents[retry.code] = retry.outbox_id
+        else:
+            uncertain[retry.code] = retry.outbox_id
     if batch.recheck_settled_empty:
         if now is None:
             raise DailyBarsPlanError("daily_bars_empty_recheck_clock_missing")
@@ -466,7 +765,9 @@ def protected(
         parent = cleared_503_parent(conn, owner, licence, code, day, now)
         if parent is not None:
             parents[code] = parent
-    result = prior_attempts(conn, owner, day, exempt_settled=parents)
+    result = prior_attempts(
+        conn, owner, day, exempt_settled=parents, exempt_uncertain=uncertain or None,
+    )
     if result is not None and (batch.recheck_settled_empty or batch.recheck_settled_503):
         result.update(set(codes) - parents.keys())
     if result is None or not result:
@@ -487,21 +788,88 @@ def protected(
     return result
 
 
+def _retry_prepare(
+    conn: Connection, *, owner: uuid.UUID, licence: uuid.UUID, code: str, day: dt.date,
+    now: dt.datetime, batch: MultidayBatch,
+) -> tuple[RetryParent, dict[str, str]]:
+    """Registration-time checks of the retry mode, all before ``allowance()`` (3.1, 3.2, 3.4).
+
+    Returns the proven parent and the audit block for the new intent's ledger (3.7).
+    """
+    parent = retry_parent(conn, owner=owner, licence=licence, code=code, day=day, now=now)
+    if parent.tag == batch.tag:
+        raise DailyBarsPlanError("daily_bars_multiday_retry_tag_conflicts_parent")
+    if now < parent.finished_at + RETRY_DELAY:
+        raise DailyBarsPlanError("daily_bars_multiday_retry_too_early")
+    conn.execute(
+        text("SELECT pg_advisory_xact_lock(hashtext('multiday-retry'),hashtext(:parent))"),
+        {"parent": str(parent.outbox_id)},
+    )
+    # The slot comes before the coverage read: once a retry was sent, that is what refuses.
+    intents = _retry_guard(conn, parent.outbox_id)
+    today = now.astimezone(BEIJING).date()
+    for row in intents:
+        cap = row["stats"].get("call_cap")
+        if (isinstance(cap, dict) and cap.get("tag") == batch.tag
+                and row["created_at"].astimezone(BEIJING).date() == today):
+            # Same owner, day, list, scope, limit, tag and registration day: the expired
+            # unsent intent still holds that idempotency key, so nothing new can be enqueued.
+            raise DailyBarsPlanError("daily_bars_multiday_retry_intent_exists")
+    covered = protected(conn, owner, day, licence, batch, codes=[code], now=now, retry=parent)
+    if covered is None:
+        raise DailyBarsPlanError("daily_bars_unverified_attempt")
+    if code in covered:
+        raise DailyBarsPlanError("daily_bars_multiday_retry_other_attempt_covers")
+    return parent, {
+        "parent": str(parent.outbox_id), "class": parent.retry_class,
+        "parent_kind": parent.parent_kind, "evidence": parent.evidence,
+        "registered_at": now.isoformat(),
+    }
+
+
+def _retry_send_check(
+    conn: Connection, item: RowMapping, *, code: str, day: dt.date, now: dt.datetime,
+) -> RetryParent:
+    """Right before the call: this intent is the registered and still proven retry (plan 3.5)."""
+    from app.marketdata.daily_bars_outbox import parse_call_cap
+
+    record = item["stats"].get("retry")
+    named = record.get("parent") if isinstance(record, dict) else None
+    cap = parse_call_cap(item["stats"]["call_cap"])
+    try:
+        parent = retry_parent(
+            conn, owner=item["user_id"], licence=item["source_licence_id"], code=code,
+            day=day, now=now,
+        )
+        if not isinstance(named, str) or parent.outbox_id != uuid.UUID(named):
+            raise DailyBarsPlanError("daily_bars_unverified_attempt")
+    except (DailyBarsPlanError, ValueError):
+        # A parent that no longer proves, a ledger without a parent, an unparsable id.
+        raise DailyBarsPlanError("daily_bars_unverified_attempt") from None
+    if parent.tag == cap["tag"]:
+        raise DailyBarsPlanError("daily_bars_multiday_retry_tag_conflicts_parent")
+    current = _registry_row(conn, parent.outbox_id)
+    if current is None or current["retry_outbox_id"] != item["id"]:
+        raise DailyBarsPlanError("daily_bars_unverified_attempt")
+    return parent
+
+
 def check_page(
     conn: Connection, item: RowMapping, days: tuple[dt.date, ...], now: dt.datetime,
 ) -> uuid.UUID | None:
     from app.ingest import daily_market_close
-    from app.marketdata.daily_bars_outbox import parse_call_cap
+    from app.marketdata.daily_bars_outbox import RETRY_PREFIX, parse_call_cap
 
     stats = item["stats"]
     cap = parse_call_cap(stats["call_cap"])
     code, = stats["codes_filter"]
     scope, sessions, first = stats["multiday"].split(":")
     recheck_503 = scope.startswith(SETTLED_503_PREFIX)
+    retrying = scope.startswith(RETRY_PREFIX)
     batch = MultidayBatch(
         cap["tag"], cap["max_calls"], recheck_settled_empty=scope.startswith("empty-"),
-        page_days=1 if recheck_503 else DEFAULT_PAGE_DAYS,
-        recheck_settled_503=recheck_503,
+        page_days=1 if recheck_503 or retrying else DEFAULT_PAGE_DAYS,
+        recheck_settled_503=recheck_503, retry_failed_page=retrying,
     )
     if batch.recheck_settled_empty and len(days) != 1:
         raise DailyBarsPlanError("daily_bars_empty_recheck_single_day_only")
@@ -519,12 +887,18 @@ def check_page(
             or open_days(conn, days[0], day) != days
             or missing_days(conn, code, days[0], day) != set(days)):
         raise DailyBarsPlanError("daily_bars_multiday_scope_changed")
+    retry_of = None
+    if batch.retry_failed_page:
+        # Before any allowance is read: the parent is proven again from this intent's own
+        # ledger, the registry slot points at this intent, and the tag differs (plan 3.5).
+        retry_of = _retry_send_check(conn, item, code=code, day=day, now=now)
     binding = (owner, licence, item["receipt_id"], item["receipt_digest"])
     if not allowance(conn, batch, scope, binding):
         raise DailyBarsPlanError("daily_bars_call_cap_reached")
     for target in days:
         excluded = protected(
             conn, owner, target, item["source_licence_id"], batch, codes=[code], now=now,
+            retry=retry_of,
         )
         if (
             excluded is not None and code in excluded
@@ -540,7 +914,8 @@ def check_page(
         if parent is None:
             raise DailyBarsPlanError("daily_bars_unverified_attempt")
         return parent
-    return None
+    # The caller lets this one page through its older-attempt check (plan 3.5, step 5).
+    return retry_of.outbox_id if retry_of is not None else None
 
 
 def guard_previous(

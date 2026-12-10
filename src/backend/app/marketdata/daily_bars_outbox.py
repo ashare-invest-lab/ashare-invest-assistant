@@ -6,7 +6,7 @@ import datetime as dt
 import hashlib
 import re
 import uuid
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import TypedDict, TypeGuard
@@ -25,6 +25,8 @@ RECOVERY_APPROVED_AT: ContextVar[dt.datetime | None] = ContextVar(
     "RECOVERY_APPROVED_AT", default=None,
 )
 _CALL_CAP_TAG = re.compile(r"[A-Z0-9][A-Z0-9_-]{0,31}")
+#: BE-RETRY-UNCERTAIN-1209：单股单日单笔的重试意图带这个作用域前缀和一块 ``retry`` 审计。
+RETRY_PREFIX = "retry-"
 
 
 class CallCap(TypedDict):
@@ -144,6 +146,7 @@ def enqueue(
     recovery: str | None = None,
     approval: dict[str, object] | None = None,
     call_cap: CallCap | None = None,
+    retry: Mapping[str, object] | None = None,
 ) -> int:
     with _guard_delivery_writes(conn, universe):
         return _enqueue(
@@ -152,7 +155,7 @@ def enqueue(
             batch_seq=batch_seq, grant_reader=grant_reader, now=now, codes=codes,
             universe=universe, remaining=remaining,
             recovery=recovery, approval=approval, auto_cap=auto_cap, call_cap=call_cap,
-            multiday=multiday, history_expires_at=history_expires_at,
+            multiday=multiday, history_expires_at=history_expires_at, retry=retry,
         )
 
 
@@ -175,6 +178,7 @@ def _enqueue(
     recovery: str | None = None,
     approval: dict[str, object] | None = None,
     call_cap: CallCap | None = None,
+    retry: Mapping[str, object] | None = None,
 ) -> int:
     """Commit intent and its pipeline row together; DB is the durable queue.
 
@@ -206,12 +210,21 @@ def _enqueue(
         if (universe is not None or batch_seq != 0 or user_id is None or remaining is not None
                 or call_cap is None or call_cap["max_calls"] > 500
                 or not re.fullmatch(
-                    r"(?:(?:empty|503)-)?[0-9a-f]{64}:[0-9a-f]{64}:[0-9-]{10}", multiday,
+                    r"(?:(?:empty|503|retry)-)?[0-9a-f]{64}:[0-9a-f]{64}:[0-9-]{10}", multiday,
                 )):
             raise ValueError("invalid multiday scope")
         universe = "multiday_history"
     elif universe == "multiday_history":
         raise ValueError("missing multiday scope")
+    if (retry is not None) != (multiday is not None and multiday.startswith(RETRY_PREFIX)):
+        raise ValueError("a retry scope and a retry record go together")
+    if retry is not None and (
+        batch_kind != "backfill" or batch_seq != 0 or codes is None or len(codes) != 1
+        or window_trading_days != 1 or remaining is not None or recovery is not None
+        or approval is not None or auto_cap is not None or call_cap is None
+        or call_cap["max_calls"] != 1
+    ):
+        raise ValueError("a retry needs one code, one day and a single-call backfill batch")
     ingest.validate_backfill_universe(
         universe, batch_kind, codes,
         capped_list=call_cap is not None, window_trading_days=window_trading_days,
@@ -339,6 +352,8 @@ def _enqueue(
                          auto_scope=cell.scope_digest(auto_cap))
         if multiday is not None:
             stats["multiday"] = multiday
+            if retry is not None:
+                stats["retry"] = dict(retry)
             if history_expires_at is not None:
                 stats["history_expires_at"] = history_expires_at.isoformat()
         if call_cap is not None:

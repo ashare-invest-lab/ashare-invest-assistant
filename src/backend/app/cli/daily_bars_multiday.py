@@ -37,12 +37,17 @@ def main(argv: list[str] | None = None) -> int:
                       help="仅单日。复查先前已结算为空、后来有同证盘后成交回执的实际缺口。")
     mode.add_argument("--recheck-settled-503", action="store_true",
                       help="仅单股单日、单笔。为已结算且完成停闩维护的 HTTP 503 登记一次新意图。")
+    mode.add_argument("--retry-failed-page", action="store_true",
+                      help="仅单股单日、单笔（--page-days 1、--max-calls 1），tag 不得与父页相同。"
+                           "为已终态的「网络结果不明」或「200 空」页登记一次重试；"
+                           "--apply 之后消费者会真调一次，须先取得授权。")
     args = parser.parse_args(argv)
     try:
         batch = MultidayBatch(
             args.tag, args.max_calls, args.page_days,
             recheck_settled_empty=args.recheck_settled_empty,
             recheck_settled_503=args.recheck_settled_503,
+            retry_failed_page=args.retry_failed_page,
         )
         codes = [
             line.strip()
@@ -78,6 +83,8 @@ def main(argv: list[str] | None = None) -> int:
         f"remaining_calls={plan.available_calls} enqueued={plan.enqueued} "
         f"protected={plan.protected} uncertain_days={plan.uncertain_days} "
         f"page_days={batch.page_days} provider_page_limit=未验证"
+        + (f" retry_class={plan.retry_class} retry_evidence={plan.retry_evidence}"
+           if plan.retry_class is not None else "")
     )
     if plan.limit_issue:
         print(plan.limit_issue)

@@ -1,7 +1,7 @@
 # BE-RETRY-UNCERTAIN-1209：结果不明／200 空按码日有界重试（方案）
 
-- 抬头：2026-12-10 01:42 MST（America/Denver）｜执行人：ai.1（Claude）｜来源：tmux 派单 `BE-RETRY-UNCERTAIN-1209`。这是第 3 版：第 2 版按派单 `BE-RETRY-UNCERTAIN-PLAN-REV-1210` 和 ai.3 的反证（阻断项 B1–B4）修订，第 3 版按派单 `BE-RETRY-UNCERTAIN-PLAN-REV2-1210` 和组长的复审（阻断项 B5）修订。
-- 状态：**方案，未写代码。** 待组长复审第 3 版，通过后再实现。
+- 抬头：2026-12-10 03:50 MST（America/Denver）｜执行人：ai.1（Claude）｜来源：tmux 派单 `BE-RETRY-UNCERTAIN-1209`。这是第 3 版：第 2 版按派单 `BE-RETRY-UNCERTAIN-PLAN-REV-1210` 和 ai.3 的反证（阻断项 B1–B4）修订，第 3 版按派单 `BE-RETRY-UNCERTAIN-PLAN-REV2-1210` 和组长的复审（阻断项 B5）修订。
+- 状态：第 3 版于 2026-12-10 02:05 MST 裁定 PASS；**代码已按第 3 版实现**（同一分支，PR #921，draft），待非作者代码评审。第 1–8 节是评审通过的文字，没有改；实现与方案不一致或方案没写到的几处记在第 9 节。
 - 基线：`origin/main@9fe4a09e`，行号相对 `src/backend/`。写方案只读了代码；另在本机库跑过只读计数和逐笔核对（`BEGIN READ ONLY`，只出布尔值、计数和时间）。没有写入，没有真调麦蕊。
 
 ## 结论
@@ -242,6 +242,21 @@ B 类不要求后证。理由：本模式一次只处理一个码日，每一笔
 - 实现和测试不真调麦蕊；`--apply` 的执行以 3.10 的授权为前提。
 - 不读密钥／私有样本／股东代码；本文、测试与报告不含真实证券代码、价格、持仓、金额、口令、令牌、user_id、licence_id。
 - 推 `ds/` 分支、开 draft PR、不自合。
+
+## 9. 实现记录（2026-12-10，按第 3 版实现后补；不改上面各节的机制）
+
+| 处 | 方案怎么写 | 实际 | 处理 |
+|---|---|---|---|
+| B2 的形状（3.1、7.4） | `response.classification=data_missing`、`http_status=200` | 用例造出的真实账本没有 `response` 块：出箱 `failed / daily_bars_multiday_incomplete`，运行 `partial`，`reserved=settled=missing=1`，`target_results` 是 `empty_response` | 证明按真实形状写（`_settled_empty_page()`），用例 `test_retry_of_settled_empty_page_is_registered_once_and_sent_once` 钉住；真实数据上仍未见这个形状 |
+| A 类的 60 秒（3.4） | 不到 60 秒报 `daily_bars_multiday_retry_too_early` | 结果不明之后许可本身被暂停，且不短于 60 秒；这期间排期先报既有的 `data_licence_unavailable` | 代码路径 A、B 两类相同；`…_retry_too_early` 只在没有暂停的 B 类上测到（B1、B2 各一条） |
+| 码日已经不缺（3.9） | 只说不返回 0 页 | 需要一个标识 | 新增 `daily_bars_multiday_retry_not_missing`，预览和 apply 都抛 |
+| 重试页自己结果不明（第 4 节 A8） | 以它为父页，报 `…_retry_is_retry` | 既有的「结果不明」判定（`_failed_wire_matches()`）只认不带前缀的作用域，带前缀的页会走另一条路：落 HALT、停在 `halted` | `_failed_wire_matches()` 放行 `retry-` 前缀，重试页与普通页同路（`failed / daily_bars_network`，不落 HALT）。`empty-`、`503-` 两种既有复查页的行为没有动 |
+| 同 tag、同北京日的再申请（3.3） | `enqueue` 返回 0，报 `…_intent_exists` | 预览不经过 `enqueue` | 守卫之后显式判一次，预览与 apply 报同一个标识；`enqueue` 返回 0 时登记行找不到新意图，报 `…_registry_mismatch` |
+| 证明不过的先后（3.1） | 没写 | 「已发出过一次」与「另有已尝试页覆盖」同时成立时，先报哪一个 | 先查登记位（`…_already_registered`），再查覆盖（`…_other_attempt_covers`） |
+| 发送前的 tag 规则（3.5） | 再核一次，相同报 `…_retry_tag_conflicts_parent` | `check_page()` 里按此实现；经消费者发送时，同 tag 的意图会更早被该 tag 的额度预检拒绝（父页那一笔记在这个 tag 上），标识是 `daily_bars_call_cap_reached` | 两处都保留，都不发 |
+| **B1 同一批次的多个码日（3.2）** | 登记位是父页出箱行，一个父页一行 | 例行批一个出箱行覆盖当天全部代码：第 2 节的 B1-1、B1-2 是同一行（完成时刻相同） | **按方案实现：同一例行批只能重试其中一个码日**，第二个报 `…_already_registered`（用例 `test_retry_slot_of_a_routine_batch_is_one_for_the_whole_batch`）。要让每个码日各占一个登记位，需把登记位改成「父页 id＋代码」，这是对已评审机制的改动，待裁定 |
+
+另：登记表两个外键都是 `ON DELETE CASCADE`——删除用户的出箱行（`delete_user_data`）时登记随之删除，不会被登记行挡住（用例 `test_registration_does_not_block_deleting_the_owners_outbox_rows`）。权威查询没有索引（3.2 的注记），测试库上的耗时记在结果文件里，生产规模未测。
 
 ## 附：回读 SQL（只读，只出计数；表建成后在测试库上跑）
 

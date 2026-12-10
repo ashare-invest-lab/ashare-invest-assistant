@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from sqlalchemy import CheckConstraint, Column, DateTime, Table, UniqueConstraint, text
+from sqlalchemy import CheckConstraint, Column, DateTime, ForeignKey, Table, UniqueConstraint, text
+from sqlalchemy.dialects.postgresql import UUID
 
 from app.db.base import (
     APP,
@@ -112,5 +113,35 @@ halt_relatch_audit = Table(
     txt("old_status", nullable=False),
     txt("old_error_code"),
     UniqueConstraint("approval", "outbox_id"),
+    schema=APP,
+)
+
+
+#: BE-RETRY-UNCERTAIN-1209（方案 3.2）：每个父页一个登记位，是「一个父页至多一次发出过的重试」的
+#: 唯一依据。父页与当前重试意图都是出箱行；出箱行被删时登记随之删除（父页行没了，这个父页就再也
+#: 证明不了）。主键由登记方给出，不带服务端默认值。
+retry_registry = Table(
+    "daily_bars_retry_registry",
+    metadata,
+    Column(
+        "parent_outbox_id", UUID(as_uuid=True),
+        ForeignKey("app.daily_bars_outbox.id", ondelete="CASCADE"),
+        primary_key=True,
+    ),
+    Column(
+        "retry_outbox_id", UUID(as_uuid=True),
+        ForeignKey("app.daily_bars_outbox.id", ondelete="CASCADE"), nullable=False,
+    ),
+    txt("retry_class", nullable=False),
+    txt("parent_kind", nullable=False),
+    txt("evidence", nullable=False),
+    txt("tag", nullable=False),
+    ts("registered_at", nullable=False),
+    integer("re_registrations", nullable=False, server_default=text("0")),
+    UniqueConstraint("retry_outbox_id"),
+    one_of("retry_class", ["uncertain_network_result", "settled_empty"]),
+    one_of("parent_kind", ["multiday_page", "routine_batch"]),
+    one_of("evidence", ["later_close", "none"]),
+    CheckConstraint("re_registrations >= 0", name="re_registrations_nonnegative"),
     schema=APP,
 )
