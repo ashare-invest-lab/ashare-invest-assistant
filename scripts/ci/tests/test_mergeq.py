@@ -9,6 +9,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -206,6 +207,56 @@ def wait_for_idle(runtime: Path, rounds: int):
     heartbeat = runtime / "mergeq.heartbeat"
     wait_for_queue(lambda: queue_rounds(runtime) >= rounds and heartbeat.exists()
                    and "阶段=sleep " in heartbeat.read_text())
+
+
+def test_check_change_observer_stub_wakes_the_resident_before_poll(tmp_path: Path) -> None:
+    poll_interval = 180
+    with wake_queue(tmp_path, interval=poll_interval, pending_pr=True) as (runtime, env):
+        wait_for_idle(runtime, 1)
+        views = runtime / "test-views"
+        (runtime / "test-approved").write_text(HEAD_12)
+        watching, observed, release = Event(), Event(), Event()
+
+        def observe_checks() -> None:
+            # The test pauses this stub after it observes the check transition
+            # so it can verify that the resident still has not read it.
+            previous = views.read_bytes()
+            watching.set()
+            wait_for_queue(lambda: views.read_bytes() != previous)
+            observed.set()
+            assert release.wait(timeout=6)
+            notify_queue(env)
+
+        expected_merge = f"pr merge 12 -R test/example --merge --match-head-commit {HEAD_12}"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            observer = pool.submit(observe_checks)
+            try:
+                assert watching.wait(timeout=6)
+                changed_at = time.monotonic()
+                update = runtime / "test-views-next"
+                update.write_text(json.dumps({
+                    "12": {"headRefOid": HEAD_12, "statusCheckRollup": [
+                        {"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"},
+                    ]},
+                }))
+                update.replace(views)
+                assert observed.wait(timeout=6)
+                assert queue_rounds(runtime) == 1
+                assert not any(call.startswith(("approval ", "pr merge ")) for call in queue_calls(runtime))
+            finally:
+                release.set()
+            observer.result(timeout=6)
+
+        wait_for_idle(runtime, 2)
+        elapsed = time.monotonic() - changed_at
+        calls = queue_calls(runtime)
+        assert queue_rounds(runtime) == 2
+        assert len(pr_view_calls(calls)) == 2
+        assert [call for call in calls if call.startswith("approval ")] == [f"approval 12 {HEAD_12}"]
+        assert [call for call in calls if call.startswith("pr merge ")] == [expected_merge]
+        assert elapsed < poll_interval
+        print(f"observer stub: rounds 1 -> 2, approvals 0 -> 1, fake merges 0 -> 1, "
+              f"elapsed {elapsed:.3f}s, poll interval {poll_interval}s")
 
 
 @pytest.mark.parametrize("events", [2, 80], ids=["duplicate", "storm"])
