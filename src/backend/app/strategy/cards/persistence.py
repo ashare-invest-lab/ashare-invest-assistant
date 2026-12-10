@@ -25,7 +25,12 @@ from app.db.tables.strategy import (
     strategy_versions,
 )
 from app.strategy.cards.applicability import regime_source
-from app.strategy.cards.feature_meta import FeatureMeta, import_metadata, validate_keys
+from app.strategy.cards.feature_meta import (
+    FeatureMeta,
+    import_metadata,
+    lock_catalog_import,
+    validate_keys,
+)
 from app.strategy.cards.models import PendingImport
 from app.strategy.cards.preflight import preflight
 from app.strategy.cards.source_reviews import load_reviews, persist_reviews
@@ -91,10 +96,7 @@ def import_batch(
     reviews = load_reviews(registry, source_matrix)
     if metadata_rows is not None:
         validate_keys(metadata_rows, registry)
-    # A transaction-scoped lock serializes formal global-key imports, not user activity.
-    from sqlalchemy import text
-
-    conn.execute(text("select pg_advisory_xact_lock(714071)"))
+    lock_catalog_import(conn)
     persist_reviews(conn, registry, reviews)
     if metadata_rows is not None:
         import_metadata(conn, metadata_rows, registry)

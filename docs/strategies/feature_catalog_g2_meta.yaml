@@ -1,0 +1,21 @@
+features:
+  - feature_key: f.debt_ratio_pit
+    description: "资产负债率（时点自算）"
+    dimension: fundamental
+    spec_ref: F46
+  - feature_key: f.ocf_to_np_ttm_pit
+    description: "经营现金流与归母净利润之比（TTM，时点自算）"
+    dimension: fundamental
+    spec_ref: F45
+  - feature_key: f.pb_pit
+    description: "市净率（时点自算）"
+    dimension: fundamental
+    spec_ref: F47
+  - feature_key: f.pe_ttm_pit
+    description: "市盈率（TTM，时点自算）"
+    dimension: fundamental
+    spec_ref: F42
+  - feature_key: f.roe_ttm_pit
+    description: "净资产收益率（TTM，时点自算）"
+    dimension: fundamental
+    spec_ref: F44

@@ -14,6 +14,7 @@ from app.cli.daily_bars_halt_clear import main as daily_bars_halt_clear_main
 from app.cli.daily_bars_multiday import main as daily_bars_multiday_main
 from app.cli.daily_bars_recover import main as daily_bars_recover_main
 from app.cli.daily_bars_se1 import main as daily_bars_se1_main
+from app.cli.daily_g2_declare import main as daily_g2_declare_main
 from app.cli.delete_user_data import main as delete_user_data_main
 from app.cli.fund_flow_raw import main as fund_flow_raw_main
 from app.cli.income_statement_raw import main as income_statement_raw_main
@@ -41,6 +42,7 @@ COMMANDS: dict[str, Callable[[list[str]], int]] = {
     "daily-bars-se1": daily_bars_se1_main,
     "daily-bars-halt-clear": daily_bars_halt_clear_main,
     "cards-import": cards_import_main,
+    "daily-g2-declare": daily_g2_declare_main,
     "daily-bars-import-tdx": tdx_daily_main,
     "intraday-bars-import-tdx": tdx_intraday_main,
 }
@@ -53,6 +55,7 @@ def main(argv: list[str] | None = None) -> int:
             "用法：python -m app.cli delete-user-data --user-id <uuid> [--execute]\n"
             "      python -m app.cli master-bootstrap [--sources a,b]\n"
             "      python -m app.cli calendar-seed [--apply]\n"
+            "      python -m app.cli daily-g2-declare --catalog PATH [--apply]\n"
             "      python -m app.cli mairui-licence-bind --manifest <file> "
             "[--from-licence UUID] [--rollback] [--apply]\n"
             "      python -m app.cli fund-flow-raw {capture,read} --code CODE [--output FILE]\n"
