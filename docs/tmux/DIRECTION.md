@@ -806,3 +806,6 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
 - 边界：只读，DB 读 READ ONLY，查询只出计数；不调麦蕊、不补采、不改代码、不清 HALT、不动 outbox、不同步。不输出证券代码。
 - 交付：done/DAILY-GAP-CHECK-1210/DAILY-GAP-CHECK-1210.result.md。
 - 回执：完成后直接回执编排者，每单一行「单号｜状态｜≤30 字结论｜路径」，不写废话。
+
+## 02:58 MST 派单 → mcode（等 ai.1 期间）
+DAILY-REPORT-NOSOURCE-ROOT-1210 第一步：只读逐项分类（详见 BACKLOG 同名条），结果写 done/DAILY-REPORT-NOSOURCE-ROOT-1210/。上下文已 88%，先自行压缩再开工。ai.1 回执到了优先评审 BE-RETRY 实现。完成后直接回执编排者，一行。
