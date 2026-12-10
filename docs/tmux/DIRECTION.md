@@ -878,3 +878,8 @@ DAILY-REPORT-NOSOURCE-ROOT-1210 第一步：只读逐项分类（详见 BACKLOG 
 
 ## 2026-12-10 07:32 MST 裁定｜旧方案 PR #923
 - 选 A：编排者已关闭 #923，分支 ds/DAILY-NOSOURCE-1210 保留作历史。S1（PR #924@f3a43205）编排者已核，排 ai.1 QUOTES 实现之后复审。
+
+## 2026-12-10 08:00 MST 更正｜席位额度
+- 用户更正：没额度的是 Kimi（ai.2），不是 DeepSeek（ai.3）。ai.3（DeepSeek V4.1 Flash）恢复可派，当前空闲。
+- 组长当轮给 ai.3 派批量、机械类活（核对、计数、清单、只读探针），按 12-09 分工；深设计反证仍归 ai.1。ai.0/ai.4（Codex 周额度 2%）与 ai.2（Kimi）继续停派。
+- 回执：组员完工 tmux-bridge 直报 ai:0.5 并核送达。
