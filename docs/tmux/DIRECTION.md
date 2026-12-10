@@ -1025,3 +1025,14 @@ DAILY-REPORT-NOSOURCE-ROOT-1210 第一步：只读逐项分类（详见 BACKLOG 
 3. **C 不做。** 它要靠跳过运行时汇总怎么判，这一点没验证过，比 B 复杂，收益却一样。
 4. **C2 跟 C1 没有依赖，即日开工**，不用再等 C1。
 5. 「改走再改回会被放行」这个洞，即使不删 edited 也存在于现行批准器里，只是靠 edited 触发的重跑才盖住。CI-EFF-C1B 按门禁缺陷处理，优先级高于 C3–C5。
+
+## 2026-12-10 14:45 MST｜ai.3 的 opencode 升级到 2.0（用户 t2470u）
+目标：ai.3 的 opencode 从 1.19.6 升到 2.0，下载走 VPN 代理，不走本地直连；升级后接着做原会话里没做完的活。
+1. 先让 ai.3 把当前进度写进 cli-queue/handoff/ai3-1210.md，写清单号、做到哪一步、下一步做什么。
+2. 记下会话 ID：`ses_da7184a04ffecEDSkne7XjTGbj`，以面板上显示的为准。然后退出 opencode。
+3. 升级前，在该窗格里设置代理，指向 Windows 主机上的 VPN 端口 10808。WSL 是 NAT 模式，localhost 上的代理用不了，所以要用宿主机 IP：
+   `export WINHOST=$(ip route show default | awk '{print $3}'); export http_proxy=http://$WINHOST:10808 https_proxy=http://$WINHOST:10808 HTTP_PROXY=$http_proxy HTTPS_PROXY=$https_proxy`
+   设好后先 `curl -sI https://registry.npmjs.org | head -1` 验证代理是通的，再升级：`opencode upgrade`，或 `npm i -g opencode-ai@latest`。最后 `opencode --version` 应该显示 2.x。
+4. 重启：`opencode -s <会话ID>` 续上原会话，确认模型是 DeepSeek V4.1 Flash（max）。如果原会话续不上，就开新会话，第一句让它先读 handoff 文件。
+5. 续上后，向 ai:0.5 回执一行：「ai.3｜opencode 2.x 已续｜单号」。
+6. 只动 ai.3 这一个工具，不碰其他席位，不碰运行树。升级失败就回退原版本，报 BLOCKED。
