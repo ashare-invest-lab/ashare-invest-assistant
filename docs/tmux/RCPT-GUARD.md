@@ -34,23 +34,24 @@
 ```bash
 install -m 755 docs/tmux/tmux-bridge ~/.local/bin/tmux-bridge
 install -m 755 docs/tmux/rcpt-guard  ~/.local/bin/rcpt-guard
+cp -p ~/.bashrc ~/.bashrc.bak-1210
+printf '\ncommand -v rcpt-guard >/dev/null && rcpt-guard start >/dev/null 2>&1\n' >> ~/.bashrc
 (crontab -l 2>/dev/null; echo '@reboot /home/ys0210/.local/bin/rcpt-guard start') | crontab -
 ~/.local/bin/rcpt-guard start
 ~/.local/bin/rcpt-guard status
 ```
 
-回滚：`rcpt-guard stop`；`cp ~/.local/bin/tmux-bridge.bak-1210 ~/.local/bin/tmux-bridge`；`rm -f ~/.local/bin/rcpt-guard`；`crontab -l | grep -v 'rcpt-guard start' | crontab -`（去掉 @reboot 行）。
+回滚：`rcpt-guard stop`；`cp ~/.local/bin/tmux-bridge.bak-1210 ~/.local/bin/tmux-bridge`；`rm -f ~/.local/bin/rcpt-guard`；`cp ~/.bashrc.bak-1210 ~/.bashrc`；`crontab -l | grep -v 'rcpt-guard start' | crontab -`（去掉 @reboot 行）。
 
-## 开机／重启拉起（实际安装与实情）
+## 开机／重启拉起（实际采用 ③：`~/.bashrc` 幂等）
 
-- **已实际安装 crontab**：`@reboot /home/ys0210/.local/bin/rcpt-guard start`（`crontab -l` 可见）；`start` 幂等，重复执行输出 `already running`。
-- **实情**：本机 `cron` unit 为 enabled，但 `service cron status` = `cron is not running`，`ps` 无 cron 进程；因此该 @reboot 行要等 cron 启动才生效。systemd user 总线也不可用（`Failed to connect to bus`），user unit 当前装不上。
-- **可行替代（按优先级）**：
-  1. 由有权限的运维启动 cron：`sudo service cron start`（或 `sudo systemctl start cron`），之后现有 @reboot 行生效；
-  2. Windows 任务计划程序：登录时运行 `wsl.exe -u ys0210 -e /home/ys0210/.local/bin/rcpt-guard start`；
-  3. 登录 shell profile（如 `~/.profile`）追加 `/home/ys0210/.local/bin/rcpt-guard start`；`start` 幂等，不会起第二个。
-- systemd user unit（仅在总线可用时）：`ExecStart=%h/.local/bin/rcpt-guard run`、`Restart=always`、`WantedBy=default.target`；`systemctl --user enable --now rcpt-guard`，必要时 `loginctl enable-linger "$USER"`。
-- 守护用 `guard.pid` 去重；`guard.log` 只在有动作时创建/追加；`guard.out` 存放启动器输出。
+- 已在 `~/.bashrc` **末尾**追加（备份 `~/.bashrc.bak-1210`）：
+  `command -v rcpt-guard >/dev/null && rcpt-guard start >/dev/null 2>&1`
+  tmux 窗格是交互式非登录 shell，启动即执行；`start` 已存活时输出 `already running` 并被重定向，幂等。
+- crontab 行 `@reboot /home/ys0210/.local/bin/rcpt-guard start` **保留**；本机 cron unit enabled 但 `service cron status` = `cron is not running`，该行暂不生效（未删除）。
+- `.profile` 未改（非登录 shell 不执行）；systemd user 总线不可用（`Failed to connect to bus`）。
+- 自验：新开 tmux 窗格后 `pgrep -fc '[r]cpt-guard run'` = 1，pid 48740 不变；重复 `source ~/.bashrc` 仍 1；`guard.out` 0 字节，`guard.log` 无新增。
+- 守护用 `guard.pid` 去重；`guard.log` 只在有动作时追加；`guard.out` 存放启动器输出。
 
 ## 自验（2026-12-10，假窗格；生产守护不受影响）
 
@@ -63,7 +64,8 @@ install -m 755 docs/tmux/rcpt-guard  ~/.local/bin/rcpt-guard
 | ③ | `send` 卡住返回 2 并打印 STUCK | 首次复核 8s、补 Enter 间隔 3s；整段 **15s**；`rc=2`，stderr `tmux-bridge: STUCK: id=27f57006 still in input of %56 after 3 Enter`。 |
 | ④ | `send` 正常窗格返回 0 | 假提示窗格 `rc=0`，**9s**；窗格出现 `SUBMITTED`。 |
 
-生产守护：`rcpt-guard start` 后 pid 48740；`start` 重复执行输出 `already running`；`status` alive=True；targets `ai:0.0`–`ai:0.5`。`crontab -l` 有 `@reboot …rcpt-guard start`；但 cron 未运行（见上），替代方案已列。无人为回执时 `guard.log` 尚无动作，`guard.out` 为空。
+生产守护：`rcpt-guard start` 后 pid 48740；`start` 重复执行输出 `already running`；`status` alive=True；targets `ai:0.0`–`ai:0.5`。`crontab -l` 有 `@reboot …rcpt-guard start`；但 cron 未运行（见上），该行保留。无人为回执时 `guard.log` 尚无动作，`guard.out` 为空。
+`.bashrc` 自启：新开 tmux 窗格后 `pgrep -fc '[r]cpt-guard run'` = 1，pid 48740 不变；重复 `source ~/.bashrc` 仍 1；`guard.out` 0 字节，`guard.log` 无新增。
 
 ## 安全与限制
 
