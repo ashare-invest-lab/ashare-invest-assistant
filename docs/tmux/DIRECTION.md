@@ -875,3 +875,6 @@ DAILY-REPORT-NOSOURCE-ROOT-1210 第一步：只读逐项分类（详见 BACKLOG 
 - QUOTES-FAIL-RULE-IMPL-1210：ai.1 按 ds/QUOTES-FAIL-RULE-1210@9275db97 实现（新分支，测试点 1–13 全写，虚构码 999991–999995，不调麦蕊）；两条可改可不改的建议一并采纳；mcode 非作者代码评审；CI 全绿后直报我合入，再同步 8080。
 - 顺序：ai.1 先完成 DEPLOY-8080-BE-RETRY 验收 → QUOTES 实现 → S1 方案复审。
 - 回执：组员完工 tmux-bridge 直报 ai:0.5 并核送达；组长对本单 DONE/BLOCKED 一行直报编排者。Codex：ai.0/ai.4 无额度，未用。
+
+## 2026-12-10 07:32 MST 裁定｜旧方案 PR #923
+- 选 A：编排者已关闭 #923，分支 ds/DAILY-NOSOURCE-1210 保留作历史。S1（PR #924@f3a43205）编排者已核，排 ai.1 QUOTES 实现之后复审。
