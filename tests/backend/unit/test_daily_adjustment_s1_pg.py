@@ -7,13 +7,16 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
+from pydantic import SecretStr
 from sqlalchemy import Connection, Engine, RowMapping, func, insert, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 
+from app.cli import daily_adjustment
 from app.db.tables.licences import user_data_licences
 from app.db.tables.market import daily_bars, ex_rights_events, securities, trading_calendar
 from app.db.tables.realtime import pipeline_runs
@@ -124,6 +127,63 @@ def heads(conn: Connection) -> dict[date, RowMapping]:
 
 def event_rows(conn: Connection) -> int:
     return conn.scalar(select(func.count()).select_from(TABLE).where(C.kind == "ex_rights"))
+
+
+@pytest.mark.parametrize(
+    ("code", "apply", "reason"),
+    [
+        (CODE, False, "adjustment_apply_required"),
+        ("999991.BJ", True, "adjustment_unsupported_identity"),
+    ],
+)
+def test_cli_refuses_before_loading_inputs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    code: str, apply: bool, reason: str,
+) -> None:
+    def forbidden() -> None:
+        pytest.fail("rejected CLI input reached the key loader")
+
+    monkeypatch.setattr(daily_adjustment, "load_pytdx_keys", forbidden)
+    args = ["--owner", str(OWNER), "--code", code, "--start", str(START),
+            "--snapshot", str(tmp_path / "missing")]
+    if apply:
+        args.append("--apply")
+    assert daily_adjustment.main(args) == 1
+    assert capsys.readouterr().out == reason + "\n"
+
+
+def test_cli_registers_local_snapshot_and_freezes_owned_proof(
+    world: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    path = tmp_path / "gbbq"
+    content = framed([record(RIGHT_DAY)])
+    path.write_bytes(content)
+    digest = hashlib.sha256(content).hexdigest()
+    monkeypatch.setattr(daily_adjustment, "load_pytdx_keys", lambda: (0,) * 1042)
+    monkeypatch.setattr(gbbq, "datetime", SimpleNamespace(now=stamp(D2, 19).astimezone))
+    monkeypatch.setattr(af, "_persisted_at", lambda _: stamp(D2))
+
+    def isolated_engine(dsn: str) -> Engine:
+        assert dsn == "disposable-test-db"
+        return world
+
+    monkeypatch.setattr(daily_adjustment, "Settings", lambda *, _env_file: SimpleNamespace(
+        database_url=SecretStr("disposable-test-db"),
+    ))
+    monkeypatch.setattr(daily_adjustment, "engine_for", isolated_engine)
+    result = daily_adjustment.main([
+        "--owner", str(OWNER), "--code", CODE, "--start", str(START), "--snapshot", str(path),
+        "--complete-sha256", digest, "--apply",
+    ])
+    assert result == 0
+    assert capsys.readouterr().out == "adjustment_factor_registered\n"
+    with world.begin() as conn:
+        event = heads(conn)[RIGHT_DAY]
+        proof = freeze(conn, D2)
+        assert set(proof) == FROZEN_KEYS and str(event.id) in proof["dependency_ids"]
+        accepted = inputs.latest_complete_observation(conn, OWNER, CODE)
+        assert accepted is not None and accepted.stats["evidence"] == event.payload["evidence"]
 
 
 def test_two_reports_and_source_receipts(world: Engine, monkeypatch: pytest.MonkeyPatch,
