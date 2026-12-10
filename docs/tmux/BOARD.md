@@ -219,3 +219,6 @@
 2026-12-10 15:01 MST｜CI-EFF-C3-DATA-1210｜DONE｜ai.2（Kimi，send id=9d6c6612）：最慢片（片 5）P50 28.35 分钟；建议先做 6 片影子重排，不直接跳 8 片。数据与建议表在结果文件，供 ai.1 实施 C3 时取用（C3 排在 S2 方案之后）。｜done/CI-EFF-C3-DATA-1210/result.md
 2026-12-10 15:01 MST｜CI-EFF-C5-PREP-1210｜WIP｜派 ai.2（Kimi）：按反证「需改」做 C5 只读预检（实际文件清单、纯 Markdown 是否已能走现有 docs-only、精确到文件的白名单建议、轻量路线最小检查集、secret-scan 无条件保留）。｜pane/CI-EFF-C5-PREP-1210.md
 2026-12-10 15:01 MST｜坑｜ai.1 的 Claude 会话遇 API Error: Connection dropped (ECONNRESET)，面板出现「Resend your message to try again」；第一次补回车无效，隔约 20 秒再补一次后恢复继续干活。后续见该提示先等几秒再补回车。｜—
+
+2026-12-10 15:08 MST｜CI-EFF-C5-PREP-1210｜DONE｜ai.2（Kimi，send id=d90d9df9）：不需要新增白名单——docs/tmux/BOARD.md 已可走现有 docs-only；但当前看板分支另含两份 pane/*.out.full.txt，整体实测 docs_only=false，仍须全量；最小检查集沿用现有 docs-only，secret-scan 的 PR range／逐提交扫描／selftest／汇总／push／每日扫描全部保留。结论交 ai.4 实施 C5 时取用（C5 排 C1B 之后）。｜done/CI-EFF-C5-PREP-1210/result.md
+2026-12-10 15:08 MST｜EXTERN-STUDY-GAP-1210｜WIP｜15:05 节（orch/tmux-direction@7ed39160）：原题已推到 docs/tmux/extern/extern-study-questions.md；派 ai.2（非作者）把 #930 作答与原题逐题对照，标已答／部分答／偏题，产出 done/EXTERN-STUDY-ROOT1209/gap.md；有缺口交 ai.3 补答走 docs-only PR，组长合入；排在 S2 与 CI-EFF-C1B 之后。｜pane/EXTERN-STUDY-GAP-1210.md
