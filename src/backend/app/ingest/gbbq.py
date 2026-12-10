@@ -139,6 +139,8 @@ def decode_gbbq(content: bytes, keys: Sequence[int]) -> list[GbbqEvent]:
 def _project_pytdx_table(raw: bytes, package_version: str) -> bytes:
     used = 1042 * 4
     if len(raw) == used:
+        if package_version == _PYTDX_PROJECTED_VERSION:
+            raise GbbqRefused("pytdx_layout_changed_decide")
         return raw
     if len(raw) != 1044 * 4:
         raise GbbqRefused("invalid_keys")
@@ -182,7 +184,9 @@ def load_pytdx_keys() -> tuple[int, ...]:
         raw = bytes.fromhex(gbbq_reader.GbbqReader.hexdump_keys)
     except ValueError as exc:
         raise GbbqRefused("invalid_keys") from exc
-    package_version = _installed_pytdx_version(gbbq_reader.__file__) if len(raw) == 1044 * 4 else ""
+    if len(raw) not in (1042 * 4, 1044 * 4):
+        raise GbbqRefused("invalid_keys")
+    package_version = _installed_pytdx_version(gbbq_reader.__file__)
     projected = _project_pytdx_table(raw, package_version)
     return struct.unpack("<" + "I" * (len(projected) // 4), projected)
 

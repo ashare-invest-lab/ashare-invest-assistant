@@ -131,6 +131,7 @@ def test_two_reports_and_source_receipts(world: Engine, monkeypatch: pytest.Monk
     one = snapshot(path, D1, [record(RIGHT_DAY)])
     two = snapshot(path, D2, [record(RIGHT_DAY), record(D1, category=2)])
     first = produce(world, monkeypatch, D1, one)
+    assert produce(world, monkeypatch, D1, one, minute=21) == first
     with world.begin() as conn:
         proof = freeze(conn, D1)
         assert set(proof) == FROZEN_KEYS and proof["version_id"] == str(first)
@@ -406,6 +407,8 @@ def test_pytdx_projection_is_exact_and_auditable(monkeypatch: pytest.MonkeyPatch
     packaged = bare + tail
     monkeypatch.setattr(gbbq, "_PYTDX_LAYOUT_SHA256", hashlib.sha256(packaged).hexdigest())
     assert gbbq._project_pytdx_table(bare, "native") == bare
+    with pytest.raises(GbbqRefused, match="pytdx_layout_changed_decide"):
+        gbbq._project_pytdx_table(bare, "1.72")
     assert gbbq._project_pytdx_table(packaged, "1.72") == bare
     assert "version=1.72 omitted_bytes=8" in caplog.text
     assert hashlib.sha256(tail).hexdigest() in caplog.text
