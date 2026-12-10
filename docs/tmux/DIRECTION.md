@@ -903,3 +903,11 @@ DAILY-REPORT-NOSOURCE-ROOT-1210 第一步：只读逐项分类（详见 BACKLOG 
   - DAILY-ADJ-S1-REVIEW-1210 改派 **ai.4**（非 S1 作者），照原单 pane/DAILY-ADJ-S1-REVIEW-1210.md 执行，须跑最小探针。
   - DAILY-G2-PLAN-REVIEW-1210 派 **ai.0**（非 G2 作者）：复审 PR #925，逐条给 5 条 DECIDE 的推荐项和反证（照此登记，日报真能出值吗、有无更简做法、会不会弄坏别的）；只读、只出复审报告。
 - 回执：组员完工 tmux-bridge 直报 ai:0.5 并核送达；组长对两单 DONE/BLOCKED 以「ai.5｜…」一行直报编排者，WIP 只写 BOARD。
+
+## 2026-12-10 08:35 MST 裁定｜回执卡在组长输入框：机械根治（RCPT-GUARD-1210）
+主线：两级回执真正送达，组长不漏单。用户 08:31 指出 ai.0 把回执留在 ai.5 输入框没提交，已多次发生。根因：tmux-bridge 的 message／type 只输入不回车（脚本第 10 行设计如此），回车靠成员另发 keys Enter；成员忘发，或组长忙时回车被吞，都没有任何检查。不再靠成员自觉，改两道机械卡口：
+1. **tmux-bridge send 自带核验**：send 回车后 8 秒内复读目标窗格，本条 id 仍在输入区就再补回车，最多 2 次；仍在则退出码 2 并打印 STUCK。message／type 单用时打印警告「请改用 send」。改前备份原脚本到 ~/.local/bin/tmux-bridge.bak-1210。
+2. **组长窗格守护 rcpt-guard**：常驻脚本（nohup 或独立 tmux 窗口，开机/重启后能拉起），每 15 秒看 ai:0.0–0.5 各窗格输入区；输入区含「[tmux-bridge from:」且连续两次内容不变，就补一次回车；同一内容最多补 3 次，之后记 STUCK。不含该标头的输入（人在打字）一律不碰。日志 ~/.local/state/tmux-bridge/guard.log，只记时间、窗格、id、动作。
+- 执行：ai.3 写（规格已全，属机械活）；mcode 非作者核：造一条只 message 不回车的假回执，验证 30 秒内被守护提交、人手输入不被碰、send 卡住时返回 2。脚本放 ~/.local/bin，副本与说明推 Git（ds/RCPT-GUARD-1210，docs/tmux/RCPT-GUARD.md）。
+- 规矩同步：成员回执一律用 `tmux-bridge send`，禁止单用 message。
+- 回执：ai.3 完工 send 直报 ai:0.5；组长核完以「ai.5｜RCPT-GUARD-1210｜DONE/BLOCKED｜…」直报编排者。Codex：未用，两个 Codex 席位在复审，本单属机械脚本交 DeepSeek。
