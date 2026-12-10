@@ -1,12 +1,16 @@
 # BE-RETRY-UNCERTAIN-1209：结果不明／200 空按码日有界重试（方案）
 
-- 抬头：2026-12-09 22:36 MST（America/Denver）｜执行人：ai.1（Claude）｜来源：tmux 派单 `BE-RETRY-UNCERTAIN-1209`（BACKLOG 2026-12-09 21:50 MST 补单）。
-- 状态：**方案，未写代码。** 待 ai.2 对抗反证（照这样修，缺口会不会真消失、会不会重复扣额度），通过后再实现。
-- 基线：`origin/main@9fe4a09e`，行号相对 `src/backend/`。写方案只读了代码；另在本机 8080 库跑过只读计数（`BEGIN READ ONLY`，只出计数，22:22–22:35 MST）。没有写入，没有真调麦蕊。
+- 抬头：2026-12-10 01:16 MST（America/Denver）｜执行人：ai.1（Claude）｜来源：tmux 派单 `BE-RETRY-UNCERTAIN-1209`。这是第 2 版，按派单 `BE-RETRY-UNCERTAIN-PLAN-REV-1210` 和 ai.3 的反证（阻断项 B1–B4）修订。
+- 状态：**方案，未写代码。** 待 ai.3 复审，通过后再实现。反证人自 2026-12-10 00:15 MST 起是 ai.3。
+- 基线：`origin/main@9fe4a09e`，行号相对 `src/backend/`。写方案只读了代码；另在本机库跑过只读计数和逐笔核对（`BEGIN READ ONLY`，只出布尔值、计数和时间）。没有写入，没有真调麦蕊。
 
 ## 结论
 
-给 `daily-bars-multiday` 加一个显式模式 `--retry-failed-page`：**单股、单日、单笔**，一次命令只管一个码日。它只对已经终态的「网络结果不明」页或「200 空」页登记**一次**新意图；旧页、旧保留、历史行一个字节都不改；重试关系写在新意图自己的账本里。不带这个开关时，排期与保护行为和现在完全一样。
+**存在文件 HALT／STOP 时，消费者 `reserve()` 会挡住重试，本模式不可用**（`app/ingest/daily_bars_consumer.py:504-507`、`:728-729`）。下面 5 个候选不是随时可发。
+
+给 `daily-bars-multiday` 加一个显式模式 `--retry-failed-page`：**单股、单日、单笔**，一次命令只管一个码日。它只对已经终态的「网络结果不明」页或「200 空」页登记**一次发出过的重试**；旧页、旧保留、历史行一个字节都不改；登记关系和审计写在新表和新意图自己的账本里。不带这个开关时，排期与保护行为和现在完全一样。
+
+第 2 版相对第 1 版改了五处：登记守卫改为「父页登记表＋唯一登记位」，是唯一的权威守卫（阻断项 B1）；A 类父页证明的 binding 和批次由父页行自身重建，已结算的例行批父页走现有的 `exempt_settled`（阻断项 B2）；定下重试意图的身份和再登记规则（阻断项 B3）；「5 个可重试」改为「最多 5 个候选」并附逐笔核对（阻断项 B4）；补上授权出处、驱动路径和 HALT 声明。
 
 ## 1. 为什么现在补不上（代码事实）
 
@@ -16,124 +20,216 @@
 | 豁免只认已结算的父页（`reserved == settled`）；结果不明的页是 `reserved=1, settled=0`，永远豁免不了 | `app/marketdata/daily_bars_recovery.py:227-231` |
 | 例行批里的 200 空只有「后来有同证盘后成交回执」才豁免 | `app/ingest/daily_bars_empty.py:19-67, 70-168` |
 | 已尝试的 multiday 页再被取到，只判 `daily_bars_uncertain_attempt_no_retry` 并落 HALT，不会重发 | `app/ingest/daily_bars_consumer.py:497-501` |
-| 先例：`--recheck-settled-503` 就是单股单日单笔、只登记一次、发送前再验父页 | `app/ingest/daily_bars_multiday.py:174-196, 538-542`、`app/ingest/daily_bars_503.py:15-80` |
+| 新登记的 multiday 行不写 `reserved`，要到消费者 `reserve()` 才出现 | `app/marketdata/daily_bars_outbox.py:340-349` |
+| 出箱幂等键含登记日 `d=` 和 `call_cap=<tag>`；键已存在时 `enqueue` 直接返回 0 | `app/marketdata/daily_bars_outbox.py:255-260, 295-318` |
+| `allowance()` 只按 tag 记账；重复保留检查只看同一意图里的页位置。两者都不跨意图 | `app/ingest/daily_bars_multiday.py:418-446`；`app/ingest/daily_bars_consumer.py:768-770` |
+| `_isolated_failure()` 校验 `(user_id, source_licence_id, receipt_id, receipt_digest) == binding`，并用父页原来的 tag 和 max_calls 算 `_page_key()` | `app/ingest/daily_bars_multiday.py:373-374, 304-310, 413` |
+| 先例：`--recheck-settled-503` 是单股单日单笔、只登记一次、发送前再验父页 | `app/ingest/daily_bars_multiday.py:174-196, 538-542`；`app/ingest/daily_bars_503.py:25-79` |
 
-## 2. 现在还缺哪些（本机只读计数，2026-12-09 22:22–22:25 MST）
+## 2. 候选（最多 5 个）与逐笔核对
 
-| 交易日 | 仍缺（multiday 口径） | 结果不明的 multiday 页 | 例行批判为 `empty_response` | 没有任何已尝试页 |
-|---|---|---|---|---|
-| 12-08 | 4 | 1 | 2 | 1 |
-| 12-09 | 2 | 1 | 1 | 0 |
+12-08 仍缺 4 个码日，12-09 仍缺 2 个（multiday 口径）。按类别：
 
-- G1BF 自己的 4998 页全部 done（12-08 收尾 598 页、12-09 收尾 4400 页），没有失败页；上面两页「结果不明」属于更早的 tag。
-- 三个 `empty_response` 码日都没有后证（同许可、当日收盘后、取回时间晚于那页完成的行情快照为 0）；这三只股票 12 月各有 5–6 根日线、0 根停牌。
-- 12-08「从未请求」的那一个：当天没有任何出箱行点名它，12-08 起也没有它的出站流水。它不是重试问题（见第 5 节）。
+| 类别 | 数量 | 说明 |
+|---|---|---|
+| A　结果不明的 multiday 页 | 2 | 12-08 一个，12-09 一个，属于更早的 tag |
+| B1　例行批判为 200 空 | 3 | 12-08 两个，12-09 一个；都没有后证 |
+| B2　写成 200 空的 multiday 页 | 0 | 当前库里没有这个形状 |
+| 从未请求 | 1 | 12-08 的一个，没有任何出箱行点名它；不属于重试，另单处理 |
+
+逐笔核对（2026-12-10 01:11 MST，只读 SQL，只出布尔值和计数）：
+
+| 编号 | 类别 | 交易日 | 父页形状 | 该页的出站流水：条数／合格条数 | 另有已尝试页覆盖同一天 | 现在仍缺 | 许可与最近一条成功页相同 | 父页完成（北京时间） |
+|---|---|---|---|---|---|---|---|---|
+| A-1 | A | 12-08 | 通过 | 1／1 | 0 | 是 | 是 | 12-08 18:10:48 |
+| A-2 | A | 12-09 | 通过 | 1／1 | 0 | 是 | 是 | 12-09 18:33:49 |
+| B1-1 | B1 | 12-08 | 通过 | 1／1 | 0 | 是 | 是 | 12-08 17:15:28 |
+| B1-2 | B1 | 12-08 | 通过 | 1／1 | 0 | 是 | 是 | 12-08 17:15:28 |
+| B1-3 | B1 | 12-09 | 通过 | 1／1 | 0 | 是 | 是 | 12-09 17:15:30 |
+
+这张表只核对了能用 SQL 表达的条件。下面这些没有核对，**逐笔以实现后的 `retry_parent()` 为准**：流水行 id 与幂等键的派生关系、`_page_key()` 是否吻合、例行批父页的 `routine()` 判定、响应识别时刻是否落在尝试窗口内、60 秒间隔、当时有没有 HALT／STOP、当前回执是否有效。所以这 5 个是**候选上界**，不是「已验证可重试」。
 
 ## 3. 方案
 
-### 3.1 什么样的页可以重试
+### 3.1 父页证明 `retry_parent()`
 
-两类父页都要同时满足：
+三类父页都要同时满足：
 
 - 一次只处理一个码日：清单恰一个代码、`--start == --end`、`--page-days 1`、`--max-calls 1`，否则 `daily_bars_multiday_retry_single_call_only`。
-- 父页与本次同一 owner、同一许可，已终态（`finished_at` 非空且不晚于现在），且自己不是重试页（账本里没有 `retry`）——重试不能再被重试。
-- 该码日除了这一个父页，没有别的已尝试页覆盖；有就照旧被保护，不登记。
+- 父页与本次同一 owner、同一许可。同一许可只比 `source_licence_id` 与本次的 `grant.licence_id`，**回执可以不同**。父页已终态（`finished_at` 非空且不晚于现在），且自己不是重试页（账本里没有 `retry`）。
+- 该码日除了这一个父页，没有别的已尝试页覆盖。判定方式同 `prior_attempts()`：按计划页覆盖，或同一交易日的无账本旧清单；有就照旧被保护，报 `daily_bars_multiday_retry_other_attempt_covers`。
 
 | 类 | 父页形状 | 证明 |
 |---|---|---|
-| A 网络结果不明 | multiday 回补页：`failed`、父运行 `daily_bars_network`、`response.network_result=uncertain_network_result`、`reserved=1, settled=0`、`plan=[[code, D, D]]` | 复用 `_isolated_failure()`（`daily_bars_multiday.py:356-415`）：恰一条流水、`status=failed`、无 HTTP 码、`mairui_code=uncertain_network_result`、时间落在尝试窗口内、幂等键吻合 |
-| B1 200 空·例行批 | 例行批 `done`：`reserved == len(plan) == settled`，`target_results` 恰含 `{code, D, empty_response}` | `confirmed_empty()` 去掉最后一项「后证」的那个检查（`daily_bars_empty.py:127-165`）：恰一条 `status=done, http_status=200`、无业务码的流水 |
-| B2 200 空·multiday 页 | multiday 回补页：`failed`、`reserved=settled=1`、`response.classification=data_missing`、`http_status=200`、`plan=[[code, D, D]]` | 仿 `cleared_503_parent()` 新写一个：恰一条 `done / 200 / 无业务码` 的流水。本机现存数据里没有这一形状，列进来是为了把这一类补齐 |
+| A　网络结果不明 | multiday 回补页：`failed`、父运行 `daily_bars_network`、`response.network_result=uncertain_network_result`、`reserved=1, settled=0`、`plan=[[code, D, D]]` | `_isolated_failure()`（`daily_bars_multiday.py:356-415`）。**binding 和批次由父页行自身重建**：binding 取父页行的 `(user_id, source_licence_id, receipt_id, receipt_digest)`，批次取父页行 `stats.call_cap` 的 tag 与 max_calls 构成的 `MultidayBatch`（`_page_key()` 用它，`:304-310`、`:413`）。不用本次重试 grant 的 binding，所以 A-1、A-2 这两个更早 tag 的父页不会因为回执与现在的不同被误拒 |
+| B1　200 空，例行批 | 例行批 `done`：`reserved == len(plan) == settled`，`target_results` 恰含 `{code, D, empty_response}` | `confirmed_empty()` 去掉最后一项「后证」的那个检查（`daily_bars_empty.py:82-164`）：恰一条 `status=done, http_status=200`、无业务码的流水 |
+| B2　200 空，multiday 页 | multiday 回补页：`failed`、`reserved=settled=1`、`response.classification=data_missing`、`http_status=200`、`plan=[[code, D, D]]` | 仿 `cleared_503_parent()` 新写一个：恰一条 `done / 200 / 无业务码` 的流水。当前库里没有这个形状，列进来是为了把这一类补齐 |
 
-B 类不要求有后证。理由：本模式一次只处理一个码日，每一笔都由编排者逐个批准，批准就是控制点；对真停牌的股票多发一次，代价是 1 次请求、结果仍是空或落成停牌行。有没有后证照常记进审计，并打印在预览里（`retry_evidence=later_close|none`），供批准的人参考。**如果裁定要求「有据才重试」，第 2 节的三个 `empty_response` 码日现在都不合格，缺口不会消失。**
+**豁免走哪条路**（阻断项 B2）：A 类父页是 `reserved=1, settled=0`，由新增的 `exempt_uncertain` 豁免；B1 类父页已结算，由现有的 `exempt_settled` 豁免（`daily_bars_recovery.py:227-231`）。排期（`schedule()`）和发送前（`check_page()`）都**先取父页，再调 `protected()`，并把对应的豁免表传进去**。`check_page()` 现在是先 `protected()`（`:525-537`）后 503 分支（`:538-542`）；重试分支要排在 `protected()` 之前，否则 B1-1 到 B1-3 会先在 `daily_bars_unverified_attempt` 被误拒。
 
-### 3.2 次数与间隔
+B 类不要求后证。理由：本模式一次只处理一个码日，每一笔都要单独批准（见 3.10），批准就是控制点；对真停牌的股票多发一次，代价是 1 次请求，结果仍是空或落成停牌行。有没有后证照常记进审计并打印在预览里（`retry_evidence=later_close|none`）。**如果裁定要求「有据才重试」，B1-1 到 B1-3 现在都不合格。**
 
-- **次数：每个父页最多登记一次已发送的重试。** 登记前在父页 id 的咨询锁内先查「这个父页有没有已被尝试或已保留额度的重试意图」，有就拒绝（`daily_bars_multiday_retry_already_registered`）。没发出去就过期的重试意图不算数，因为没扣额度，可以再登记。加上「重试页不能再当父页」，每个码日总共最多多发 1 次。这个次数是本方案自定的，没有上游文档可引。
+### 3.2 登记守卫：父页登记表是唯一权威（阻断项 B1）
+
+新表 `app.daily_bars_retry_registry`（需要一次迁移，只加表，不动旧表）：
+
+| 列 | 约束 | 含义 |
+|---|---|---|
+| `parent_outbox_id` | 主键，引用出箱 id | 登记位：一个父页一行 |
+| `retry_outbox_id` | 唯一、非空，引用出箱 id | 当前那次重试意图 |
+| `retry_class`、`parent_kind`、`evidence`、`tag`、`registered_at` | 非空 | 审计：类别、父页种类、有无后证、tag、时间 |
+| `re_registrations` | 非空，默认 0 | 过期未发之后重新登记的次数 |
+
+- **登记在一个事务里完成**：取父页 id 上的咨询锁 → 查这个父页的全部重试意图 → 查登记表 → `enqueue` → 写登记行。任何一步失败整体回滚，意图和登记行同生同灭。
+- **唯一登记位**就是主键。即使两个申请绕过了咨询锁，也只有一个能插入，另一个报 `daily_bars_multiday_retry_already_registered`。
+- **权威查询**（锁内）：这个父页的所有重试意图里（出箱行，其运行的账本里 `retry.parent` 等于父页 id），只要有一行不是「终态过期未发」，就拒绝，报 `daily_bars_multiday_retry_already_registered`。
+  - 终态过期未发：`status = failed`、`error_code = daily_bars_batch_expired`、`attempted_at` 为空、`reserved` 缺失或为 0、`finished_at` 非空（消费者取件时判过期，`daily_bars_consumer.py:510-511`）。
+  - 其它一切 都算占着登记位：排队中、运行中、`halted`、没写 `finished_at`、曾保留额度、曾尝试（含发出后成功或失败）。**刚登记、还没被消费者保留的意图（`reserved` 尚未写入）也在内。**
+  - 登记表与查询必须一致：有登记行却找不到它指向的意图、登记行指向的意图属于别的父页、有意图却没有登记行，都报 `daily_bars_multiday_retry_registry_mismatch`。登记行指向的意图不是终态过期未发，属于上面那条「占着登记位」，报 `…_already_registered`。
+- 这条查询是**唯一**守卫。`allowance()` 和重复保留检查都不跨意图，第 1 版把它们当兜底是错的，已删。
+- 发送前（`check_page()` 的重试分支）再核一次：本意图就是登记表当前指向的那一个，否则 `daily_bars_unverified_attempt`，不发。
+
+### 3.3 重试意图的身份与再登记规则（阻断项 B3）
+
+- **身份**：一次重试意图就是一条出箱行。幂等键按现有规则生成（owner、交易日、窗口、代码、universe、登记日 `d=`、`md=` 作用域、额度上限、tag；`daily_bars_outbox.py:255-260`），账本里带 `retry.parent`。一个父页在同一时刻只有一个「当前意图」，就是登记表指向的那一个。
+- **再登记**：只有当前意图是终态过期未发时才允许，并且**必须换一个 tag，或等到下一个北京日**（二者任一都会让幂等键不同）。做法是新建意图、把登记行改指向新意图、`re_registrations` 加 1；旧的那条过期行不动。不复用旧意图重新武装。
+- 三种再申请的期望：
+
+| 情形 | 结果 |
+|---|---|
+| 同 tag、同北京日，上一笔已过期未发 | 幂等键已被过期行占着，`enqueue` 返回 0：报 `daily_bars_multiday_retry_intent_exists`，不新建行，登记表不变 |
+| 换 tag（或到了下一个北京日），上一笔已过期未发 | 允许：新意图 1 条，登记行改指向它，`re_registrations = 1` |
+| 上一笔已经发出，不论结果 | 永远拒绝：`daily_bars_multiday_retry_already_registered`，0 新建 |
+
+### 3.4 次数与间隔
+
+- **次数：每个父页最多一次发出过的重试**，由 3.2 的查询和登记位保证；重试页不能再当父页。过期未发的不算，因为它没扣额度。这个次数是本方案自定的，没有上游文档可引。
 - **间隔下限：父页完成 60 秒之后。** 不到就拒绝（`daily_bars_multiday_retry_too_early`）。60 秒的出处是本系统现有的等待值：消费者收到响应后等 60 秒再续（`daily_bars_consumer.py:1004`），结果不明之后给许可的暂停也不短于 60 秒。上游一次在途请求多久落定，**未验证**。
 - **间隔上限：不设。** 只有一次，何时发由批准的时点决定；意图只在登记当日有效（消费者要求同日，否则 `daily_bars_batch_expired`，`daily_bars_consumer.py:725-727`），盘中与北京 17:00–17:45 照旧延后。要上限请裁定一个值。
-- **发送前再验一次。** `check_page()` 在保留额度之前把 3.1 和 3.2 的条件原样再查一遍（同 503 模式，`daily_bars_multiday.py:538-542`）。
 
-### 3.3 为什么不会重复扣额度
+### 3.5 发送前再验一次
+
+`check_page()` 的重试分支在保留额度之前按这个顺序做，任何一步不过都报 `daily_bars_unverified_attempt`，不发：
+
+1. 按意图自己的账本重建批次，作用域前缀是 `retry-`。
+2. 从账本里的 `retry.parent` 重新取父页，重跑 3.1 的全部证明。
+3. 登记表里这个父页的当前意图就是本意图。
+4. 调 `protected()`，A 类传 `exempt_uncertain`，B 类传 `exempt_settled`；结果里不能有这个代码（没有别的已尝试页覆盖）。
+5. `guard_previous()` 放过父页（`daily_bars_multiday.py:546-566`；消费者 `:764-767`），其余检查照旧。
+
+### 3.6 为什么不会重复扣额度
 
 1. 旧页不会重发：已尝试的 multiday 页再被取到只判 `daily_bars_uncertain_attempt_no_retry` 并落 HALT（`daily_bars_consumer.py:497-501`）。
-2. 默认路径没动：`prior_attempts()` 新增的参数默认不传，另外两个调用方（例行缺口自动补 `daily_bars_gapfill.py:232`、恢复批准 `daily_bars_consumer.py:575`）行为不变，结果不明的页对它们仍然是被保护的。
-3. 新意图最多发一次：单页意图、`max_calls=1`，tag 账本按 `reserved` 计数（`allowance()`，`daily_bars_multiday.py:418-446`），同一页重复保留会被 `daily_bars_duplicate_reservation` 挡（`daily_bars_consumer.py:768-770`）。
-4. 旧页那一笔继续算数：父页的 `reserved=1` 留在它自己的 tag 账上。豁免只发生在读取时，不写回库里。
-5. 最坏情况：结果不明那一笔其实已被上游计费，再加这一笔，同一码日最多 2 笔，审计里写明。这是本方案接受的代价。
-6. 103、429、503 不在此列：`daily_bars_ip_limited`（429／103）明确不合格；503 走已有的 `--recheck-settled-503`。
-7. 并发：同一父页的两个重试申请（不同 tag、同时提交）在父页 id 的咨询锁内「先查后插」，只有一个能成功。
+2. 默认路径没动：`prior_attempts()` 新增的参数默认不传，另外两个调用方（例行缺口自动补 `daily_bars_gapfill.py:232`、恢复批准 `daily_bars_consumer.py:575`）行为不变。
+3. 一条意图最多发一次：单页意图、`max_calls=1`，tag 账本按 `reserved` 计数；同一意图里重复保留会被 `daily_bars_duplicate_reservation` 挡（只在这一条意图内有效）。
+4. 跨意图靠登记位：一个父页在同一时刻只有一条当前意图，一生最多一条发出过（3.2）。两个不同 tag 或不同日期的申请，在第一笔发出之前和之后都被拒绝。
+5. 旧页那一笔继续算数：父页的 `reserved=1` 留在它自己的 tag 账上，豁免只在读取时发生，不写回库里。
+6. 最坏情况：结果不明那一笔其实已被上游计费，再加这一笔，同一码日最多 2 笔，审计里写明。
+7. 103、429、503 不在此列：`daily_bars_ip_limited`（429／103）明确不合格；503 走已有的 `--recheck-settled-503`。
+8. 并发：同一父页的两个申请被咨询锁串行；锁被绕过时主键只放行一个。
 
-### 3.4 审计记录
+### 3.7 审计记录
 
-- 新意图的 `pipeline_runs.stats` 多一块 `retry`：`{parent: <父页出箱 id>, class: uncertain_network_result|settled_empty, parent_kind: multiday_page|routine_batch, evidence: later_close|none, registered_at: <时间>}`。只写在新行上。
+- 登记表的一行（3.2）记父页、当前意图、类别、有无后证、tag、登记时间和重新登记次数。
+- 新意图的 `pipeline_runs.stats` 多一块 `retry`：`{parent, class, parent_kind, evidence, registered_at}`。只写在新行上。
 - CLI 预览与登记都打印 `retry_class=… retry_evidence=…`。
-- 回读 SQL 见文末：按类列出「父页 → 重试页」的终态和账本，只出计数。
+- 回读 SQL 见文末：按类别列出登记行与当前意图的终态和账本，只出计数。
 
-### 3.5 改动点
+### 3.8 改动点
 
 | 文件 | 改动 |
 |---|---|
-| `app/ingest/daily_bars_multiday.py` | `MultidayBatch.retry_failed_page` 及校验；`_scope` 加前缀 `retry-`；`retry_parent()`（3.1 的两类证明）；`schedule()` 取父页锁、查次数、传豁免、登记时带审计；`protected()` 透传；`check_page()` 认前缀、发送前重验并返回父页 id（`guard_previous()` 据此放过父页，`:546-566`） |
+| `src/backend/migrations/versions/<新>` | 新表 `app.daily_bars_retry_registry` 及其约束；授权与清理规则跟随出箱表的现有做法 |
+| `app/ingest/daily_bars_multiday.py` | `MultidayBatch.retry_failed_page` 及校验；`_scope` 加前缀 `retry-`；`retry_parent()`（3.1）；登记流程（3.2）；`protected()` 增加豁免表参数；`check_page()` 的重试分支（3.5） |
 | `app/marketdata/daily_bars_recovery.py` | `prior_attempts()` 加关键字参数 `exempt_uncertain`（默认 `None`）：被点名的那一页若是单日且 `reserved=1, settled=0`，不计入排除 |
 | `app/ingest/daily_bars_empty.py` | 把 `confirmed_empty()` 拆成「父页证明」和「后证」两步，原调用方的行为不变 |
-| `app/marketdata/daily_bars_outbox.py` | scope 正则加 `retry-` 前缀（`:205-211`）；`enqueue` 加 `retry=`，只允许 `retry-` 前缀、单码、单日 |
+| `app/marketdata/daily_bars_outbox.py` | 作用域正则加 `retry-` 前缀（`:205-211`）；`enqueue` 加 `retry=`，只允许 `retry-` 前缀、单码、单日 |
 | `app/cli/daily_bars_multiday.py` | `--retry-failed-page`（与另两个模式互斥）；输出加 `retry_class`、`retry_evidence` |
 | `tests/backend/unit/test_daily_bars_multiday.py`、`test_daily_bars_settled_empty_pg.py` | 第 4 节 |
 
-### 3.6 不合格时怎么表现
+### 3.9 不合格时怎么表现
 
-一律抛 `DailyBarsPlanError`，CLI 只打一行标识、退出 1：`daily_bars_multiday_retry_too_early`、`…_already_registered`、`…_is_retry`、`…_parent_unverified`（证明不过或根本没有这样的父页）、`…_other_attempt_covers`、`…_single_call_only`。**不**返回「0 页」的正常输出，否则执行驱动（`g1bf-driver.sh` 的 `decide_preview`）会把 0 页读成 NOOP。
+一律抛 `DailyBarsPlanError`，CLI 只打一行标识、退出 1：`daily_bars_multiday_retry_too_early`、`…_already_registered`、`…_intent_exists`、`…_registry_mismatch`、`…_is_retry`、`…_parent_unverified`（证明不过或根本没有这样的父页）、`…_other_attempt_covers`、`…_single_call_only`。**不**返回「0 页」的正常输出，否则执行驱动（`g1bf-driver.sh` 的 `decide_preview`）会把 0 页读成 NOOP。
 
-## 4. 验收（可执行断言；只用虚构码 `999991`–`999995`，假出口，不真调）
+### 3.10 授权出处与驱动路径
 
-- **A 结果不明 → 重试成功。** 造一页结果不明（同 `test_exact_network_unknown_leaves_other_pages_consumable`），记下父页整行。然后：
-  1. 默认模式再排同一码日：0 页，报 `daily_bars_prior_reservation`（保护没变）。
+- **`--apply` 是真调麦蕊。** 登记之后消费者会对 `daily_bars.history` 发出一次真实请求。授权出处二选一：
+  1. 人类用户本人对这一笔（tag 加码日）的明确批准；
+  2. 书面的既有授权范围，明确覆盖这个端点和这些码日。存量补采的真调是按「编排者逐次批每个 tag」执行的；重试与它是同一个端点、同一张证书，但是否算在既有范围内，要由编排者书面确认。
+  两样都没有时，`--apply` 不得执行。预览和测试不受影响，测试全部用假出口。
+- **驱动保持手动。** 本方案不改 `g1bf-driver.sh`：重试由人逐步执行「预览 → 书面批准 → apply」。驱动的 `decide_preview` 把 0 页读成 NOOP，它按 tag 整批 apply 的方式也不对应「一个 tag 一个码日」。以后要让驱动自动跑，需要另立改动，写清退出码和审批路径。
+
+## 4. 验收（测试设计；只用虚构码 `999991`–`999995`，假出口，不真调）
+
+- **A　A 类走通。** 造一页结果不明（同 `test_exact_network_unknown_leaves_other_pages_consumable`），记下父页整行。然后：
+  1. 默认模式再排同一码日：0 页，报 `daily_bars_prior_reservation`。
   2. 不到 60 秒：`…_retry_too_early`，0 登记。
-  3. 60 秒后预览 `missing=1 estimated_pages=1 retry_class=uncertain_network_result`；apply 登记 1 条，`stats.retry.parent` 等于父页 id。
-  4. 消费者发送：恰 1 条新流水，旧流水仍是原来那 1 条；日线落库；该码日不再缺。
-  5. 父页整行与重试前逐字节相同。
-  6. 再申请一次、换 tag 再申请、隔日再申请：都是 `…_retry_already_registered`，0 登记。
-  7. 重试页自己也结果不明：以它为父页 → `…_retry_is_retry`。
-- **B 200 空 → 重试。** 例行批父页同 A 的 2–6；没有后证也能登记，审计里 `evidence=none`。multiday 空页父页同此。
-- **C 证明被破坏。** 两条流水、`transport_evidence_write_failed`、许可不同、父页未终态、同一天另有已尝试页：对应 `…_parent_unverified` 或 `…_other_attempt_covers`，0 登记。
-- **D 登记后、发送前父页被改。** 消费者判 `daily_bars_unverified_attempt`，0 条流水（同 `test_recheck_after_enqueue_before_wire`）。
-- **E 其余不变。** `test_exact_network_unknown_leaves_other_pages_consumable`、`test_short_page_never_refunds_or_replays_missing_day`、`test_daily_bars_settled_empty_pg.py` 原样通过；`prior_attempts()` 不传新参数时，结果不明页仍然被排除。
-- **F 429、103、503 的页**：不合格。
-- **G** 回读 SQL 在测试库上对 A、B 的夹具各跑一遍，计数与上面的断言一致。
+  3. 60 秒后预览 `missing=1 estimated_pages=1 retry_class=uncertain_network_result`；apply 后意图 1 条、登记行 1 条，`stats.retry.parent` 等于父页 id。
+  4. **换一张回执再登记**（当前重试 grant 的回执与父页不同）：仍通过，因为 binding 取自父页行。
+  5. 消费者发送：恰 1 条新流水，旧流水仍是原来那 1 条；日线落库；码日不再缺。
+  6. 父页整行与重试前逐字节相同。
+  7. 发送之后再申请（同 tag、换 tag、隔日）：都是 `…_retry_already_registered`，0 新建。
+  8. 重试页自己也结果不明：以它为父页，报 `…_retry_is_retry`。
+- **B　B 类走通。** 例行批父页：登记后 `check_page()` 通过并发送一次（走 `exempt_settled`），审计里 `evidence=none`。B2 形状用夹具造一页，同此。
+- **C　登记守卫。**
+  1. 第一笔登记之后、任何发送之前，用另一个 tag（再用另一个北京日）申请：`…_retry_already_registered`，意图仍 1 条，登记行不变。
+  2. 第一笔已发出但缺口仍在（又返回空，或又结果不明）：第二笔仍被拒。
+  3. 两个连接同时用不同 tag 登记：恰好 1 条意图、1 行登记，另一个得到 `…_retry_already_registered`。
+  4. 登记表与意图不一致（登记行指向别处，或指向一条未终结的意图）：拒绝，不发。
+- **D　再登记。** 按 3.3 的表逐一断言三种情形；另加一条：第一笔在发出前被 HALT 挡成 `halted`，算占着登记位，再申请被拒。
+- **E　证明被破坏。** 两条流水、`transport_evidence_write_failed`、许可不同、父页未终态、同一天另有已尝试页：对应 `…_parent_unverified` 或 `…_other_attempt_covers`，0 登记。
+- **F　登记后、发送前父页被改。** 消费者判 `daily_bars_unverified_attempt`，0 条流水（同 `test_recheck_after_enqueue_before_wire`）。
+- **G　其余不变。** `test_exact_network_unknown_leaves_other_pages_consumable`、`test_short_page_never_refunds_or_replays_missing_day`、`test_daily_bars_settled_empty_pg.py` 原样通过；`prior_attempts()` 不传新参数时，结果不明页仍然被排除。
+- **H　429、103、503 的页**：不合格。
+- **I　HALT／STOP。** 放一个 HALT 文件：消费者不发送，0 条流水，意图按现有行为被置为 `halted`；之后的申请被拒。
+- **J** 回读 SQL 在测试库上对 A、B 的夹具各跑一遍，计数与上面的断言一致。
 
-## 5. 照这样修完仍然不会消失的缺口
+## 5. 已披露风险：接受与否
 
-- 12-08「从未请求」的那个码日：不带开关排一次就行，不需要重试；但要先弄清它为什么不在 G1BF 的名单里（是不是单列的那一只，未核实）。
+| 风险 | 处理 |
+|---|---|
+| 重复扣额度：A 类旧请求上游是否已计费未验证 | 接受为已披露的代价（同一码日最多 2 笔）。如果「不重复扣额度」是硬条件，需要上游结算或计费的正面证据；拿到之前本模式不启动 |
+| 60 秒下限只是启发值 | 接受；每笔单独批准，上限是当日截止 |
+| B 类无后证，可能真停牌 | 接受；每笔多 1 次请求 |
+| B2 形状当前没有数据 | 证明和测试照写，但在真实数据上未验证 |
+| 1 个从未请求 | 不在本模式；另开一张单查它为什么不在名单里 |
+
+## 6. 照这样修完仍不会消失的缺口
+
+- 12-08「从未请求」的那个码日：不带开关排一次就行，不需要重试；但要先弄清它为什么不在存量补采的名单里。
 - 重试后上游仍返回空：缺口保留，四计数里从「发了无行」变成「发了无行（已重试一次）」，不再自动重试，交编排者。
 - 重试后仍然结果不明：同上，按「结果不明一律走人工」处理。
+- 有 HALT／STOP 的那段时间：本模式不可用（见结论）。
 
-## 6. 未验证
+## 7. 未验证
 
 1. 上游一次在途请求多久落定，60 秒够不够。
 2. 结果不明的那一笔上游是否已经计费。
 3. 200 空重试的成功率，只有真调之后才知道。
-4. multiday 200 空页（B2）的确切错误码：本机现存数据里没有这一形状，实现时用测试钉住。
+4. B2 的确切错误码：当前库里没有这个形状，实现时用测试钉住。
 5. 12-08「从未请求」那一个的来历。
+6. 第 2 节 5 个候选里 SQL 核不到的那几项（见表下说明）。
+7. 新表的迁移对现有备份、恢复演练和清理脚本的影响，实现时逐个核对。
+8. 存量补采的既有授权是否覆盖重试（3.10）。
 
-## 7. 边界
+## 8. 边界
 
-- 不清已有保留、不改历史行：只插入新的出箱行和新的 `pipeline_runs` 行，状态更新只发生在新行上。不动 `.worktrees/main-live`，不连主库写（本方案只读过本机 8080 库的计数），不删数据，不清 HALT／STOP，不重启服务，不真调麦蕊。
+- 不清已有保留、不改历史行：只插入新的出箱行、新的 `pipeline_runs` 行和登记行，状态更新只发生在新行上。不动 `.worktrees/main-live`，不连主库写（本方案只读过本机库的计数），不删数据，不清 HALT／STOP，不重启服务。
+- 实现和测试不真调麦蕊；`--apply` 的执行以 3.10 的授权为前提。
 - 不读密钥／私有样本／股东代码；本文、测试与报告不含真实证券代码、价格、持仓、金额、口令、令牌、user_id、licence_id。
-- 不参与 PR #920 的评审。实现后推 `ds/` 分支、开 draft PR、不自合。
+- 推 `ds/` 分支、开 draft PR、不自合。
 
-## 附：回读 SQL（只读，只出计数）
+## 附：回读 SQL（只读，只出计数；表建成后在测试库上跑）
 
 ```sql
 BEGIN READ ONLY;
-SELECT r.stats->'retry'->>'class' AS retry_class, o.status, coalesce(o.error_code, '-') AS err,
+SELECT g.retry_class, g.re_registrations, o.status, coalesce(o.error_code, '-') AS err,
        sum(CASE WHEN jsonb_typeof(r.stats->'reserved') = 'number' THEN (r.stats->>'reserved')::int ELSE 0 END) AS sum_reserved,
        sum(CASE WHEN jsonb_typeof(r.stats->'settled') = 'number' THEN (r.stats->>'settled')::int ELSE 0 END) AS sum_settled,
-       sum(CASE WHEN jsonb_typeof(r.stats->'missing') = 'number' THEN (r.stats->>'missing')::int ELSE 0 END) AS sum_missing,
-       count(*) AS n_pages
-FROM app.daily_bars_outbox o
+       count(*) AS n_intents
+FROM app.daily_bars_retry_registry g
+JOIN app.daily_bars_outbox o ON o.id = g.retry_outbox_id
 JOIN app.pipeline_runs r ON r.id = o.pipeline_run_id
-WHERE jsonb_typeof(r.stats->'retry') = 'object'
-GROUP BY 1, 2, 3 ORDER BY 1, 2, 3;
+GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4;
 ROLLBACK;
 ```
