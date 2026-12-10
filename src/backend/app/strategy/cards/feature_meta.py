@@ -8,11 +8,18 @@ from typing import Any
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import Connection, func, or_
+from sqlalchemy import Connection, func, or_, text
 from sqlalchemy.dialects.postgresql import insert
 
 from app.db.tables.strategy import feature_catalog
 from app.schemas.enums import Dimension, EpistemicType
+
+CATALOG_SPEC_FIELDS = ("source", "derivation", "unit", "adjust", "frequency", "pit_rule")
+
+
+def lock_catalog_import(conn: Connection) -> None:
+    """Serialize formal global catalog imports using the shared transaction lock."""
+    conn.execute(text("select pg_advisory_xact_lock(714071)"))
 
 
 class FeatureMeta(BaseModel):
@@ -93,10 +100,7 @@ def import_metadata(
         }  # Display metadata must not overwrite canonical PIT semantics.
         statement = insert(feature_catalog).values(
             feature_key=row.feature_key,
-            **{
-                key: definition.get(key)
-                for key in ("source", "derivation", "unit", "adjust", "frequency", "pit_rule")
-            },
+            **{key: definition.get(key) for key in CATALOG_SPEC_FIELDS},
             status="declared",
             owner="T-R17",
             pipeline_version="feature-spec-1.1.11",
