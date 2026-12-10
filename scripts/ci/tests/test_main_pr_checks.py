@@ -87,10 +87,23 @@ def test_requires_both_scan_jobs(scan, tests, base, passes):
     assert (rc == 0) is passes
 
 
-def test_stacked_retarget_and_body_edit_scan_current_base(tmp_repo, tmp_path):
-    workflow = yaml.load((WORKFLOWS / "secret-scan.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
-    trigger = workflow["on"]["pull_request"]
-    assert set(trigger["types"]) == {"opened", "reopened", "synchronize", "edited"}
+def pull_request_actions(filename):
+    workflow = yaml.load((WORKFLOWS / filename).read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    return workflow["on"]["pull_request"]["types"]
+
+
+@pytest.mark.parametrize("changes", [
+    {"base": {"ref": {"from": "stack/base"}}},
+    {"body": {"from": "old description"}},
+], ids=["retarget", "body-edit"])
+def test_pr_metadata_edit_does_not_trigger_either_workflow(changes):
+    event = {"action": "edited", "changes": changes}
+    for filename in ("ci.yml", "secret-scan.yml"):
+        assert event["action"] not in pull_request_actions(filename)
+
+
+def test_stacked_and_reopened_pr_scan_current_base(tmp_repo, tmp_path):
+    trigger = pull_request_actions("secret-scan.yml")
     for job in ("scan", "selftest"):
         assert "if" not in SCAN[job]
 
@@ -102,14 +115,14 @@ def test_stacked_retarget_and_body_edit_scan_current_base(tmp_repo, tmp_path):
     step = next(step for step in SCAN["scan"]["steps"] if step.get("id") == "range")
     assert step["env"]["PR_BASE"] == "${{ github.event.pull_request.base.sha }}"
     assert step["env"]["PR_HEAD"] == "${{ github.event.pull_request.head.sha }}"
-    for index, (action, changes, ref, base, commits) in enumerate([
-        ("opened", {}, "stack/base", parent, [head]),
-        ("edited", {"base": {"ref": {"from": "stack/base"}, "sha": {"from": parent}}}, "main", main, [head, parent]),
-        ("edited", {"body": {"from": "old description"}}, "main", main, [head, parent]),
+    for index, (action, ref, base, commits) in enumerate([
+        ("opened", "stack/base", parent, [head]),
+        ("reopened", "main", main, [head, parent]),
+        ("synchronize", "main", main, [head, parent]),
     ]):
-        event = {"action": action, "changes": changes, "pull_request": {"base": {"ref": ref, "sha": base},
-                                                                       "head": {"sha": head}}}
-        assert event["action"] in trigger["types"]
+        event = {"action": action, "pull_request": {"base": {"ref": ref, "sha": base},
+                                                    "head": {"sha": head}}}
+        assert event["action"] in trigger
         pr = event["pull_request"]
         output = tmp_path / f"range-{index}"
         env = {**os.environ, "EVENT": "pull_request", "PR_BASE": pr["base"]["sha"], "PR_HEAD": pr["head"]["sha"],
