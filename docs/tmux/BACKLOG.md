@@ -17,3 +17,8 @@
 
 ## 12-09 21:50 补单（编排者）
 - BE-RETRY-UNCERTAIN-1209（ai.1，FIX3-SPOT 后接）：主线＝补采不留缺口。现状：预留保护（prior_reservation）把「网络结果不明／200 空」的码日永久拦住不再重试（G1BF 剩 12-08=4、12-09=2）。目标：对这两类结果做按码日有界重试（次数、间隔上限写明出处或标「未验证」）＋审计记录，不清已有保留、不改历史行。先写一页方案 docs/tmux/BE-RETRY-UNCERTAIN-PLAN.md，ai.2 对抗反证（照这样修缺口会不会真消失、会不会重复扣额度）通过后再写代码；测试只用虚构码 999991–999995；推分支开 draft PR，不自合。做完 tmux-bridge 回执 ai:0.5 并核送达。
+
+## DAILY-REPORT-NOSOURCE-ROOT-1210（编排者 02:55 MST 入队，排在 BE-RETRY-UNCERTAIN-IMPL、QUOTES-FAIL-RULE 之后）
+- 主线：日报自 12-03 起每天 partial，每只股票固定 20 项 no_source（close_qfq、rsi、pe_ttm_pit、limit_up_count 等）+ market_regime_idx 等 5 项。编排者裁定：不认作「常态」，属功能未做完。
+- 目标：逐项分类（数据没采／采了没接通／功能没做完／按设计不做），同根因合组，出一份根治方案（先查成熟开源项目做法），交非作者反证。
+- 边界：只读起步，不调麦蕊；输出不含证券代码。依据 done/DAILY-GAP-CHECK-1210。
