@@ -186,7 +186,7 @@ def load_pytdx_keys() -> tuple[int, ...]:
         raise GbbqRefused("invalid_keys") from exc
     if len(raw) not in (1042 * 4, 1044 * 4):
         raise GbbqRefused("invalid_keys")
-    package_version = _installed_pytdx_version(gbbq_reader.__file__)
+    package_version = _installed_pytdx_version(getattr(gbbq_reader, "__file__", None))
     projected = _project_pytdx_table(raw, package_version)
     return struct.unpack("<" + "I" * (len(projected) // 4), projected)
 
