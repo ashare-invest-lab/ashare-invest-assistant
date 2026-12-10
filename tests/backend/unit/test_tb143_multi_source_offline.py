@@ -258,12 +258,20 @@ def test_gbbq_zip_sha_mismatch_refused(tmp_path):
 
 
 def test_load_pytdx_optional_and_fictitious_table(monkeypatch, tmp_path):
+    package = ModuleType("pytdx")
+    reader = ModuleType("pytdx.reader")
+    package.__path__ = []
+    reader.__path__ = []
+    package.reader = reader
+    monkeypatch.setitem(sys.modules, "pytdx", package)
+    monkeypatch.setitem(sys.modules, "pytdx.reader", reader)
     monkeypatch.setitem(sys.modules, "pytdx.reader.gbbq_reader", None)
     with pytest.raises(GbbqRefused, match="pytdx_unavailable"):
         load_pytdx_keys()
     fake = ModuleType("pytdx.reader.gbbq_reader")
     fake.GbbqReader = type("GbbqReader", (), {"hexdump_keys": struct.pack("<1042I", *KEYS).hex()})
     monkeypatch.setitem(sys.modules, "pytdx.reader.gbbq_reader", fake)
+    reader.gbbq_reader = fake
     with pytest.raises(GbbqRefused, match="pytdx_layout_changed_decide"):
         load_pytdx_keys()
     fake.__file__ = str(tmp_path / "pytdx" / "reader" / "gbbq_reader.py")
