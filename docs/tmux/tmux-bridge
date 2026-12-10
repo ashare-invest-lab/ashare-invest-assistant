@@ -7,7 +7,7 @@
 #
 # 关键约定（与官方实现一致）：
 #   * read 之后才允许 type / message / keys（read guard）；每次发送后清除 read 标记。
-#   * type / message 只输入不回车，单用会打印警告；发送请用 send（自带 Enter 与 8 秒复核）。
+#   * type / message 只输入不回车，单用会打印警告；发送请用 send（Enter 后 8 秒首次复核，补 Enter 间隔 ≥3 秒，最多 2 次）。
 #   * 不向自己的窗格发送（防回环）。
 #   * 绝不发送会清空或改写对方输入框的按键（见 DENY_KEYS）。
 #
@@ -36,7 +36,7 @@ tmux-bridge (CLI shim, 对齐 tmux-bridge-mcp v0.3.0)
   tmux-bridge type <target> <text>        只输入文字, 不回车 (需先 read)
   tmux-bridge message <target> <text>     带 [tmux-bridge from:.. pane:.. id:..] 头输入文字, 不回车 (需先 read)
   tmux-bridge keys <target> <key...>      发送按键, 例如 Enter (需先 read)
-  tmux-bridge send <target> <text>        read -> message -> read -> Enter, 8s 复核并补回车; 仍卡住则 STUCK 退出 2
+  tmux-bridge send <target> <text>        read -> message -> read -> Enter, 8s 首次复核, 补 Enter 间隔 3s 最多 2 次; 仍卡住 STUCK 退出 2
   tmux-bridge name <target> <label>       设置窗格 @name 标签
   tmux-bridge --version | --help
 
@@ -243,10 +243,10 @@ case "$cmd" in
     mark_read "$pane"
     "$T" send-keys -t "$resolved" Enter
     clear_read "$pane"
-    # 4) 8 秒内复核输入区: 本条 id 仍在则再补回车, 最多 2 次; 仍在则 STUCK
+    # 4) Enter 后 8 秒首次复核输入区; 补 Enter 间隔不短于 3 秒, 最多 2 次; 仍在则 STUCK
     tries=0
     while [ "$tries" -le 2 ]; do
-      sleep 1
+      if [ "$tries" -eq 0 ]; then sleep 8; else sleep 3; fi
       guard_pane_usable "$resolved"
       cap="$("$T" capture-pane -p -J -t "$resolved" -S -20)"
       it="$(input_text "$cap")"

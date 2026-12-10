@@ -9,8 +9,8 @@
 
 ## 卡口一：`tmux-bridge send` 自带核验
 
-- `send <target> <text>`：read → 带 `[tmux-bridge from:… id:…]` 头输入 → read → Enter → **8 秒内复核目标窗格输入区**。
-- 复核用与守护相同的输入区解析：只取最底部 `›`／`❯` 提示后的文本；若仍含**本条** `id:…`，再补一次 Enter，**最多 2 次**。
+- `send <target> <text>`：read → 带 `[tmux-bridge from:… id:…]` 头输入 → read → Enter → **回车后 8 秒首次复核目标窗格输入区**。
+- 复核用与守护相同的输入区解析：只取最底部 `›`／`❯` 提示后的文本；若仍含**本条** `id:…`，再补一次 Enter；**补 Enter 间隔不短于 3 秒，最多 2 次**（首次复核 8s、之后每次 3s，写死在脚本注释与 help 中）。
 - 三次 Enter 后 id 仍在输入区：**退出码 2**，stderr 打印 `STUCK`（含 id 与目标窗格）。
 - `message`／`type` 单用时 stderr 打印「请改用 send」；不改变原有行为（只提示，不自动回车）。
 - 改动前备份：`~/.local/bin/tmux-bridge.bak-1210`（原 7398 字节）。
@@ -34,38 +34,23 @@
 ```bash
 install -m 755 docs/tmux/tmux-bridge ~/.local/bin/tmux-bridge
 install -m 755 docs/tmux/rcpt-guard  ~/.local/bin/rcpt-guard
+(crontab -l 2>/dev/null; echo '@reboot /home/ys0210/.local/bin/rcpt-guard start') | crontab -
 ~/.local/bin/rcpt-guard start
 ~/.local/bin/rcpt-guard status
 ```
 
-回滚：`rcpt-guard stop`；`cp ~/.local/bin/tmux-bridge.bak-1210 ~/.local/bin/tmux-bridge`；`rm -f ~/.local/bin/rcpt-guard`。
+回滚：`rcpt-guard stop`；`cp ~/.local/bin/tmux-bridge.bak-1210 ~/.local/bin/tmux-bridge`；`rm -f ~/.local/bin/rcpt-guard`；`crontab -l | grep -v 'rcpt-guard start' | crontab -`（去掉 @reboot 行）。
 
-## 开机／重启拉起
+## 开机／重启拉起（实际安装与实情）
 
-任选其一（示例，按本机用户环境安装）：
-
-1. systemd user unit `~/.config/systemd/user/rcpt-guard.service`：
-
-```ini
-[Unit]
-Description=rcpt-guard (submit pending tmux-bridge receipts)
-[Service]
-ExecStart=%h/.local/bin/rcpt-guard run
-Restart=always
-RestartSec=5
-[Install]
-WantedBy=default.target
-```
-
-```bash
-systemctl --user daemon-reload
-systemctl --user enable --now rcpt-guard
-loginctl enable-linger "$USER"   # 需要未登录时也运行则开启
-```
-
-2. crontab：`@reboot /home/ys0210/.local/bin/rcpt-guard start`
-
-守护自己用 `guard.pid` 去重；`start` 不会重复拉起。`guard.log` 只在有动作时创建/追加；`guard.out` 存放启动器输出。
+- **已实际安装 crontab**：`@reboot /home/ys0210/.local/bin/rcpt-guard start`（`crontab -l` 可见）；`start` 幂等，重复执行输出 `already running`。
+- **实情**：本机 `cron` unit 为 enabled，但 `service cron status` = `cron is not running`，`ps` 无 cron 进程；因此该 @reboot 行要等 cron 启动才生效。systemd user 总线也不可用（`Failed to connect to bus`），user unit 当前装不上。
+- **可行替代（按优先级）**：
+  1. 由有权限的运维启动 cron：`sudo service cron start`（或 `sudo systemctl start cron`），之后现有 @reboot 行生效；
+  2. Windows 任务计划程序：登录时运行 `wsl.exe -u ys0210 -e /home/ys0210/.local/bin/rcpt-guard start`；
+  3. 登录 shell profile（如 `~/.profile`）追加 `/home/ys0210/.local/bin/rcpt-guard start`；`start` 幂等，不会起第二个。
+- systemd user unit（仅在总线可用时）：`ExecStart=%h/.local/bin/rcpt-guard run`、`Restart=always`、`WantedBy=default.target`；`systemctl --user enable --now rcpt-guard`，必要时 `loginctl enable-linger "$USER"`。
+- 守护用 `guard.pid` 去重；`guard.log` 只在有动作时创建/追加；`guard.out` 存放启动器输出。
 
 ## 自验（2026-12-10，假窗格；生产守护不受影响）
 
@@ -75,9 +60,10 @@ loginctl enable-linger "$USER"   # 需要未登录时也运行则开启
 |---|---|---|
 | ① | 只 `message` 不回车的假回执 | `message` 于 ~15:38:04Z 输入；守护日志 `2026-12-10T15:38:32Z rcpt-test:0.0 0cf3851a enter`；假窗格出现 `SUBMITTED`（计数 1），输入区标头消失；≤30s 内提交。`message` 同时打印「警告: message 不回车, 请改用 send」。 |
 | ② | 人手输入（不含标头）不被碰 | 直接 `tmux send-keys -l "human draft"`（不回车）；守护 25s 内无日志、无动作；`human draft` 仍在提示后，未提交（`SUBMITTED` 计数保持 ① 的 1）。 |
-| ③ | `send` 卡住返回 2 并打印 STUCK | 对假 `›`+`sleep` 窗格执行 `tmux-bridge send`：`rc=2`，stderr `tmux-bridge: STUCK: id=5a0db387 still in input of %53 after 3 Enter`。 |
+| ③ | `send` 卡住返回 2 并打印 STUCK | 首次复核 8s、补 Enter 间隔 3s；整段 **15s**；`rc=2`，stderr `tmux-bridge: STUCK: id=27f57006 still in input of %56 after 3 Enter`。 |
+| ④ | `send` 正常窗格返回 0 | 假提示窗格 `rc=0`，**9s**；窗格出现 `SUBMITTED`。 |
 
-生产守护：`rcpt-guard start` 后 pid 48740，targets `ai:0.0`–`ai:0.5`，`status` alive=True；无人为回执时 `guard.log` 尚无动作，`guard.out` 为空。
+生产守护：`rcpt-guard start` 后 pid 48740；`start` 重复执行输出 `already running`；`status` alive=True；targets `ai:0.0`–`ai:0.5`。`crontab -l` 有 `@reboot …rcpt-guard start`；但 cron 未运行（见上），替代方案已列。无人为回执时 `guard.log` 尚无动作，`guard.out` 为空。
 
 ## 安全与限制
 
