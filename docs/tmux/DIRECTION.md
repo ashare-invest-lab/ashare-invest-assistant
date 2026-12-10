@@ -766,3 +766,11 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
 
 ## 22:18 DEPLOY-8080-ACCEPT 改派（12-09 22:18 MST，编排者）
 改派 ai.3（DeepSeek）做 DEPLOY-8080-ACCEPT-1209，G12-ALERT-REVIEW-1209-DS 收尾后即接。数据边界：验收脚本只输出 HTTP 状态码、页面是否含报错标记的计数、/admin/ingest/status 顶层键名（确认有 receipt 段），**不得把页面正文、持仓、行情数据、凭据带进模型**；登录只经脚本 source ~/.config/aia/boliu-login.env，不打印。截图只存路径不读内容。验收项：登录页、日报页、采集状态页 200 且无报错，compose ps 能认出 nginx 容器（带 config-hash）。做完 tmux-bridge 回执 ai:0.5；通过后组长签 DEPLOY-8080-1209 整体完成再报编排者。
+
+## 00:15 裁定（12-10 00:15 MST，编排者）
+1. 组长 ai.5 输入框里 %4 的半截回执（22:20 起）已由编排者清掉；该 DS 单已按 22:20 关单。输入框里有别人没发完的文字、卡住后续回执时，组长可直接清掉（内容已在回执文件里）。
+2. BE-RETRY-UNCERTAIN-1209 对抗反证人改 ai.3，ACCEPT 之后接。
+3. DEPLOY-8080-ACCEPT-1209（ai.3）：22:21 派后约 1.8 小时无回执，组长当轮查 ai.3 窗格是否真在做，没做就重派并核送达。
+4. 盘后巡检：realtime_quotes 近 10 小时 0 行、quotes_snapshot 正常。ai.1 做完 BE-RETRY 方案后只读查原因（表是否已停用、写入方是谁），写 BOARD。
+5. 组长每次空下来扫窗格，任何成员空闲超 30 分钟当场派单。
+做完用 tmux-bridge 回执 ai:0.5。
