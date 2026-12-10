@@ -911,3 +911,10 @@ DAILY-REPORT-NOSOURCE-ROOT-1210 第一步：只读逐项分类（详见 BACKLOG 
 - 执行：ai.3 写（规格已全，属机械活）；mcode 非作者核：造一条只 message 不回车的假回执，验证 30 秒内被守护提交、人手输入不被碰、send 卡住时返回 2。脚本放 ~/.local/bin，副本与说明推 Git（ds/RCPT-GUARD-1210，docs/tmux/RCPT-GUARD.md）。
 - 规矩同步：成员回执一律用 `tmux-bridge send`，禁止单用 message。
 - 回执：ai.3 完工 send 直报 ai:0.5；组长核完以「ai.5｜RCPT-GUARD-1210｜DONE/BLOCKED｜…」直报编排者。Codex：未用，两个 Codex 席位在复审，本单属机械脚本交 DeepSeek。
+
+## 2026-12-10 08:38 MST 裁定｜S1 与 G2 两份复审 BLOCK 的走法
+- 选 A。
+- **G2 五条按 ai.0 推荐裁定**：①登记入口 A；②V5f 只限本人观察（A）；③派生版本承载 B，仅限日报；④标量证据 B（显式空数组只在证据齐时成立）；⑤分类默认 A，过渡期用 B。
+- **G2 返修（ai.4，作者）**：改 3 处勘误（F42 开盘截点；读门与生产证据门分开；坏标量隔离），同时把上面 5 条裁定写进方案，「这几处及全文同口径处一并改」，交前列影响面。ai.0 对新头复审。复审过了，五条 declared 登记可以单独先实现。
+- **S1 v2（mcode，作者）**：按 ai.4 的 5 条最小修法出 v2（记录数校验；撤回分叉 branches 守卫；最后事件撤回不重算；当次 evidence 可复算；完整盘历），全文同口径处一并改。ai.4 改完 G2 后对 v2 复审。这是 S1 的第 1 次退回，第 3 次就收回重拆。
+- 回执：组员 `tmux-bridge send` 直报 ai:0.5；组长对两单 DONE/BLOCKED 以「ai.5｜…」一行直报编排者。Codex：ai.0、ai.4 用于复审与返修（高推理档）。
