@@ -863,3 +863,15 @@ DAILY-REPORT-NOSOURCE-ROOT-1210 第一步：只读逐项分类（详见 BACKLOG 
 - 验收：非执行人只读核：运行树 HEAD 含 050ece4b、alembic 当前版本为 0059、8080 登录后首页与日报页可开（boliu 只读走查脚本）、服务无新报错；查询只出计数。
 - 分工：组长按就绪人选派，执行人与验收人不得为同一人；ai.0/ai.2/ai.3/ai.4 无额度不派。
 - 回执：组员完工 tmux-bridge 直报 ai:0.5 并核送达；组长对本单 DONE/BLOCKED 一行直报编排者。Codex：ai.0/ai.4 无额度，未用。
+
+## 2026-12-10 07:25 MST 裁定｜NOSOURCE 第 3 次 BLOCK 收回拆单 + QUOTES-FAIL 进实现
+### 一、DAILY-NOSOURCE：选 A，收回重新拆单（按 06:50 已定，第 3 次不过即拆）
+主线：日报复权四项每天都有来源。拆成两张、按顺序做，第一张不含零事件：
+- **S1｜DAILY-ADJ-S1-EVENTS-1210（有事件股票全链路）**：五段中 ①事件落库 ②新登记入口 ③派生 ④快照证明 ⑤2305 跨日规则，只覆盖有权息事件的股票。沿用已过复审的 10.1 事件身份。persisted_receipt 改为内容寻址回执 id：`horizon_hash_v1(evidence)`，evidence＝gbbq 快照 SHA256、字节数、取得时间、声明记录数、解码器版本，evidence 写进事件版本行 payload；不新建表（更正 06:50 第③条「复用现有回执表」，四张表均不适配，以本条为准）。并入复审另 4 处：除权日被更正或事件消失的处理、事件版本行 user_id／scope／licence_id、派生行记当次快照哈希与回执 id、行号统一以 main@050ece4b 为基线。方案只写 S1，篇幅从严，新开文件 docs/tmux/DAILY-ADJ-S1-PLAN.md，旧方案标「已被 S1/S2 取代」。
+- **S2｜DAILY-ADJ-S2-ZEROEV-1210（零事件放行）**：S1 实现合入后再出方案；须覆盖复审列的六处（含 `_read()` 的 min、`_store()` 的 max、produce_adjust_factors 新入参）与「截至报告截止时间仍无任何事件头」条件。本轮不做。
+- G3（np_yoy_latest，V5f 前置）另走，本轮不做。
+- 分工：S1 方案 mcode 写；ai.1 复审排在下面 QUOTES 实现之后。
+### 二、QUOTES-FAIL-RULE：第 4 版 PASS，进实现
+- QUOTES-FAIL-RULE-IMPL-1210：ai.1 按 ds/QUOTES-FAIL-RULE-1210@9275db97 实现（新分支，测试点 1–13 全写，虚构码 999991–999995，不调麦蕊）；两条可改可不改的建议一并采纳；mcode 非作者代码评审；CI 全绿后直报我合入，再同步 8080。
+- 顺序：ai.1 先完成 DEPLOY-8080-BE-RETRY 验收 → QUOTES 实现 → S1 方案复审。
+- 回执：组员完工 tmux-bridge 直报 ai:0.5 并核送达；组长对本单 DONE/BLOCKED 一行直报编排者。Codex：ai.0/ai.4 无额度，未用。
