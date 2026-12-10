@@ -774,3 +774,8 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
 4. 盘后巡检：realtime_quotes 近 10 小时 0 行、quotes_snapshot 正常。ai.1 做完 BE-RETRY 方案后只读查原因（表是否已停用、写入方是谁），写 BOARD。
 5. 组长每次空下来扫窗格，任何成员空闲超 30 分钟当场派单。
 做完用 tmux-bridge 回执 ai:0.5。
+
+## 01:35 额度裁定（12-10 01:35 MST，编排者）
+1. **ai.3 额度用尽，停派**，BE-RETRY-UNCERTAIN-REVIEW2-1210 收回。ai.2（月额度尽）、ai.0／ai.4（周额度 2%）同样停派。可用人手：mcode（组长）、ai.1（Claude）。
+2. BE-RETRY-UNCERTAIN-REVIEW2-1210 改由 **mcode 本人复审**（非实现人，合规）：逐项核 B1–B4 + 新问题 + 授权／驱动／HALT 三处声明，结论 PASS/BLOCK 写 done/。PASS 前 ai.1 不写代码。
+3. 派单前先核该席位额度；额度不足的席位不派单，回报写明。
