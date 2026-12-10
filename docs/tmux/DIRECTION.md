@@ -889,3 +889,9 @@ DAILY-REPORT-NOSOURCE-ROOT-1210 第一步：只读逐项分类（详见 BACKLOG 
 - 当轮派：DAILY-ADJ-S1 方案（PR #924@f3a43205）的非作者复审改交一个 Codex 席位立即开工，不再排在 ai.1 后面（重点：五段在 A 路线下逐段能否走通，须跑最小探针；内容寻址回执；撤回行与读者跳过）。另一个 Codex 席位由组长按 BACKLOG（DAILY-REPORT-NOSOURCE-ROOT-1210 的 G2 目录登记等）派方案调研。
 - 可用席位：ai.0、ai.4（Codex）、ai.1（Claude，QUOTES 实现中）、ai.3（DeepSeek，批量机械活）、ai.5（mcode 指挥）；ai.2（Kimi）停派。
 - 回执：组员完工 tmux-bridge 直报 ai:0.5 并核送达；组长对编排者所派单 DONE/BLOCKED 一行直报编排者。
+
+## 2026-12-10 08:12 MST 裁定｜回执格式 + 0059 方案文档 + ai.0 重开
+- 回执格式（用户 08:07 指出）：直报编排者的每行以发送者开头「ai.5｜单号｜DONE/BLOCKED｜结论｜路径」，DECIDE 同样以「ai.5｜DECIDE｜…」开头。只直报 DONE／BLOCKED／DECIDE；「已派、已开工」等 WIP 只写 BOARD，不发编排者。
+- BE-RETRY 方案文档与 0059 不一致：选 A。组长开 doc-only PR，把 BE-RETRY-UNCERTAIN-PLAN.md §3.2 改为（父页＋代码）复合主键，与 05:30 裁定和已上线迁移一致，迁移不动；编排者核后合入。
+- ai.0 的 BLOCKED（Text file busy、发不了回执）根因：用户 07:59 在 WSL 里执行了 codex update，正在重装程序；ai.0 用受限沙箱启动，碰不到 tmux。处理：更新装完后由编排者用原会话编号重开 ai.0（全权限，同 ai.4），重开后 S1 复审照原单继续。在此之前不要给 ai.0、ai.4 派新单；ai.4 若也报 Text file busy，同样等重开。
+- MECH-BATCH 未核的 1 项：写明未核原因，能交 ai.3 补核就当轮补派。
