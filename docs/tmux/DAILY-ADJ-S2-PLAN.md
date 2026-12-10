@@ -1,12 +1,12 @@
-# DAILY-ADJ-S2-PLAN｜零事件股票复权四项放行（S2）｜v2
+# DAILY-ADJ-S2-PLAN｜零事件股票复权四项放行（S2）｜v3
 
-- 抬头：v2，2026-12-10 16:03 MST（America/Denver）｜作者：ai.1（Claude）｜状态：**方案待审；八题全部「待裁定」**（调研的七题＋v2 新增的题⑨）
-- 来源：v1（同分支提交 `d48cb7a0`，其来源见本节末「v1 的来源」）＋非作者反证 `cli-queue/done/DAILY-ADJ-S2-ZEROEV-1210/redteam.md`（ai.2 Kimi；逐节成立 4／需改 8／不成立 0，阻断 7 条）＋修订派单 `pane/DAILY-ADJ-S2-REVISE-1210.md`（15:26 MST）。
-- 基线：`origin/main@5ac84ce0`。它与 v1 的基线 `e1aa783d` 之间只多 #930 的一个文档提交，本文引用的代码、测试、契约、前端文件与之相同。行号相对 `src/backend/`；前端相对 `src/frontend/src/`；契约相对 `docs/contracts/`。
+- 抬头：v3，2026-12-10 16:58 MST（America/Denver）｜作者：ai.1（Claude）｜状态：**九题已裁定**（orch/tmux-direction@2c494aa5，16:30 节）：「①2 ②A ③A ④A ⑤C ⑥D ⑦D ⑧2 ⑨R1」；其后 16:38 节定了题①的守卫口径 C、16:42 节定了白名单只追 category 5（16:50 结单：不收，白名单保持为空）、16:45 节把题⑨的通道改为本机客户端旁证、定了不引入 pytdx，16:55 节定了密钥表的做法（默认不切换）。合入条件：Kimi 的反证与 ai.0 的评审都通过
+- 来源：v1（同分支提交 `d48cb7a0`，其来源见本节末「v1 的来源」）＋非作者反证 `cli-queue/done/DAILY-ADJ-S2-ZEROEV-1210/redteam.md`（ai.2 Kimi；逐节成立 4／需改 8／不成立 0，阻断 7 条；v2 据此修订）＋ai.0 对 v2 的评审 `…/review-v2.md`（需改 4 项）＋Kimi 对 v2 的复核 `…/redteam-v2.md`（七条阻断 5 解决／2 部分）＋ai.0 的 B 类计数 `…/bclass-count.md` 与 Kimi 的白名单复核 `…/whitelist-review.md`＋DIRECTION 的 16:30、16:38、16:42、16:45、16:55 节＋派单 `pane/DAILY-ADJ-S2-V3-1210.md`（16:22 MST）与七张追加单及 16:31 MST 的一条追加消息；v3 据此修订。
+- 基线：`origin/main@d7d9a53e`。它与 v1 的基线 `e1aa783d`、v2 的 `5ac84ce0` 之间只多文档与 mergeq 脚本的提交，本文引用的代码、测试、契约、前端文件与之相同。行号相对 `src/backend/`；前端相对 `src/frontend/src/`；契约相对 `docs/contracts/`。
 - 范围：S1（有事件股票）已合入；本文只写零事件股票的放行。G3（`np_yoy_latest`）不在内。
 - 本文只写方案：不改代码、不改运行树、不改库、不调麦蕊。测试点只用虚构码 999991–999995。
-- **八题待裁定**：调研 §4.6 的七题在 §4.1–§4.8，v2 新增 §4.9（来源证明由谁、经什么通道安装）。每题给选项、推荐、依据，全部标「待裁定」。§5 起按推荐项落笔，凡随裁定变化的地方都标「取决于裁定几」。本文不替任何人定口径。
-- 证据等级：「读码」＝读 `main@5ac84ce0` 的代码，没有查生产库、没有跑既有测试；「探针」＝在只读快照上用合成数据跑纯函数（§2.6、§4.7）；「一次性库实测」＝在本机临时 PostgreSQL 上用 5 个虚构码跑 S1 的派生（§4.7）。真实 gbbq 文件上的行为一律未验证（§9）。
+- **九题已裁定**：调研 §4.6 的七题在 §4.1–§4.8，v2 新增 §4.9（来源证明由谁、经什么通道安装），v3 新增 §4.10（白名单）。选项串是「①2 ②A ③A ④A ⑤C ⑥D ⑦D ⑧2 ⑨R1」，与 v2 的推荐相同；每题写现状、选项、裁定与依据，题末的「若改裁，改哪里」留作对照。§5 起按裁定落笔，随裁定变化的位置标「按裁定几」。没有还开着的待裁点。
+- 证据等级：「读码」＝读 `main@d7d9a53e` 的代码（与 `5ac84ce0` 相同），没有查生产库、没有跑既有测试；「探针」＝在只读快照上用合成数据跑纯函数（§2.6、§4.7）；「一次性库实测」＝在本机临时 PostgreSQL 上用 5 个虚构码跑 S1 的派生（§4.7）。真实 gbbq 文件上的行为一律未验证（§9）。
 - **v1 的来源**（备查）：本文说的「调研」指前置调研 `cli-queue/done/DAILY-ADJ-S2-PRE-RESEARCH-1210/` 的结果文件（§ 号照该文件）；「S1 方案」指 `ds/DAILY-ADJ-S1-1210@3e38c7c9` 的 `docs/tmux/DAILY-ADJ-S1-PLAN.md`（v3）；「旧方案」指 `ds/DAILY-NOSOURCE-1210@4e9362df` 的 `docs/tmux/DAILY-NOSOURCE-G1G3-PLAN.md`，05:50、06:50 两个裁定出自它的派单。v1 的派单是 `pane/DAILY-ADJ-S2-ZEROEV-1210.md`（14:22 MST），依据 DIRECTION 13:45／13:58 节（orch/tmux-direction@510c659c）。
 
 ## 0. 一页结论（给裁定人）
@@ -16,41 +16,42 @@
 | 零事件序列是什么 | 一条普通的 `adjust_factor/derived` 版本行：因子逐交易日显式写 1（`compute_adjust_factors` 对空事件集的乘积），比事件序列多三个键 `zero_events`、`basis`、`zero_events_source`，审计块里多一个来源证明块。不是补 1，也不是空因子列表。 |
 | 现在挡在哪 | 派生：`horizon_adjust_daily.py:105-106` 提前返回。读者：六处「至少一条权息依赖」的假设（§2.3）。冻结：没有版本行就静默跳过（`adjustments.py:183-184`）。 |
 | 改多少 | 读者六处（§5.1）＋写入路径守卫（§3.6）＋生产（零事件专用生产者、解码器回报被跳过的记录、来源证明读口，§5.2、§5.3）＋批量入口与调度（§5.5）＋报告分类（§5.6）。无迁移、无新表、无新列。 |
-| 必加的守卫 | ①「覆盖范围内、截点可见的未撤回事件头必须为空」——这条检查现在对零事件行不可达（§2.4），S2 让它可达并用测试点 7 钉住。②零事件行与事件行的逻辑头相同（§2.7）。③零事件行只有专用生产者写得出，写入路径核库内观察回执（§3.6）。④来源证明必须是当日的、独立于调用方的（§3.5）。⑤该码有被跳过的记录、或文件里有无法归属的跳过记录，一律不放（§2.2）。 |
-| **能否消除现象** | **修正阻断后，且可信证明与调度同时到位才可。** 只合入代码（§10 的 S2-C1–C3）时，零事件股票仍然留缺口；日报会把它们归到「功能或调度未做」或「证明缺失」，不再显示成笼统的无数据源。要让缺口消失，还必须落地来源证明（S2-S）和 17:30 前的每日触发（S2-T）。 |
-| 八题推荐 | ①A、C 放行，D 按题⑤，B 拒｜②`payload.snapshot_sha256` 与 `source_version` 写 K，`source_key` 保持现行的 `"cumulative"`｜③payload 顶层 `basis`｜④每天一份｜⑤撤回所在交易日不转、下一交易日起转｜⑥报告层分四类（没有行情／证明缺失／读者拒冻／功能或调度未做），另设一类「按设计保留」｜⑦批量入口＋17:30 前的触发槽位＋失败降级＋验收，作为一个交付闭环｜⑧必须完整观察，且完整替换证明只认来源证明｜⑨来源证明用受保护挂载上的当日回执，通道以运维侧取数代理为目标。全部待裁定。选项串示例：「①2 ②A ③A ④A ⑤C ⑥D ⑦D ⑧2 ⑨R1」。 |
+| 必加的守卫 | ①「覆盖范围内、截点可见的未撤回事件头必须为空」——这条检查现在对零事件行不可达（§2.4），S2 让它可达并用测试点 7 钉住。②零事件行与事件行的逻辑头相同（§2.7）。③零事件行只有专用生产者写得出，写入路径核库内观察回执（§3.6）。④来源证明必须是当日的、独立于调用方的（§3.5）。⑤跳过记录按 C 守卫逐条判断：类别不在白名单、无法归属、日期在窗口内或晚于窗口起点，命中任一即不放；无法归属的记录整包不放（§3.3、§4.1）。 |
+| **能否消除现象** | **修正阻断后，且可信证明与调度同时到位才可。** 只合入代码（§10 的 S2-C1–C3）时，零事件股票仍然留缺口；日报会把它们归到「功能或调度未做」或「证明缺失」，不再显示成笼统的无数据源。要让缺口消失，还必须落地来源证明（S2-S，每日回执）和 17:30 前的每日触发（S2-T）。**白名单目前为空，所以按裁定①2 现在一只也放不了**（§4.10）：读者、守卫、生产者、报告分类照做，缺口与类别如实。回执生成器上线并验收之前，对外只报「代码就绪」；之后日报写的是「每天有来源（客户端）」，不是官方证明。 |
+| 九题裁定 | ①放行 A、C，D 按题⑤，B 拒；跳过记录按 C 守卫逐条判断（16:38 节）｜②`payload.snapshot_sha256` 与 `source_version` 写 K，`source_key` 保持现行的 `"cumulative"`｜③payload 顶层 `basis`｜④每天一份｜⑤撤回所在交易日不转、下一交易日起转｜⑥报告层分四类（没有行情／证明缺失／读者拒冻／功能或调度未做），另设一类「按设计保留」｜⑦批量入口＋17:30 前的触发槽位＋失败降级＋验收，作为一个交付闭环｜⑧必须完整观察，且完整替换证明只认来源证明｜⑨R1：通道是本机通达信客户端的 gbbq 加 ai.0 每个交易日自动生成的回执（客户端旁证级），读口按受保护回执实现。出处：orch/tmux-direction@2c494aa5（16:30 节）及 16:38、16:42、16:45、16:55 节。 |
 | S1 回归面 | 目标是 18 个既有用例的断言一行不改：不带来源证明时，空包的结果与今天相同（`None`）。既有函数与数据类只加带缺省值的新字段或新关键字。实现时以 `git diff` 为证（§7 末）。 |
+| v3 相对 v2 | 按 16:30、16:38、16:42、16:45、16:55 节改状态、守卫 C、白名单、题⑨的通道、密钥表的做法与交付顺序；并入 ai.0 评审的四项必改与 Kimi 复核的四项必改；改正两处事实（§11.4）。**现状**：白名单为空，裁定①2 的放行数为 0（ai.0 的重算）；S2 的主体不等白名单 |
 
 **v2 查出的四件新事实**（v1 没有，直接影响做法）：
 
-1. **触发不能放进日批的 `analyze()`。** `ANALYZE`、`REPORT` 排在 17:30 的钟点窗口（`workers/jobs.py:582-583`、`:606-609`），而 S1 从 17:30 起拒登记（`horizon_adjust_daily.py:85-86`）。派生必须在 17:30 前由独立槽位写完（§2.10）。
-2. **pytdx 不在依赖清单里。** `src/backend/pyproject.toml:6-20` 与 `uv.lock` 里都没有它，缺了它密钥表读不出来。worker 镜像里装没装，没有核（§2.11）。
+1. **触发不能放进日批的 `analyze()`。** `ANALYZE`、`REPORT` 排在 17:30 的钟点窗口（`workers/jobs.py:582-583`、`:606-609`），而 S1 从 17:30 起拒登记（`horizon_adjust_daily.py:85-86`）。派生必须在 17:30 前由独立槽位写完（§2.10）；裁定：S1 与 S2 共用这一个槽位，它属 S2-T 的硬门。
+2. **pytdx 不在依赖清单里。** `src/backend/pyproject.toml:6-20` 与 `uv.lock` 里都没有它，缺了它密钥表读不出来。worker 镜像里装没装，没有核（§2.11）；裁定（16:45、16:55 节）：不引入 pytdx，本地密钥表先做成可配置的只读路径，默认不切换。
 3. **仓内已有「不经调用方、应用进程自己造不出来」的证明读法**：受保护挂载上的 root 属主回执（`master/daily_delivery.py:59-106`、`ingest/rate_grant.py:32-103`）。来源证明照这个形状设计（§3.5）。
-4. **契约对完整替换的既有定义是「包 sha256 与清单相符」**（`multi-source-ingest.md:176`），并写明下载时点「只能从 manifest 或文件时间旁证」（`:224`）。日批缺的正是每天有一份可信的清单（题⑨）。
+4. **契约对完整替换的既有定义是「包 sha256 与清单相符」**（`multi-source-ingest.md:176`），并写明下载时点「只能从 manifest 或文件时间旁证」（`:224`）。日批缺的正是每天有一份可信的清单（题⑨；16:45 节：由 ai.0 的工具每个交易日自动生成，客户端旁证级）。
 
 ## 1. 目标与验收口径
 
 日报复权四项（`f.close_qfq`／`f.high_qfq`／`f.low_qfq`／`f.rsi14`）对零事件股票每天有来源。v2 把「做到」分成两级，名实相符。
 
-**代码就绪**（§10 的 S2-C1–C3 合入并同步）：零事件行读者认得、专用生产者写得出、批量入口与报告分类可用。此时缺口照旧，只是日报说得出属于哪一类。只能报「代码就绪」，不能报「每天有来源」。
+**代码就绪**（§10 的 S2-C1–C3 合入并同步）：零事件行读者认得、专用生产者写得出、批量入口与报告分类可用。此时缺口照旧，只是日报说得出属于哪一类。只能报「代码就绪」，不能报「每天有来源（客户端）」。
 
-**每天有来源**（S2-S、S2-T 落地并验收通过）：代码就绪，并且下面三道硬门在每个验收日都成立。
+**每天有来源（客户端）**（S2-T、S2-S 落地并验收通过；S2-S 是 ai.0 的每日回执生成器，不需要用户批外网）：代码就绪，并且每个验收日都有下面三样证据。前两样是派生的前置；第三样是结果，用于验收与归类，不是前置（v3 改正；ai.0 评审必改 4）。
 
-| 硬门 | 证据 | 缺了会怎样 |
+| 证据 | 是什么 | 缺了会怎样 |
 |---|---|---|
-| 来源发布证据 | 当日来源证明回执：这份 gbbq 文件在锚点日（北京）由受信通道交付（§3.5） | 不派生；日报归「证明缺失」 |
+| 来源证明回执 | 当日的受保护回执：本机通达信客户端在锚点日更新过这份 gbbq（§3.5；客户端旁证级） | 不派生；日报归「证明缺失」，没更新时写「来源未更新」 |
 | 可信完整替换证明 | 由来源证明授权写下、库内 `status="ok"` 的完整观察回执 | 不派生；同上 |
-| 当日调度回执 | 17:30 前跑完的批量回执，库内，带逐码结果（§5.5） | 不派生；日报归「功能或调度未做」 |
+| 当日调度回执（终态） | 17:30 前写成终态的批量回执，库内，带逐码结果（§5.5）。派生时不看它——派生前只核本次已领取的任务、收盘终值和独立证据 | 验收不通过；日报归「功能或调度未做」 |
 
-S2 完成后（「每天有来源」这一级）：
+S2 完成后（「每天有来源（客户端）」这一级）：
 
-1. 零事件股票（情形 A、C）当天新快照能冻上四项，因子全 1；
+1. 通过 C 守卫的零事件股票（情形 A、C）当天新快照能冻上四项，因子全 1；
 2. 第二天（新观察、仍无事件）新快照仍冻上，沿 S1 的跨日规则；
-3. 下列情形仍留缺口，并且日报说得出类别：没有行情；来源证明缺失、过期或与文件不符；没有完整观察；该码有被跳过的记录（情形 B）或文件里有无法归属的跳过记录；截点内出现事件头；事件头分叉；北交所；锚点日没有最终日线；日历不全；撤回当天（取决于裁定⑤）；当日没有触发，或没在 17:30 前跑完；
+3. 下列情形仍留缺口，并且日报说得出类别：没有行情；来源证明缺失、过期或与文件不符；没有完整观察；该码的跳过记录命中 C 守卫的任一条件（情形 B），或文件里有无法归属的跳过记录；截点内出现事件头；事件头分叉；北交所；锚点日没有最终日线；日历不全；撤回当天（裁定⑤）；当日没有触发，或没在 17:30 前跑完；
 4. 未标记的空依赖照旧拒；带零事件标记的 payload 只有专用生产者写得进去（§3.6）；
 5. 有事件股票（S1 路径）行为不变；已冻的旧快照不受影响；不回填历史日报。
 
-## 2. 现状与判据（main@5ac84ce0）
+## 2. 现状与判据（main@d7d9a53e）
 
 ### 2.1 链路：零事件股票现在停在哪里
 
@@ -68,11 +69,11 @@ S2 完成后（「每天有来源」这一级）：
 
 `_window`（`horizon_adjust_daily.py:45-47`）取「除权日在 `[start, anchor]` 内的未撤回事件头」（未撤回的过滤在 `:103`）。为空有四种，S1 一律同等处理：
 
-| 情形 | 含义 | v2 的处置建议（取决于裁定①⑤） |
+| 情形 | 含义 | 处置（裁定①⑤与 C 守卫） |
 |---|---|---|
 | A 从来没有 | 本次观察里该码没有任何记录 | 放行。新股上市后未分红送配是常见例子（baostock 文档举的例子，调研 §6.2） |
 | B 只有被跳过的记录 | 该码的记录全被 `decode_gbbq` 跳过（`ingest/gbbq.py:107-108`） | **留缺口。** 跳过的有股本快照、扩缩股、权证等类别，也有 `market` 不是 0／1 的记录（契约 `multi-source-ingest.md:174`：其他 market 含北交所）。跳过发生在代码与日期校验之前（`gbbq.py:109-130` 在其后），所以这些记录连代码都没有校验过。v1 说 B「在版本层与 A 没有区别」，作为现状陈述成立；但**「解码时被丢弃」不等于「不影响价格」**（题①） |
-| C 事件都在窗口外 | 有事件头，但除权日不在 `[start, anchor]` | 放行。早于 `start`，或晚于锚点日（已公告未除权）。同时带有被跳过记录的，按 B 处理 |
+| C 事件都在窗口外 | 有事件头，但除权日不在 `[start, anchor]` | 放行。早于 `start`，或晚于锚点日（已公告未除权）。同时带有被跳过记录的，按 C 守卫逐条判断（16:38 节，§4.1）：三条都不命中才放行 |
 | D 最后一个事件被撤回 | 事件头都带 `retracted` | 撤回所在交易日不放，下一交易日起放（题⑤） |
 
 ### 2.3 就算造出一条零事件派生行，现在有六处会拒
@@ -123,14 +124,14 @@ S1 的同构用例：`test_daily_adjustment_s1_pg.py:340-344`（给有事件的�
 - **`source_key` 是 K 的是权息行**（`kind=ex_rights`，`horizon_adjust_inputs.py:130-131`；读者据此核对，`adjustments.py:126-130`），不是派生行。v1 §3.2、§4.2 写「事件序列行的 `source_key` 也是 K」，把两者混了，是事实错误。
 - `_store` 的逻辑头是 `{user_id, licence_id, kind, source, code, data_date, source_key}`（`horizon_adjust_factors.py:231-233`）；`_heads()` 按 `(licence_id, source_key, data_date)` 分区（`:359-362`）；`VERSION_KEY` 也含 `source_key`（`:27-28`）。
 - 取代只发生在同一个逻辑头内：`_store` 取 `_heads()`，多于一个即拒（`horizon_adjust_factors.py:247-248`），已有头的内容不同就取代（`:254-261`）。读者 `_eligible()` 要求相交候选恰好一个（`adjustments.py:100-107`）。
-- **所以**：零事件行若照 v1 用 K 作 `source_key`，同一个 `data_date` 下会与 `"cumulative"` 头并存，`_store` 的取代不发生，读者直接拒。v2：两类派生行的 `source_key` 都是 `"cumulative"`，`source_version` 与 `payload.snapshot_sha256` 都是 K（取决于题②）。
+- **所以**：零事件行若照 v1 用 K 作 `source_key`，同一个 `data_date` 下会与 `"cumulative"` 头并存，`_store` 的取代不发生，读者直接拒。v2：两类派生行的 `source_key` 都是 `"cumulative"`，`source_version` 与 `payload.snapshot_sha256` 都是 K（题②裁定 A）。
 
 ### 2.8 写入路径（阻断 3 的事实）
 
 - 派生行只有两条路进表，都汇到 `_store`：`register_version()`（`horizon_adjust_factors.py:212-223`，`produced` 取缺省 `False`）与 `produce_adjust_factors()`（`:287-327`，`produced=True`）。只在 `register_version` 里拒收（v1 §5.1 的收窄），管不到第二条。
 - `produce_adjust_factors` 可以被任何拿到连接的代码直接调用。没有权息依赖时它在 `_snapshot(rows)` 抛 `snapshot_sha256`（`horizon_adjust_factors.py:156-160`、`:297`），这是它今天写不出零事件行的唯一原因。v1 §5.2 要给它加一个「携带来源块的入参」，等于把 `records_verified` 交给调用方。
 - `records_verified` 今天没有任何写入路径（库里还没有零事件行），所以现状没有误写；风险全在 S2 新开的口子上。
-- 分层约束：`features/horizon_adjust_factors.py` 被 `reports/adjustments.py` 引用，属于 API 链，不能反向 import `ingest`。守卫要放进 `_store`，就只用得表对象（`app.db.tables.realtime.pipeline_runs`），不能调 `ingest` 里的函数。
+- 依赖方向（v2 写成「`features` 不能反向 import `ingest`」，不准确，v3 改正）：`features/horizon_adjust_factors.py` 今天已经 import 了纯解码与计算模块 `app.ingest.gbbq`（`:21`）；不能做的是从 factor 模块 import `horizon_adjust_inputs`——它反向依赖 factor 模块（`horizon_adjust_inputs.py:14`），会形成循环 import。所以放在 `_store` 里的守卫只用表对象，不调 `horizon_adjust_inputs` 里的函数；需要两边共用的东西（`BareGbbqSnapshot`、`source_evidence()`）留在 `ingest`，依赖它们的专用生产者也放在 `ingest`（§5.2）。
 
 ### 2.9 「完整」与「够新」现在各靠什么（阻断 3、4 的事实）
 
@@ -154,12 +155,13 @@ S1 的同构用例：`test_daily_adjustment_s1_pg.py:340-344`（给有事件的�
 - **冻结只认 17:30 前可见的行**：`freeze` 的探查带 `available_at <= cutoff`（`adjustments.py:176-179`），`cutoff = min(now, 17:30)`（`daily_snapshot.py:41-43`）；派生行的 `available_at` 取写入时刻（`horizon_adjust_factors.py:275`）。所以派生必须在 17:30 前写完，17:30 的分析才冻得上。
 - **可用窗口＝收盘批次完成之后、17:30 之前**。余量多大没有实测（§9）。
 - **日批读库内回执当就绪证据有先例**：`daily_bars_ready()` 读 `pipeline_runs` 里收盘批次的回执（`daily_snapshot.py:79-117`）。
+- **`ANALYZE` 只有这一条入队路径**：钟点计划在 17:30 的窗口里排它（`workers/jobs.py:604-610`），`REPORT` 在它之后入队（`:772-774`）；所以日批不可能早于 17:30 开始。
 
 ### 2.11 运行环境：pytdx 不在依赖清单里
 
 - `src/backend/pyproject.toml:6-20` 的 dependencies 没有它；`uv.lock`、`tests/requirements*.txt`、`THIRD_PARTY_NOTICES.md` 里也都搜不到（各 0 处）。`load_pytdx_keys()` 到运行时才 import，缺了就报 `pytdx_unavailable`（`gbbq.py:177-182`）。
 - S1 的用例不碰它（全零密钥表，`test_daily_adjustment_s1_pg.py:63`；伪造的 dist-info，`:640-649`），所以 CI 不需要。日批在 worker 进程里跑，那里有没有装，没有核。
-- S2-T 的前置：固定版本的 pytdx 进依赖清单与镜像，核布局哈希（`gbbq.py:139-154`）与许可。
+- 裁定（16:45 节定方向，16:55 节定做法）：**不引入 pytdx**。A 与 C 并行、B 关闭。A：只写一个可配置的只读路径，加 fail closed 的错误码（`local_key_table_missing`／`unreadable`／`invalid_keys`／`unverified`），**默认不切换**，main 上 S1 现有链路保持原样；在真实表来源确认、样本输出逐条一致之前，不许改成「无表即拒」。C：由 Kimi 只读调研本机表来源（客户端安装目录和二进制内，只出位置、大小、哈希，不出表内容）；来源和许可证都落不了地时再报 DECIDE。B（tdxdata 0.2.15）：不可固定版本引入——它的 NOTICE 承认移植 pytdx 的解码并使用其常量表，上游清白不成立。实现 ai.4，评审 ai.0。属 S2-T 的硬门，不在 S2-C1／C2／C3 内。
 
 ## 3. 放行口径与守卫
 
@@ -183,8 +185,8 @@ S1 的同构用例：`test_daily_adjustment_s1_pg.py:340-344`（给有事件的�
   "integrity_audit": {
     "evidence": {S1 五字段},
     "source_receipt": "horizon_hash_v1(evidence)",
-    "source_attestation": {"channel": "<通道标识>", "acquired_at": "<受信通道交付这份文件的时刻>",
-                           "published_at": "<发布时刻，或 null>", "trade_date": "<锚点日>",
+    "source_attestation": {"basis": "client_corroboration", "file_mtime": "<客户端写这份文件的时刻>",
+                           "receipt_generated_at": "<回执生成的时刻>",  "trade_date": "<锚点日>",
                            "attestation_sha256": "<来源证明回执字节的 SHA256>"}
   },
   "coverage_start": "<start>", "coverage_end": "<anchor>",
@@ -197,12 +199,12 @@ S1 的同构用例：`test_daily_adjustment_s1_pg.py:340-344`（给有事件的�
 }
 ```
 
-- **行本身**：`source_key="cumulative"`、`source_version=K`、`payload.snapshot_sha256=K`，与事件序列行逐项相同（`horizon_adjust_factors.py:326-327`）。真实 gbbq 文件哈希在派生行里只出现在两处：`zero_events_source.snapshot_sha256` 与 `integrity_audit.evidence.gbbq_snapshot_sha256`（两处相等）。取决于题②。
+- **行本身**：`source_key="cumulative"`、`source_version=K`、`payload.snapshot_sha256=K`，与事件序列行逐项相同（`horizon_adjust_factors.py:326-327`）。真实 gbbq 文件哈希在派生行里只出现在两处：`zero_events_source.snapshot_sha256` 与 `integrity_audit.evidence.gbbq_snapshot_sha256`（两处相等）。题②裁定 A。
 - `factors` 逐交易日显式写 `"1"`，不是空列表（契约 `horizon-inputs-base.md:224`：「允许 []，表示无因子，不得解释为 1」）。
 - `transform_version` 沿用 S1 的 `owned-gbbq-cumulative-v1`（`horizon_adjust_daily.py:31`），因为是同一个 `compute_adjust_factors`。
 - 行的其余字段：`kind=adjust_factor`、`source=derived`、`scope=per_licence`（由日线依赖决定，`horizon_adjust_factors.py:208-209`、`:230`）、`data_date=anchor`、`dependency_ids=[锚点日那条 daily_bar 版本行]`。
-- `basis` 与 `zero_events` 的位置取决于题③。
-- `source_attestation` 放在 `integrity_audit` 里的理由：`_canonical` 对审计对象不按字段名解释 UUID 与时间（`horizon_adjust_factors.py:44-46`），时间串保持原样，回执稳定；`validate_payload` 只要求审计块是非空对象（`:97-98`）。它的字段取决于题⑨。
+- `basis` 与 `zero_events` 的位置随题③的裁定（A）。
+- `source_attestation` 放在 `integrity_audit` 里的理由：`_canonical` 对审计对象不按字段名解释 UUID 与时间（`horizon_adjust_factors.py:44-46`），时间串保持原样，回执稳定；`validate_payload` 只要求审计块是非空对象（`:97-98`）。它的字段随裁定⑨（受保护回执，客户端旁证级）。
 - **`records_verified` 的范围**（写进契约）：表示「声明帧数与文件长度吻合，且由生产者从快照重算」，不表示逐条语义验证。事件语义只验证到 category 1（`gbbq.py:109-135`），被跳过的记录不在它的范围内——所以另有 B 类检查（§3.3）。字段名沿用 06:50 裁定②，不改名。
 
 ### 3.3 生产侧放行条件（全部满足才派生）
@@ -210,18 +212,18 @@ S1 的同构用例：`test_daily_adjustment_s1_pg.py:340-344`（给有事件的�
 **整包级**（任一不满足，这一批全池不派生，逐码原因码相同）：
 
 - P1 包通过 S1 的整包判据（`read_gbbq_file`）与精确记录数（`source_evidence`，`horizon_adjust_inputs.py:38-47`）。
-- P2 来源证明读得到、自洽、与手里的快照对得上（§3.5）。取决于裁定⑨。
-- P3 文件里没有无法归属的跳过记录（§5.2 的解码器改动）。取决于裁定①。
+- P2 来源证明读得到、自洽、与手里的快照对得上，且文件是当日更新过的（§3.5）。按裁定⑨。
+- P3 文件里没有无法归属的跳过记录——代码解析不出来的那些（§5.2 的解码器改动）；有就整包不派生零事件，fail closed。按裁定①。
 
-**逐码级**：
+**逐码级**（只对进入可信 S2 分支的调用生效，§5.2：没有可信来源证明的调用走 S1 原路径，不经过这里）：
 
 1. 代码以 `.SH`／`.SZ` 结尾（`.BJ` 一律拒）；代码在本人当日宇宙内（`owned_scope_required`，`horizon_adjust_daily.py:34-38`）。
-2. 本次是完整观察，且回执由来源证明授权：`registered.complete_observation_id is not None`；生产者在派生事务里持锁重读库内回执（`latest_complete_observation`，`horizon_adjust_inputs.py:63-69`），要求 `status="ok"`、`stats.evidence` 等于自己重算的 `source_evidence(snapshot)`、`started_at` 等于 `snapshot.obtained_at`、`stats` 里记着本次来源证明的摘要——**取决于裁定⑧**。
-3. 时间：`acquired_at <= obtained_at <= now < 17:30`（北京），且不早于上一次观察与各事件头的证据（`registration_outside_cutoff`、`snapshot_out_of_order`，`horizon_adjust_inputs.py:149-168`）。
+2. 本次是完整观察，且回执由来源证明授权：`registered.complete_observation_id is not None`；生产者在派生事务里持锁重读库内回执（`latest_complete_observation`，`horizon_adjust_inputs.py:63-69`），要求 `status="ok"`、`stats.evidence` 等于自己重算的 `source_evidence(snapshot)`、`started_at` 等于 `snapshot.obtained_at`、`stats` 里记着本次来源证明的摘要——按裁定⑧。
+3. 时间：`file_mtime <= obtained_at <= now < 17:30`（北京），且不早于上一次观察与各事件头的证据（`registration_outside_cutoff`、`snapshot_out_of_order`，`horizon_adjust_inputs.py:149-168`）。
 4. 该码所有事件头不分叉（`event_head_conflict`，`horizon_adjust_inputs.py:72-76`）。
-5. 该码的六位数字不出现在任何被跳过的记录里——出现即是情形 B，拒——**取决于裁定①**。
-6. 窗口 `[start, anchor]` 内没有未撤回的事件头，即 S1 `_window` 的 `selected` 为空（情形 A 或 C）——**取决于裁定①**。先查第 5 条，再查这一条。
-7. 锚点日当天没有为该码写下撤回头——**取决于裁定⑤**。
+5. 跳过记录检查——**C 守卫**（16:38 节，题①）：对该码的每一条跳过记录判断三个条件——①类别不在白名单里（§4.10，默认为空）；②代码或日期无法解析，或 `market` 不是 0 或 1；③日期落在窗口内，或晚于窗口起点。任一条命中任一条件即拒，原因码 `zero_event_skipped_records`，并记下命中的是哪几个条件。三条都不命中的，才继续往下。
+6. 窗口 `[start, anchor]` 内没有未撤回的事件头，即 S1 `_window` 的 `selected` 为空（情形 A 或 C）——按裁定①。先查第 5 条，再查这一条。
+7. 锚点日当天没有为该码写下撤回头——按裁定⑤。
 8. 日历覆盖窗口（`window_calendar_incomplete`）；锚点日有本人证照的最终麦蕊日线（`reference_bar_required`，`horizon_adjust_daily.py:62-74`、`horizon_adjust_inputs.py:198-202`）。
 9. 两个事务之间没有别的登记插入（`complete_observation_changed_after_commit`、`event_set_changed_after_commit`，`horizon_adjust_daily.py:96-102`）。
 
@@ -246,10 +248,10 @@ S1 的同构用例：`test_daily_adjustment_s1_pg.py:340-344`（给有事件的�
 
 「合法」的来源证明块（五个键）：
 
-- `channel` 在允许清单里；
+- `basis == "client_corroboration"`（证明强度写进冻结证明）；
 - `trade_date == coverage_end`；
-- `acquired_at` 是带时区的时刻，北京日期等于 `coverage_end`，时刻早于当天 17:30，且不晚于 `evidence.obtained_at`；
-- `published_at` 是 `null`，或不晚于 `acquired_at` 的时刻；
+- `file_mtime` 是带时区的时刻，北京日期等于 `coverage_end`，且不晚于 `evidence.obtained_at`；
+- `receipt_generated_at` 是带时区的时刻，不晚于 `coverage_end` 当天的 17:30；
 - `attestation_sha256` 是 64 位小写 hex。
 
 自洽：`factors` 非空且每一项 `value == "1"`、日期集合等于 `trade_dates`；依赖里没有 `ex_rights` 行、至少一条 `daily_bar` 行。
@@ -258,49 +260,63 @@ S1 的同构用例：`test_daily_adjustment_s1_pg.py:340-344`（给有事件的�
 
 零事件行通过认定后，其余判据一字不改（S1 方案 §7 第 3 条）：恰好一个相交候选、`branches == 1`、`data_date <= days[-1]`、`_intact`、`validate_payload`、日历完整、依赖逐条校验、依赖被取代即拒、`_materials_current`。其中 `_materials_current` 对零事件行就是那条必加的守卫：**覆盖范围内、截点可见的未撤回事件头必须为空，范围内事件头不得分叉。**
 
-### 3.5 来源证明（v2 新增；阻断 3、4）
+### 3.5 来源证明（v2 新增；v3 按 16:30、16:45 节与两份评审改）
 
-**是什么**：一份由受保护挂载交付的当日回执，说明「这份字节（哈希、字节数、声明条数）在锚点日由某条受信通道交付，交付方声明它是当日的完整替换」。派生调用方给不出它，应用进程也造不出它。
+**是什么**：一份放在受保护挂载上的当日回执，说明「本机通达信客户端在锚点日更新过的那份 gbbq（修改时间、哈希、字节数、声明条数）」。派生调用方给不出它，应用进程也造不出它。
 
-**回执的形状**（JSON，不超过 8192 字节，字段集合必须完全等于这些）：
+**裁定的做法**（16:45 节；选项仍是裁定⑨R1，通道改了）：
+
+- 不申请外网。来源是用户本机通达信客户端每天自己更新的 gbbq，这条路已经存在，不新增任何出网。原来的取数代理归档，不再推进。
+- 回执由 ai.0 的工具在每个交易日 17:15 前自动生成：文件修改时间、哈希、字节数、声明条数，以及与上一交易日相比是否有变化。回执放受保护挂载，S2 的读口按「受保护回执」去读。
+- 当日文件没更新，或比对异常，就留缺口，原因写「来源未更新」（`zero_event_source_not_updated`）。
+- 证明强度如实标「客户端旁证级」：日报可以报「每天有来源（客户端）」，不得写成官方证明。这个标注也写进 payload（`source_attestation.basis`），冻结证明里看得到。
+- gbbq 不出本机、不进 Git。
+
+**回执的形状**（JSON，不超过 8192 字节，字段集合必须完全等于这些；字段名可由实现人调整，语义不可）：
 
 ```text
-{"kind": "tdx_gbbq.source_attestation", "source": "tdx_gbbq",
- "trade_date": "<锚点日>", "sha256": "<这份 gbbq 文件的 SHA256>",
- "bytes": "<整数>", "declared_records": "<整数>",
- "channel": "<通道标识>",
- "acquired_at": "<受信通道交付这份文件的时刻>",
- "published_at": "<发布时刻，或 null>", "publication_basis": "vendor_header | package_entry | none",
+{"kind": "tdx_gbbq.source_attestation", "source": "tdx_gbbq", "basis": "client_corroboration",
+ "trade_date": "<锚点日>",
+ "sha256": "<这份 gbbq 文件的 SHA256>", "bytes": "<整数>", "declared_records": "<整数>",
+ "file_mtime": "<客户端写这份文件的时刻>",
+ "changed_since_prior_trading_day": true,
+ "generated_at": "<回执生成的时刻>",
  "not_before": "<生效起点>", "expires_at": "<生效终点>"}
 ```
 
-路径取自配置（受保护挂载下的目录），文件名带锚点日。取决于裁定⑨。
+**读口**：按「受保护回执」实现。读法照 `read_grant`（`master/daily_delivery.py:59-106`，§2.9 的六条）：任何一条不满足、读不出来、JSON 坏了、字段多一个少一个，一律读作「没有」。路径取自配置（受保护挂载下的目录），文件名带锚点日。测试里按 `test_daily_bars_grant_and_trade_date_t_t73b.py:236-276` 的写法伪造属主与权限。
 
-**读法**照 `read_grant`（`master/daily_delivery.py:59-106`，§2.9 的六条）：任何一条不满足、读不出来、JSON 坏了、字段多一个少一个，一律读作「没有」。测试里按 `test_daily_bars_grant_and_trade_date_t_t73b.py:236-276` 的写法伪造属主与权限。
+**信任怎么取得**（v3 新增；ai.0 评审必改 1）：读口不接受调用方传入的路径或对象。`trusted_attestation(snapshot, now)` 按配置自己读、自己对手里的快照核对，返回核实过的值，或者「没有」。授权完整观察的是 `ingest` 里的一个内部函数，它先调 `trusted_attestation()`，读到了才授权；`register_rights` 的签名与行为都不变（§5.2）。普通调用方没有办法用一个自己构造的对象宣称受信。
 
 **核对**（读到了才算有，生产者在写之前做）：
 
 - `sha256`、`bytes`、`declared_records` 等于手里快照的三项；
 - `trade_date` 等于锚点日；
-- `acquired_at <= now < 17:30`，且 `acquired_at` 的北京日期等于锚点日；
-- `published_at` 不晚于 `acquired_at`。
+- `file_mtime` 的北京日期等于锚点日（当日更新过），`changed_since_prior_trading_day` 为真；不是当日、为假或比对异常 → `zero_event_source_not_updated`（「来源未更新」）；
+- `generated_at <= now < 17:30`。
 
-任一不符，按原因码拒（§5.4）。**读取时刻 `obtained_at` 不再是零事件的时效依据**：同一份旧文件换个读取时刻重读，得到的是新的 `obtained_at`，但它的哈希在锚点日没有来源证明。
+任一不符，按原因码拒（§5.4）。**读取时刻 `obtained_at` 不再是零事件的时效依据**：同一份旧文件换个读取时刻重读，得到的是新的 `obtained_at`，但它的修改时间不是当日，也没有当日的回执。
 
-**它证明什么、不证明什么**：证明这份字节在锚点日经某条受信通道交付，且交付方声明它是当日的完整替换；不证明通达信内部没有错漏。所以它是「完整替换」与「够新」两个负事实的必要条件，不是充分条件；其余靠读者侧「截点内无事件头」等守卫。
+**什么算「当日更新」**（ai.0 评审必改 3）：要有客户端一侧的当日信号——文件的修改时间是当日，并且它与上一交易日的文件不同（回执里记着比对结果）。**旧文件今天重读不算更新**，哪怕读取时刻是现在。16:45 节写的是「当日文件没更新或比对异常」；本文把「没更新」取成「修改时间不是当日，或内容与上一交易日相同」，取的是严的一头——实现前请组长与回执生成器对齐（§11.4）。这是旁证，不是官方证明：客户端可能晚更新、可能漏更新，所以强度标为「客户端旁证级」。
 
-### 3.6 写入路径的守卫（v2 新增；阻断 3）
+**它证明什么、不证明什么**：证明这份字节是客户端在锚点日写下的、与上一交易日不同的文件；不证明通达信当天把该发的都发全了，也不证明通达信内部没有错漏。所以它是「完整替换」与「够新」两个负事实的必要条件，不是充分条件；其余靠读者侧「截点内无事件头」等守卫。
 
-1. **零事件行只有专用生产者写得出**（暂名 `produce_zero_event_factors()`）。它的入参只有快照、来源证明值对象、窗口、锚点日那条日线的版本行 id；**没有来源块，没有 `records_verified`**。来源块由它从 `source_evidence(snapshot)` 重算。
+### 3.6 写入路径的守卫（v2 新增；v3 补逐码裁决与读取边界）
+
+1. **零事件行只有专用生产者写得出**（暂名 `produce_zero_event_factors()`，放在 `ingest`，§5.2）。它的入参只有快照、窗口、锚点日那条日线的版本行 id；**没有来源块，没有 `records_verified`，也没有来源证明对象**。来源块由它从 `source_evidence(snapshot)` 重算，来源证明由它自己调 `trusted_attestation()` 取得（§3.5）。
 2. **`produce_adjust_factors()` 不改。** 没有权息依赖时它照旧在 `_snapshot(rows)` 抛 `snapshot_sha256`（`horizon_adjust_factors.py:156-160`、`:297`），写不出零事件行。v1 的「可选入参携带来源块」作废。
-3. **`_store()` 是两条写入路径的汇点**（§2.8），守卫放这里。payload 带 `zero_events`、`basis`、`zero_events_source` 任一键时，下面缺一即拒（`zero_events_registrable_only_by_producer`）：
-   - `produced=True`——`register_version()` 走不进来；
+3. **逐码裁决先于写入**（v3 新增；ai.0 评审必改 1）。整包级的来源证明只证明「整包读过」，不证明「这一只码没有事件」。所以生产者在派生事务里、通过 §3.3 的逐码检查之后、调 `_store` 之前，先写下一条**逐码零事件裁决**（`pipeline_runs` 一行，步骤 `daily_adjustment.zero_event_ruling`，`status="ok"`），内容绑定这一次裁决用到的全部材料：用户与码（`scope_key` 同 S1 的算法）、本次 evidence、来源证明摘要、锚点日、`coverage_start`、交易日列表的摘要、锚点日那条日线的版本行 id、跳过记录检查的结果（§3.3 第 5 条）。它与 `_store` 在同一个事务里：`_store` 拒了，裁决随之回滚。
+4. **`_store()` 是两条写入路径的汇点**（§2.8），守卫放这里。payload 带 `zero_events`、`basis`、`zero_events_source` 任一键时，下面缺一即拒（`zero_events_registrable_only_by_producer`）：
+   - `produced=True`——`register_version()` 走不进来，通用登记继续拒带零事件标记的 payload；
    - `_zero_events(payload)` 认定合法；
    - 依赖行里没有 `ex_rights` 行、至少一条 `daily_bar` 行；
-   - 库里有对应的完整观察回执（`pipeline_runs` 里 `kind="daily_batch"`、步骤同 S1 的观察步骤、`status="ok"`、`scope_key` 同 S1 的算法，`horizon_adjust_inputs.py:63-69`、`:178-186`），且 `stats.evidence` 等于 `payload.integrity_audit.evidence`、`stats.persisted_receipt` 等于 `zero_events_source.receipt_id`、`stats` 里记的来源证明摘要等于 `payload.integrity_audit.source_attestation.attestation_sha256`。
+   - **库里有最新的逐码裁决，且与本行逐项相符**（`zero_event_ruling_missing`／`_stale`／`_mismatch`）：守卫在调用它的那个事务里读——专用生产者在事务开头已取 owner／来源／K 锁（`horizon_adjust_daily.py:92`），读的是这把锁内最新的那条——要求 `status="ok"`、`evidence` 等于 `payload.integrity_audit.evidence`、来源证明摘要等于 `payload.integrity_audit.source_attestation.attestation_sha256`、锚点日等于 `coverage_end` 与 `data_date`、`coverage_start` 相等、交易日摘要等于 `payload.trade_dates` 的摘要、裁决里的参考版本行在 `dependency_ids` 里；
+   - **边界上重核空集合**（`zero_event_active_head`）：覆盖范围内没有未撤回的权息头（同 `_materials_current` 的那条查询，`adjustments.py:58-71`）——「同包有事件」的候选在这里被拒，不依赖裁决有没有写对；
+   - 库里有对应的完整观察回执（`pipeline_runs` 里 `kind="daily_batch"`、步骤同 S1 的观察步骤、`status="ok"`、`scope_key` 同 S1 的算法，`horizon_adjust_inputs.py:63-69`、`:178-186`），且 `stats.evidence` 等于 `payload.integrity_audit.evidence`、`stats.persisted_receipt` 等于 `zero_events_source.receipt_id`、`stats` 里的来源证明摘要与裁决一致。
 
-   守卫只查表对象，不 import `ingest`（§2.8 的分层约束）；观察步骤名与 `scope_key` 的算法（`horizon_adjust_inputs.py:22`、`:54-55`）搬到一个两边都能引用的小模块，免得抄两份。
-4. **边界**：这些守卫挡的是「绕开专用入口、拿错参数、自己拼 payload」这类误用；挡不住有库写权限的进程自己造回执行，那属于威胁模型（`docs/threat-model.md`）的范围。读者不因此信任任何一行：读者照旧只认行内一致性与其余判据。
+   **这一组核对没有回退**：`produced` 只是一个普通布尔参数（`horizon_adjust_factors.py:226-229`），直接调用者也能传 `True`。所以无论分层怎么落，`_store` 或其更底层的唯一写入汇点都必须 fail closed 地核裁决与回执；做不到就停止写入，不能删这一项（Kimi 复核必改 1）。守卫只查表对象，不 import `horizon_adjust_inputs`（§2.8 的依赖方向）；观察步骤名、裁决步骤名与 `scope_key` 的算法（`horizon_adjust_inputs.py:22`、`:54-55`）搬到一个两边都能引用的小模块，免得抄两份。
+5. **读取边界**（v3 新增；ai.0 评审必改 1）：零事件行只由日报冻结路径消费。`_read` 与 `read_adjustment_factors` 都加一个缺省关闭的关键字，只有日报的 `_capture`（`adjustments.py:146-166`）在调 `read_adjustment_factors` 时明确打开；冻结证明的形状不变。通用读取入口不打开它，因为那条路直接走 `_visible`／`_read`，没有 `_eligible()` 与 `_materials_current` 的活跃事件核验（§5.1 第 5 处）。
+6. **边界**：这些守卫挡的是「绕开专用入口、拿错参数、自己拼 payload」这类误用；挡不住有库写权限的进程自己造回执行，那属于威胁模型（`docs/threat-model.md`）的范围。读者不因此信任任何一行：读者照旧只认行内一致性与其余判据。
 
 ### 3.7 守卫清单
 
@@ -308,12 +324,14 @@ S1 的同构用例：`test_daily_adjustment_s1_pg.py:340-344`（给有事件的�
 |---|---|---|
 | 截断或低报条数的包被读成「无事件」 | 精确记录数＋整包拒绝 | S1 已有（`gbbq.py:61-68`、`horizon_adjust_inputs.py:39-40`）。S2：`records_verified` 只由专用生产者在重算后写 `true` |
 | 部分文件冒充整包 | 来源证明（§3.5）＋完整观察 | S1 只用于撤回（`horizon_adjust_inputs.py:144-145`、`:170-174`），且只查入参等于自哈希。S2：零事件只从「由来源证明授权的完整观察」派生（题⑧）；写入路径再核一次库内回执（§3.6） |
-| 今天读到的是旧文件 | 来源证明的 `trade_date`、`acquired_at` | S1 只比读取时刻（§2.9）。S2：取得时刻必须落在锚点日；读取时刻不再是零事件的时效依据 |
-| 来源不覆盖该股票 | 北交所拒绝；事件定义；B 类检查 | 北交所：CLI 正则（`cli/daily_adjustment.py:30-32`）＋ `produce_owned_close` 里再拒一次。被跳过的记录不算「无事件」：该码有被跳过记录即拒（题①） |
+| 今天读到的是旧文件 | 来源证明回执里的文件修改时刻、与上一交易日的比对 | S1 只比读取时刻（§2.9）。S2：文件必须是当日更新过的（客户端旁证级）；读取时刻不再是零事件的时效依据 |
+| 来源不覆盖该股票 | 北交所拒绝；C 守卫 | 北交所：CLI 正则（`cli/daily_adjustment.py:30-32`），S2 分支与批量入口里再拒一次。被跳过的记录不算「无事件」：按 C 守卫逐条判断（§4.1） |
 | 上午零事件、下午登记进事件 | 读者：§2.4 那条检查；生产：两事务之间头集合不变 | 读者侧 S2 使之可达（§5.1 第 6 处）；生产侧 S1 已有（`horizon_adjust_daily.py:100-102`） |
 | 旧包盖新包 | 观察时间单调 | S1 已有（`horizon_adjust_inputs.py:152-168`）；零事件的登记走同一把锁、同一条规则 |
 | 两个头并存 | 同一个逻辑头 | 两类派生行的 `source_key` 都是 `"cumulative"`（§2.7）；补双向同日取代用例（测试点 8、22） |
-| 调用方自己拼零事件 payload | 写入路径守卫 | §3.6 |
+| 调用方自己拼零事件 payload | 写入路径守卫：逐码裁决、边界重核、观察回执 | §3.6；没有回退（§9 第 12 项） |
+| 错的零事件候选占住累计头，读者随后拒绝，留下缺口 | 写入守卫核同一把锁内最新的逐码裁决，并在边界上重核空集合 | §3.6 第 3、4 条（v3 新增） |
+| 通用读取入口把零事件行当因子读走 | 读取边界：开关缺省关闭，只有日报的 `_capture` 打开 | §3.6 第 5 条（v3 新增） |
 | 最后一个事件被撤回 | 时机 | 题⑤ |
 | 事件在窗口之外（含已公告未除权） | 定义与检查范围一致 | 题①；读者的检查范围到 `min(coverage_end, anchor)`（`adjustments.py:60`） |
 | 停牌、缺 K 线 | 锚点日参考收盘 | `reference_bar_required`；当日没有行情的股票不进 `instruments`（`daily_snapshot.py:311-313`） |
@@ -328,36 +346,44 @@ S1 的同构用例：`test_daily_adjustment_s1_pg.py:340-344`（给有事件的�
 
 1. **「读者发现没有事件头就直接当 1，不建版本行」**。冻结证明的形状是 `{snapshot_sha256, version_id, version_hash, dependency_ids, factors}`（`adjustments.py:160-166`），`frozen_factors()` 每次读报告都按 `version_id` 复核同一个头（`:211-216`）；没有版本行就没有可复核的证明。这也正是契约禁止的「把空事件集合自动解释为因子 1」（`horizon-inputs-base.md:135`、`:361`）。
 2. **「零事件序列跨日复用一份」**。读者三处判据要求序列覆盖到报告锚点日（题④）。
-3. **「只删掉 `horizon_adjust_daily.py:105-106` 的提前返回」**。后面六处照拒（§2.3）；而且 `_window`（`horizon_adjust_daily.py:41-59`）的空返回（`:46-47`）排在日历计算（`:56-58`）之前，零事件行会绕过 `window_calendar_incomplete`。
+3. **「只删掉 `horizon_adjust_daily.py:105-106` 的提前返回」**。后面六处照拒（§2.3）；而且无证调用必须保持这个原返回（§5.2），可信 S2 分支里要自己算会话与日历。
 4. **「给 `produce_adjust_factors` 加一个来源块入参」**（v1 的做法）。调用方可以带一个预先写好 `records_verified: true` 的块进来，v1 在 `register_version` 里的拒收管不到这条路径（§2.8）。
 5. **「把触发放进 `analyze()`」**（v1 题⑦的选项 C）。时序不成立（§2.10）。
 6. **「用文件 mtime 当新鲜度证据」**。复制一份旧文件，mtime 就是现在；`read_gbbq_file` 读到了也只用于防并发修改（§2.9）。
 7. **「零事件行用单独的 `source_key`」**。两个头并存，当天冻不上且无报错（§2.7）。
+8. **「让通用读取入口 `read_adjustment_factors` 总是认零事件行」**。那条路直接走 `_visible`／`_read`，没有 `_eligible()` 与 `_materials_current` 的活跃事件核验，等于扩大 P4 的范围（§3.6 第 5 条）。
 
-## 4. 八个待裁问题（每题：现状、选项、推荐、依据）
+## 4. 九题（每题：现状、选项、裁定、依据）与白名单
 
 ### 4.1 题① 零事件的定义：放行哪几种
 
-**现状**：`_window` 把 §2.2 的四种情形同等处理；`compute_adjust_factors` 在四种下乘积都是 1（`gbbq.py:272`、`:301`，探针 §2.6）；`prepare` 的 qfq 是窗口相对的 `raw(d)×A(d)/A(T)`（`features/pipeline.py:212-221`）。解码器跳过记录时不留痕（`:107-108`），所以今天的生产者分不出 A 与 B。
+**裁定：选项 2**（orch/tmux-direction@2c494aa5，16:30 节；与 v2 的推荐相同）。**守卫口径：C**——逐条判断跳过记录（orch/tmux-direction@c4fc73c1，16:38 节；16:42 节定了白名单只追 category 5，16:50 结单：category 5 的依据经 Kimi 复核不成立，白名单保持为空）。
 
-**选项**
+**现状**：`_window` 把 §2.2 的四种情形同等处理；`compute_adjust_factors` 在四种下乘积都是 1（`gbbq.py:272`、`:301`，探针 §2.6）；`prepare` 的 qfq 是窗口相对的 `raw(d)×A(d)/A(T)`（`features/pipeline.py:212-221`）。解码器跳过记录时不留痕（`:107-108`），所以今天的生产者分不出 A、B、C。
 
-- **选项 1：四种都放行。**（v1 的推荐）定义写成「截至本次观察，序列覆盖范围 `[coverage_start, coverage_end]` 内没有生效权息事件」。判据只有一条：`_window` 的 `selected` 为空。
-- **选项 2：放行 A、C；B 不放行；D 按题⑤。** B 保持缺口。要改解码器，让它回报被跳过的记录（§5.2）。
-- **选项 3：只放行 A（含 B），C、D 不放行。** 最窄；事件在窗口外的股票继续留缺口。
+**安全底线（不是选项）**：被跳过的记录不能一概当成「无事件」。它们里有扩缩股（category 11/12，按外部实现的算法说明：injoyai/tdx 的算法说明，提交 `2a900068`），它会改变股本并造成价格断续，而契约与 S1 都没有把它当事件；还有 `market` 不是 0／1 的记录（`multi-source-ingest.md:174`）。解码器在跳过之前没有校验过这些记录的代码和日期（`gbbq.py:107-108` 在 `:109-130` 之前）。「解码时被丢弃」不等于「不影响价格」。（v2 把「四种都放行」「只放行 A（含 B）」列为选项 1、3，ai.0 评审指出它们与测试点 4(b)「B 不随裁定」冲突，v3 去掉。）
 
-**推荐：选项 2。待裁定。**
+**C 守卫**（v3 必须照此实现）：一只股票的**任一条**跳过记录命中下面任一条件，就把这只股票挡下（照旧留缺口，原因码 `zero_event_skipped_records`）；三条都不命中，才按选项 2 放行。
+
+1. 类别不在「已证明不影响价格」的白名单里（白名单见 §4.10，**默认为空**）；
+2. 代码或日期无法解析，或 `market` 不是 0 或 1，导致无法归属；
+3. 日期落在本序列的窗口内，或者晚于窗口起点。
+
+条件 3 挡下的是正确行为：窗口里有记录，就不能当零事件处理，不放宽（16:42 节）。代码解析不出来的记录归属不到任何一只股票，按「无法归属」处理：整包不派生零事件（§3.3 的 P3，fail closed）。
+
+**选项**（互斥；都在底线之内）
+
+- **选项 1：只放行 A。** 该码在本次观察里没有任何记录才派生；C、D 与 B 一样留缺口。
+- **选项 2：放行 A、C；B 不放；D 按题⑤。** ← 裁定。B 与 C 的划分由 C 守卫落地：一只股票的跳过记录三条都不命中，它就是 C（或 A），放行；命中任何一条，就留缺口。
 
 **依据**
 
-1. **B 不等于「无生效事件」。** 被跳过的记录里有扩缩股（category 11/12，按外部实现的算法说明：injoyai/tdx 的算法说明，提交 `2a900068`；category 2/3/5/7/8/9/10 是股本快照，13/14 是权证），它会改变股本并造成价格断续，而契约与 S1 都没有把它当事件；还有 `market` 不是 0／1 的记录（`multi-source-ingest.md:174`）。解码器在跳过之前没有校验过这些记录的代码和日期（`gbbq.py:107-108` 在 `:109-130` 之前）。所以「该码只有被跳过的记录」既可能是无关类别，也可能是一条没被识别的事件。负事实宁缺。
-2. A 与 C 的证明强度相同：乘积里只有除权日不晚于当日的事件（`gbbq.py:262`、`:276`），窗口外的事件不进乘积；读者守卫的检查范围也是 `[coverage_start, min(coverage_end, anchor)]`（`adjustments.py:60`），与乘积的范围一致。
-3. C 若不放行，缺口多少取决于调用方给的 `start`：窗口越短 C 越多，口径不稳定，而且放掉的是算得对的结果。已公告未除权的事件不阻断放行：它对锚点日及之前的乘积没有作用；除权日到了再按事件序列派生，同日取代见题②。
-4. **B 的占比未知，可能不小。** 如果真实文件里多数零事件股票都带其它类别的记录，按选项 2 放行面会偏小，选项 1 的收益反而大。所以裁定前应先做一次只出计数的真实文件核对（§9 第 1 项）：多少码毫无记录、多少码只有非 category 1 记录（按类别分）、多少码有 category 1 事件。本文不假设结果。
-5. **要支持 B 须另立一单**：逐类解析、校验、计数，并用外部前复权序列对照证明不影响价格；扩缩股与未知类别不得放行。在那之前 B 一律留缺口，原因码 `zero_event_skipped_records`。
-6. 同时带窗口外事件与被跳过记录的（C 与 B 重叠），按 B 处理：先查 B，再判 C（§3.3 第 5、6 条）。
+1. A 与 C 的证明强度相同：乘积只含除权日不晚于当日的事件（`gbbq.py:262`、`:276`）；早于 `start` 的事件是被 `_window` 的选择排除在依赖之外的（`horizon_adjust_daily.py:45`），不是被乘积函数排除——它们对同窗口相对的 qfq 只差一个常数倍率，可以相消（`features/pipeline.py:212-221`）。读者的检查范围是 `[coverage_start, min(coverage_end, anchor)]`（`adjustments.py:60`），与乘积的范围一致。（v2 用 `gbbq.py:262`、`:276` 直接支撑「窗口外事件不进乘积」，引句不足以支持；v3 改正。）
+2. C 若不放行，缺口多少取决于调用方给的 `start`：窗口越短 C 越多，口径不稳定，而且放掉的是算得对的结果。已公告未除权的事件不阻断放行：它对锚点日及之前的乘积没有作用；除权日到了再按事件序列派生，同日取代见题②。
 
-**选别的改哪里**：选项 1 → 去掉 §5.2 的解码器改动与 §3.3 的 B 检查，测试点 4(b)、23 改为断言派生；选项 3 → `_window` 之后另查全历史事件头，测试点 4(c) 改为断言不派生。
+**现状**：白名单为空时条件 1 命中一切跳过记录，所以按 C 守卫、空白名单，选项 2 的放行数先按 0 如实报。ai.0 的重算在 `done/DAILY-ADJ-S2-ZEROEV-1210/bclass-count.md`，数字以那份文件为准，本文不抄录。**S2 的主体不等白名单**（16:42 节）：C1、C2、C3、S2-T 照裁定顺序做。白名单目前为空：唯一有非零收益的 category 5 经复核不收（§4.10）。
+
+**若改裁，改哪里**：选 1 → §3.3 第 6 条另加「全历史无事件头」，测试点 4(c) 改为断言不派生。
 
 ### 4.2 题② 序列行用什么键，与 K 的区别
 
@@ -369,7 +395,7 @@ S1 的同构用例：`test_daily_adjustment_s1_pg.py:340-344`（给有事件的�
 - **B：每个快照一个序列。** `source_key`、`payload.snapshot_sha256` 写 gbbq 快照哈希（05:50 裁定②字面）。
 - **C：另设零事件稳定键**（对 `{kind: "zero_events", source, code}` 取哈希）作 `source_key`，与事件序列并列。
 
-**推荐：选项 A。待裁定。**（v1 的选项 A 把 `source_key` 也写成 K，是错的；这一版改正。它仍然改变 05:50 裁定②那句话的落点，所以必须裁。）
+**裁定：选项 A。**（orch/tmux-direction@2c494aa5，16:30 节；与 v2 的推荐相同）。v1 的选项 A 把 `source_key` 也写成 K，是错的，v2 已改正。
 
 **依据**
 
@@ -383,7 +409,7 @@ S1 的同构用例：`test_daily_adjustment_s1_pg.py:340-344`（给有事件的�
 
 **`receipt_id` 与 `declared_records`**（沿 S1，不新设）：`receipt_id` 即 `integrity_audit.source_receipt = horizon_hash_v1(evidence)`（内容寻址回执，裁定③；`horizon_adjust_inputs.py:126`、`horizon_adjust_daily.py:123`），`declared_records` 即 `evidence.declared_records`。读者只做行内一致性核对（§3.4），不回查 `pipeline_runs`。
 
-**选别的改哪里**：B 或 C → §3.2 的键改写；「并存即缺口」成为必然结果，须写明接受，测试点 8、22 改为断言 `freeze()` 为空。
+**若改裁，改哪里**：B 或 C → §3.2 的键改写；「并存即缺口」成为必然结果，须写明接受，测试点 8、22 改为断言 `freeze()` 为空。
 
 ### 4.3 题③ `basis` 落在哪一块
 
@@ -395,11 +421,11 @@ S1 的同构用例：`test_daily_adjustment_s1_pg.py:340-344`（给有事件的�
 - **B：放进算法审计 `algo_audit.factor_basis: "zero_events"`**，与 `price_basis` 并列；payload 顶层不加键。
 - **C：不另设字段。** `zero_events = true` 本身就是标注，读者只认一个标记。
 
-**推荐：选项 A。待裁定。**
+**裁定：选项 A。**（orch/tmux-direction@2c494aa5，16:30 节；与 v2 的推荐相同）。
 
 **依据**：两个裁定都写「`basis` 标注 `zero_events`」，A 是字面落法。它是读者判据的一部分，放在顶层一目了然、用例好断言；两个独立字段可能不一致，所以 §3.4 规定不一致即拒。B 语义上也说得通（因子的依据），但审计对象里「没有声明的 UUID 或时间戳字段」（`horizon_adjust_factors.py:44-46`），判据藏在审计块里不如顶层直观。C 最简单，但少一道自洽检查，且与裁定原文的对应要另写一句说明。有事件的序列行不带 `basis`（S1 已写入的行不动，幂等比较也就不变）。
 
-**选别的改哪里**：只改 §3.2 的 payload 形状与 §3.4 真值表里 `basis` 一栏的取法，测试点 14 的错配用例随之调整。
+**若改裁，改哪里**：只改 §3.2 的 payload 形状与 §3.4 真值表里 `basis` 一栏的取法，测试点 14 的错配用例随之调整。
 
 ### 4.4 题④ 一天一份零事件序列，还是沿用一份
 
@@ -411,11 +437,11 @@ S1 的同构用例：`test_daily_adjustment_s1_pg.py:340-344`（给有事件的�
 - **B：沿用一份，跨日不重派。** 读者要改上面三处判据；并且「今天没有事件」只能靠今天（或更早）的观察证明，沿用旧观察等于用旧证据证明今天。
 - **C：派生一份开放覆盖的长序列**（`coverage_end` 写到远期、`trade_dates` 含未来交易日）。因子只能到锚点日（`compute_adjust_factors` 只给窗口内日期，`gbbq.py:275-301`），`adjustments.py:158` 仍然拒；证据问题同 B。
 
-**推荐：选项 A。待裁定。**
+**裁定：选项 A。**（orch/tmux-direction@2c494aa5，16:30 节；与 v2 的推荐相同）。
 
 **依据**：B、C 都要改 S1 方案 §6「④ 判据不动」与 §7「其余判据一字不改」保下来的读者判据，并且都违反「证据要够新」（调研 §4.2 第 3 项）。A 的代价是每个交易日跑一遍，成本见题⑦。S1 方案 §7 已实测过「同窗口第二天基线不冻」并据此立了跨日规则，零事件序列直接沿用。
 
-**选别的改哪里**：B 或 C 属于改读者键，按 S1 方案 §12 须先报 DECIDE，本文不展开设计。
+**若改裁，改哪里**：B 或 C 属于改读者键，按 S1 方案 §12 须先报 DECIDE，本文不展开设计。
 
 ### 4.5 题⑤ 撤回之后转零事件的时机
 
@@ -427,7 +453,7 @@ S1 的同构用例：`test_daily_adjustment_s1_pg.py:340-344`（给有事件的�
 - **B：写撤回的这一轮不转，下一次观察才转。** `register_rights` 回报本轮写下的撤回头，非空则本轮返回原因码；之后任一次自己没有写撤回的完整观察（同日更晚一次重读，或次日）才派生。
 - **C：撤回所在交易日不转，下一交易日起转。** 该码有撤回头的登记时刻（`available_at`）落在锚点日（北京）当天的，一律不派生零事件序列。
 
-**推荐：选项 C。待裁定。**
+**裁定：选项 C。**（orch/tmux-direction@2c494aa5，16:30 节；与 v2 的推荐相同）。
 
 **依据**
 
@@ -438,7 +464,7 @@ S1 的同构用例：`test_daily_adjustment_s1_pg.py:340-344`（给有事件的�
 5. 代价：正确撤回的股票技术维度多缺一天。撤回本来就少见。
 6. **与测试点的关系**：v1 测试点 8 写「事件被撤回后派生出零事件序列」，在 C 下同一天不会发生——撤回当天不转。v2 把这一步改成跨日（测试点 11），测试点 8 只留同日双向取代。
 
-**选别的改哪里**：只改 §3.3 第 7 条、原因码 `zero_event_after_retraction` 的有无、测试点 11 与 `test_daily_adjustment_s1_pg.py:258-262` 的期望。
+**若改裁，改哪里**：只改 §3.3 第 7 条、原因码 `zero_event_after_retraction` 的有无、测试点 11 与 `test_daily_adjustment_s1_pg.py:258-262` 的期望。不论怎么改，只动可信 S2 分支，不改无证 S1 入口的原断言（ai.0 评审）。
 
 ### 4.6 题⑥ 缺口怎么分类（报告与页面）
 
@@ -453,20 +479,23 @@ S1 的同构用例：`test_daily_adjustment_s1_pg.py:340-344`（给有事件的�
 
 **选项**
 
-- **A：报告与页面不动**，只补后端可观测性。`freeze()` 对「没有版本行」「被读者否决」分别计数并各记一条日志；生产侧把拒绝原因逐码计数输出（沿 `snapshot_out_of_order` 现在的记法，`horizon_adjust_inputs.py:156-158`）。页面上仍是现在那一句。
+- **A（各项共同的基线，不与 B／C／D 并列）：报告与页面不动**，只补后端可观测性。`freeze()` 对「没有版本行」「被读者否决」分别计数并各记一条日志；生产侧把拒绝原因逐码计数输出（沿 `snapshot_out_of_order` 现在的记法，`horizon_adjust_inputs.py:156-158`）。页面上仍是现在那一句。
 - **B：快照里逐只记原因码**，报告与页面细分到原因。`freeze()` 给没冻上的 instrument 写一个拒绝码字段（与 `report_adjustment` 同处，进快照摘要）；报告 `collect` 据此给新的缺口串；前端加文案。
-- **C：报告层只分两类。** 「没有行情」与「复权因子未就绪或未通过核验」（v1 的推荐）。
-- **D：报告层按成因分类。** 至少四类——没有行情／证明缺失／读者拒冻／功能或调度未做——另设一类「按设计保留」。判别只读快照已有的 `omitted`、库里当日有没有派生行、当日批量回执的逐码结果；不改快照形状，不动 `GapReason`；前端 `GAP_ISSUE` 加五条文案。
+- **C：报告层只分两类。**（v2 的推荐；ai.0 评审指出两类不够） 「没有行情」与「复权因子未就绪或未通过核验」（v1 的推荐）。
+- **D：报告层按成因分类。** 至少四类——没有行情／证明缺失／读者拒冻／功能或调度未做——另设一类「按设计保留」。判别只读快照已有的 `omitted`、库里当日有没有派生行、当日批量回执的逐码结果；不改快照形状，不动 `GapReason`；前端 `GAP_ISSUE` 加八条文案（五个类别按根因分成八个缺口串）。
 
-**推荐：D；并且无论选哪个都做 A 里的计数与日志。待裁定。**
+**裁定：D。**（orch/tmux-direction@2c494aa5，16:30 节；与 v2 的推荐相同）。A 里的计数与日志是各项共同的基线，不与 D 互斥。
 
 | 类 | 缺口串（`message` 冒号后） | 判别（从上到下，取第一个命中） | 页面文案 |
 |---|---|---|---|
-| 没有行情 | `adjust_no_bars` | 该码在快照 `omitted` 里（`daily_bars_missing`、`daily_bars_not_final`、`daily_bars_after_asof`、`owned_snapshot_licence_unbound`、`security_board_missing`，`daily_snapshot.py:307-336`），或不在 `instruments` 里 | 没有行情：当日没有可用的最终日线 |
-| 读者拒冻 | `adjust_reader_refused` | 库里有该码当日的派生行（`data_date` 等于锚点日、截点前可见），快照里却没有冻结证明 | 读者拒冻：复权证明未通过核验 |
-| 证明缺失 | `adjust_proof_missing` | 当日批量回执里该码的原因属于证明类：来源证明缺失、过期或与文件不符；没有完整观察；该码有被跳过的记录；坏包 | 证明缺失：无事件的证明不具备 |
-| 按设计保留 | `adjust_held` | 当日批量回执里该码的原因属于设计类：北交所、撤回当天、不在本人宇宙、缺参考收盘或日历 | 按设计保留缺口 |
-| 功能或调度未做 | `adjust_not_run` | 其余：当日没有批量回执，或回执显示批处理整体失败、没轮到该码、超过了 17:30 | 功能或调度未做：当日没有跑复权放行 |
+| 没有行情（数据未齐） | `adjust_no_bars` | 该码在当日 owned 快照的 `omitted` 里，原因是 `daily_bars_missing`、`daily_bars_not_final`、`daily_bars_after_asof`（`daily_snapshot.py:311-336`）；或不在 `instruments` 里而当日确实没有最终日线；或批量回执里该码的原因是 `reference_bar_required` | 没有行情：当日没有可用的最终日线 |
+| 没有行情（数据未齐） | `adjust_calendar_incomplete` | 批量回执里该码的原因是 `window_calendar_incomplete`、`reference_calendar_missing` | 日历未齐：窗口里的交易日历不完整 |
+| 没有行情（数据未齐） | `adjust_board_missing` | `omitted` 里是 `security_board_missing`（`daily_snapshot.py:307`） | 板块映射缺失：证券主数据里没有这个代码的板块 |
+| 读者拒冻 | `adjust_reader_refused` | 库里有该码当日的派生行（`data_date` 等于锚点日、报告截止前可见），快照里却没有冻结证明 | 读者拒冻：复权证明未通过核验 |
+| 证明缺失 | `adjust_proof_missing` | 当日批量回执里该码的原因属于证明类：来源证明缺失、过期或与文件不符；当日文件没更新（「来源未更新」）；没有完整观察；该码被跳过记录检查挡下（C 守卫，题①）；坏包 | 证明缺失：无事件的证明不具备 |
+| 功能或调度未做 | `adjust_not_run` | 其余：当日没有终态的批量回执，或回执显示批处理整体失败、没轮到该码、超过了 17:30 | 功能或调度未做：当日没有跑复权放行 |
+| 按设计保留 | `adjust_licence_unbound` | `omitted` 里是 `owned_snapshot_licence_unbound`（`daily_snapshot.py:320`） | 证照未绑定：当日行情不属于当前证照 |
+| 按设计保留 | `adjust_held` | 批量回执里该码的原因是北交所、撤回当天（题⑤）、不在本人宇宙（`owned_scope_required`） | 按设计保留缺口 |
 
 **依据**
 
@@ -478,13 +507,13 @@ S1 的同构用例：`test_daily_adjustment_s1_pg.py:340-344`（给有事件的�
 6. B 的「没有版本行」会给每只股票都写标记（合入后、日批跑起来之前所有股票都是这个状态），等于改了快照 instrument 的形状（`_instrument`，`daily_snapshot.py:174-191`）与契约 `daily-snapshot-from-bars.md`。而生产侧的原因发生在建快照之前，B 也带不到报告里，除非另存回执。
 7. 契约 `horizon-inputs-base.md:320` 写了「不新增错误码」，那一句属于正式重跑闸门（该文件 §6）；S2 不动闸门（§8），新增的缺口串只在日报缺口里。
 
-**选别的改哪里**：选 A → 去掉测试点 18；选 B → §6 契约同步多一行，§5 多一处 `freeze()` 写标记，测试点 18 改为断言原因码；选 C → §5.6 并回两类，测试点 18 改回两类。D 里把第五类并入第二类也可以，但北交所会显示成「证明缺失」。
+**若改裁，改哪里**：选 A → 去掉测试点 18；选 B → §6 契约同步多一行，§5 多一处 `freeze()` 写标记，测试点 18 改为断言原因码；选 C → §5.6 并回两类，测试点 18 改回两类。D 里把第五类并入第二类也可以，但北交所会显示成「证明缺失」。
 
 ### 4.7 题⑦ 谁来触发、截点与全池每天一遍的成本
 
 **现状（读码、探针与一次性库实测）**
 
-- 入口只有单码 CLI：`python -m app.cli.daily_adjustment --owner --code --start --snapshot [--complete-sha256] --apply`（`cli/daily_adjustment.py:16-50`），没有登记进 `COMMANDS`（`cli/__main__.py:28-48`），没有调度。**仓内没有任何调度调用 S1 的入口**：`produce_owned_close` 只有这个 CLI 调。也就是说，有事件股票的四项今天同样不会每天自动有来源。
+- 入口只有单码 CLI：`python -m app.cli.daily_adjustment --owner --code --start --snapshot [--complete-sha256] --apply`（`cli/daily_adjustment.py:16-50`），没有登记进 `COMMANDS`（`cli/__main__.py:28-48`），没有调度。**仓内没有任何调度调用 S1 的入口**：`produce_owned_close` 只有这个 CLI 调。也就是说，有事件股票的四项今天同样不会每天自动有来源。裁定：S1 的单码 CLI 登记进 `COMMANDS`，并与 S2 共用触发槽位，属 S2-T 的硬门。
 - **每次调用都整包解码一次**（`cli/daily_adjustment.py:34`）。五批合成文件实测（全零密钥表、本机）：5 万条中位 0.58 秒（0.56–0.59）、19.5 万条 2.32 秒（2.27–2.34）、40 万条 4.79 秒（4.70–4.91），每种大小各解码 5 次；约合每条 12 微秒，随条数线性。真实文件的条数没有核。
 - **回报被跳过记录的代价**（原型）：20 万条的混合文件（一半是事件、一半是被跳过的记录），每多收集 10 万条被跳过记录约 48 毫秒。跳过记录的代码在解密后读得出来。
 - **每码成本**（一次性库实测：本机 Docker 里的临时 PostgreSQL、5 个虚构码、30 个会话的窗口、5 批）：S1 事件路径每码中位 26 毫秒（10 次，23–44 毫秒），每次 26–29 条 SQL；空包路径（只登记、不派生）每码中位 14 毫秒（15 次，13–81 毫秒），每次 16 条 SQL；5 只码一批 0.09–0.16 秒。零事件路径尚未实现，按「登记＋一次 `_store`」估计与事件路径同量级。
@@ -494,17 +523,17 @@ S1 的同构用例：`test_daily_adjustment_s1_pg.py:340-344`（给有事件的�
 - 日报的 owned 快照由日批构建（`workers/daily.py:176-181`，另一路 `:114-117`），构建时才冻结（`daily_snapshot.py:362-373`）；日批排在 17:30 之后（§2.10）。
 - `--complete-sha256` 是人工给的参数：「只收经核实的完整替换回执摘要」（`cli/daily_adjustment.py:22-24`）。零事件不再收它（§3.5）。
 - 窗口起点 `--start` 也是人工给的。它必须不晚于日报快照的第一个会话，否则 RSI 出不来（探针 §2.6：`prepare` 要求窗口内收盘价全部非空，`features/pipeline.py:248`；快照会话从宇宙内最早一根日线起算，`daily_snapshot.py:353-356`）。
-- **pytdx 不在依赖清单里**，worker 进程里装没装没有核（§2.11）。
+- **pytdx 不在依赖清单里**，worker 进程里装没装没有核（§2.11）。裁定（16:45、16:55 节）：不引入 pytdx；本地密钥表先做成可配置的只读路径，默认不切换；属 S2-T 的硬门。
 - **存储**：每天每码一行，payload 文本实测约 1.26 KB 加每个交易日 47 字节（60 日 4.1 KB、250 日 13.0 KB、500 日 24.8 KB、1250 日 60.0 KB、2500 日 118.8 KB）。年增量（文本上限）≈ N × 250 ×（1.26 KB ＋ 47 B × W），W 是窗口里的交易日数：N=300 时 W=250 约 0.98 GB／年，W=1250 约 4.5 GB／年。W 随本人最早一根日线到锚点日的年数增长；jsonb 与压缩后的实际占用未测。事件序列行（S1）是同一形状，增长相同。
 
 **选项**
 
 - **A：沿用单码 CLI，外部循环。** 脚本对宇宙逐只调用。耗时约 2.3 秒 × N：50 只约 2 分钟，300 只约 12 分钟，占掉窗口的大半到全部。
 - **B：只做批量入口，触发另单。** 同一进程读包、解码一次，逐码各走两个事务。代码合入后缺口不会自动消失；「每天有来源」须另立一单。
-- **C：并入日批，在 `analyze()` 建快照之前跑一遍。**（v1 的推荐之一）**时序不成立**：`analyze()` 排在 17:30 之后，S1 从 17:30 起拒登记（§2.10）。
+- **C（不成立，不在选项串里）：并入日批，在 `analyze()` 建快照之前跑一遍。**（v1 的推荐之一）**时序不成立**：`analyze()` 排在 17:30 之后，S1 从 17:30 起拒登记（§2.10）。
 - **D：批量入口＋17:30 前的触发槽位＋失败降级＋验收，作为一个交付闭环。** 拆成三个工作包 S2-C、S2-S、S2-T（§10），分 PR、同一件事；闭环完成前只报「代码就绪」。
 
-**推荐：D。待裁定。**
+**裁定：D。**（orch/tmux-direction@2c494aa5，16:30 节；与 v2 的推荐相同）。
 
 **依据**
 
@@ -514,47 +543,84 @@ S1 的同构用例：`test_daily_adjustment_s1_pg.py:340-344`（给有事件的�
 4. **触发必须是 17:30 前的独立槽位**（§5.5）：`analyze()` 太晚，冻结只认 17:30 前可见的行（§2.10）。
 5. **这个槽位同时服务 S1。** 有事件股票的四项要每天有来源，靠的也是它；它不是零事件专用的开销。
 6. **降级**：任何一步失败，日报照出，缺口保留并归入对应类别（§5.5）。
-7. **验收**：三道硬门加连续若干个交易日（§10）；做不到就只报「代码就绪」。
+7. **验收**：三样证据加连续若干个交易日（§10）；做不到就只报「代码就绪」。
 8. `--start` 的缺省取法是为了 RSI：取宇宙内最早的最终麦蕊日线日，序列就能覆盖快照的全部会话；日历覆盖不到那么早时报 `window_calendar_incomplete`，由操作者显式给 `--start`。
 
-**选别的改哪里**：选 A → 去掉测试点 17，另立「外部循环脚本」一单；选 B → §0 的「能否消除现象」写成「代码就绪；每天有来源需另单 X」（X＝S2-S＋S2-T），§10 去掉 S2-S、S2-T，测试点 25 删除；C 不作为选项。
+**若改裁，改哪里**：选 A → 去掉测试点 17，另立「外部循环脚本」一单；选 B → §0 的「能否消除现象」写成「代码就绪；每天有来源需另单 X」（X＝S2-S＋S2-T），§10 去掉 S2-S、S2-T，测试点 25 删除；C 不作为选项。
 
 ### 4.8 题⑧ 零事件派生是否必须带完整替换证明
 
+**裁定：选项 2**（orch/tmux-direction@2c494aa5，16:30 节；与 v2 的推荐相同）。
+
+**安全底线（不是选项）**：零事件派生必须有可信来源证明。它是 §3.5、§3.6 的写入硬门，不在本题的可选集合里。（v2 的选项 1 写成「没有来源证明也能派生」，ai.0 评审指出它与写入硬门相悖，v3 改正。）
+
 **现状**：05:50 裁定②的字面是「gbbq 快照完整（记录数校验通过）才可派生」，10.2 的 `records_verified` 也定义为记录数校验。S1 只对**撤回**要求完整替换证明，登记事件不要求（`horizon_adjust_inputs.py:170-178`）；完整观察回执也只在带了证明时才写（`:178-186`）。证明本身只是入参等于文件自哈希（§2.9）。调研 §4.2 把完整替换证明列为四类证据之一。
 
-- **选项 1：只要求记录数校验**（裁定字面）。没有来源证明也能派生零事件序列；`receipt_id` 只是内容哈希，库里没有对应的观察回执行。
-- **选项 2：还要求完整观察**（与撤回同门槛）。`registered.complete_observation_id is not None` 才派生；`receipt_id` 对应库里一条 `status="ok"` 的观察回执。
+**选项**（只关乎要不要再留一条库内观察回执）
 
-**推荐：选项 2。待裁定。** 另有一条不是选项、是阻断 3 的处置：无论选 1 还是 2，「完整观察」必须由来源证明授权，不能由调用方传入的自哈希授权（§3.3 第 2 条、§3.5、§3.6）。它写进方案正文，不随本题的裁定变化。
+- **选项 1：只认来源证明，不留观察回执。** `receipt_id` 只是内容哈希，库里没有对应的观察回执行。
+- **选项 2：还要求完整观察。** 由来源证明授权写下一条观察回执（与撤回同门槛）；派生前核对库内这条回执，写入路径再核一次（§3.6 第 4 条）。← 裁定
 
-**依据**：零事件与撤回是同一类判断，都靠「记录不在包里」这个负事实。一个格式完好但只含部分股票的文件，记录数校验挡不住，却足以把有事件的股票读成零事件，冻进去的是错的数；S1 正是因此只让带证明的快照撤回。读者只核对行内一致性（§3.4），所以「库内确有可信观察」必须由写入路径核实（§3.6 第 3 条）。
+**依据**：零事件与撤回是同一类判断，都靠「记录不在包里」这个负事实。一个格式完好但只含部分股票的文件，记录数校验挡不住，却足以把有事件的股票读成零事件，冻进去的是错的数；S1 正是因此只让带证明的快照撤回。读者只核对行内一致性（§3.4），所以「库内确有可信观察」必须由写入路径核实。与题⑦、题⑨的关系是双向的：没有可信证明，人工和日批都不能放；没有调度，合格的证明也不会每天被消费。
 
-与题⑦的关系是双向的：没有可信证明，人工和日批都不能放；没有调度，合格的证明也不会每天被消费。代价是日批必须每天拿得到来源证明，与题⑨绑在一起。
+**若改裁，改哪里**：选 1 属于降门，必须另裁，并同步改变守卫、验收与报告承诺；方案 §3.3 第 2 条、§3.6 第 4 条的观察回执核对去掉，测试点 5 改为断言「不留观察回执也派生」。
 
-**选别的改哪里**：选 1 → 与反证阻断 3 相悖（没有完整替换证明，部分文件足以把有事件的股票读成零事件），须由裁定人明示接受；§3.3 第 2 条删去，测试点 5 改为断言「不带证明也派生、`records_verified` 为真」。
+### 4.9 题⑨ 来源证明由谁、经什么通道安装（v2 新增；v3 按 16:45 节改）
 
-### 4.9 题⑨（v2 新增）来源证明由谁、经什么通道安装
+**裁定**：选项仍是 **R1**（orch/tmux-direction@2c494aa5，16:30 节），**通道改为本机客户端旁证**（orch/tmux-direction@2c7419ed，16:45 节）：不申请外网，改用本机通达信客户端已经下好的 gbbq；回执由 ai.0 的工具每个交易日自动生成；证明强度如实标「客户端旁证级」。
 
 **现状**：仓里没有取 gbbq 的网络代码，文件由通达信客户端或人工放进本机（§2.9）。受保护挂载上的回执须由运维侧以 root 安装；应用进程装不了，也不该装（`master/daily_delivery.py:1-6`）。通达信权息数据有没有可编程取数的发布入口、是否带发布时间、是否每个交易日发布——**本文没有核，不假设它存在**。
 
-**选项**
+**裁定的做法**
 
-- **R1：运维侧取数代理。** 每个交易日在 17:30 前从通达信的发布通道取包，核对后把包与来源证明回执装到受保护挂载。证据最强：`channel` 与 `acquired_at` 来自真实取数，`published_at` 可取响应头或包内时间；可以全自动。前提是先核实发布通道；新增对外访问端点属 DECIDE（是否须用户本人批准，由编排者定）。
-- **R2：操作者侧每天装回执，文件仍来自通达信客户端。** 不新增外部访问；回执由人工或主机上的计划任务以 root 安装。独立性够（派生调用方给不出），但每个交易日要有人；且客户端目录里的文件被旧文件覆盖时，回执只能转述文件时间，属于旁证（契约 `multi-source-ingest.md:224` 的说法）。
-- **P：库内取数回执。** 应用里加一个取数步，取数时把响应的状态、长度、`Last-Modified`、取数时刻写进 `pipeline_runs`；派生前核库内取数回执（同 `daily_bars_ready()` 信收盘批次的回执，`daily_snapshot.py:79-117`）。可以全自动，不需要 root；独立性弱一档，因为回执是应用进程自己写的。同样要外部访问授权。
-- **N：不建来源证明。** 零事件永远留缺口，日报归「证明缺失」；本方案只到代码就绪。
+1. **不申请外网。** 官方入口没有发布时间，也不承诺每天发，走明文 HTTP，协议还禁批量抓取；为它去请用户批外网不值得。来源是用户本机通达信客户端每天自己更新的 gbbq，这条路已经存在，不新增任何出网。原先的取数代理（R1 的旧含义）归档，不再推进；`done/DAILY-ADJ-S2-SRC-1210/channel.md` 的外网通道材料归档为「不申请」的依据，不再作为实现路径。
+2. **回执由 ai.0 的工具生成**：每个交易日 17:15 前自动生成，内容是文件修改时间、哈希、字节数、声明条数，以及与上一交易日相比是否有变化；放在受保护挂载上。S2 的读口按「受保护回执」去读（§3.5）。
+3. **没更新就留缺口**：当日文件没更新，或比对异常，就不派生，原因写「来源未更新」（`zero_event_source_not_updated`）。
+4. **强度如实标**：「客户端旁证级」。日报可以报「每天有来源（客户端）」，不得写成官方证明；这个标注也写进 payload（`source_attestation.basis`）。
+5. **gbbq 不出本机、不进 Git**，规矩照旧。
 
-**推荐：读口按受保护回执实现（R1、R2 共用同一个读口）；通道以 R1 为目标，R2 只作验收演练；两者都没有批准时按 N 如实报「代码就绪」。待裁定。**
+**各个候选是什么关系**（ai.0 评审要求分清）
 
-**依据**
+| 候选 | 是什么 | 状态 |
+|---|---|---|
+| 受保护回执读口 | 读回执、核对回执的那段代码（§3.5） | 做 |
+| **客户端＋每日回执** | 本机通达信客户端更新 gbbq；ai.0 的工具每个交易日生成回执，放受保护挂载 | **裁定的通道。** 不新增出网，不需要用户批外网 |
+| 取数代理（R1 的旧含义） | 运维侧从通达信的发布通道取包并装回执 | **归档，不再推进**（16:45 节） |
+| R2 | 操作者侧每天人工装回执 | 不做（16:30 节）；回执改为自动生成后也不需要人 |
+| P 库内取数回执 | 应用里的取数步把响应的状态、长度、修改时间、取数时刻写进 `pipeline_runs` | 不采用。它证明不了独立性——回执是应用进程自己写的 |
+| N 不建来源证明 | 零事件永远留缺口，方案只到代码就绪 | 不是一个启用的选项；它是回执生成器上线之前的实际状态，对外如实报「代码就绪」 |
 
-1. 受保护回执是仓内已有的做法，语义正是「不是 API 字段、不是环境变量、不是测试断言」（§2.9）；派生进程造不出它，所以满足阻断 3 的「独立可信来源」。
-2. R1 的通道事实未核，列为 S2-S 的第一件事（只读调研，可交 ai.2）。核实之前，S2 不能承诺「每天自动有来源」。
-3. R2 能把闭环走通、把 B 类占比量出来，但靠人，不能作为长期状态；验收记录里要注明是人工日。
-4. P 的改动面更大（新的出网端点、出网管控、配额、回执），而且「自己取、自己证」，除非 R1 的通道事实核实后发现受保护挂载方案不可行，否则不优先。
+**依据**：受保护回执是仓内已有的做法，语义正是「不是 API 字段、不是环境变量、不是测试断言」（§2.9）；派生进程造不出它，所以满足反证阻断 3 的「独立可信来源」。⑨有必要单列：文件的证明通道独立于算法与调度。Kimi 复核的结论是选项体系成立、取数代理只能作有条件推荐、不足以承诺每日自动化——16:45 节因此改走客户端。
 
-**选别的改哪里**：选 P → §3.5 的读口换成库内查询，§3.6 第 3 条多核一条取数回执，测试点 19、20 改写；选 N → §10 去掉 S2-S，§0 结论改为「只到代码就绪」。
+**若改裁，改哪里**：重新启用取数代理 → §3.5 的回执形状加发布方的时间信号，§10 的 S2-S 改为取数代理并先请用户批外网；改 P → §3.5 的读口换成库内查询，§3.6 第 4 条多核一条取数回执，测试点 19、20 改写。
+
+### 4.10 白名单：跳过类别的逐类依据（v3 新增；16:38、16:42 节，16:50 结单）
+
+**是什么**：C 守卫条件 1 里的那张表——哪些跳过类别「已证明不改变股本和价格」。做成可配置项，**默认为空，目前也是空的**；每收一类都要有可核的出处，并经 Kimi 非作者复核。宁缺勿滥：没有依据的类别一律不收。
+
+**通达信 gbbq 的类别表**（出处：pytdx 仓库的 issue「xdxr 权息资料字段含义+示例」，rainx/pytdx 第 37 号，2026-12-10 取；仓内解码器只把 category 1 当事件，`multi-source-ingest.md:71`）：
+
+| category | 含义 | 怎么处置 |
+|---:|---|---|
+| **5** | **股本变化** | **已判不收**（见下）。它是唯一有非零收益的类别，所以核过；结论是白名单保持为空 |
+| 1 | 除权除息 | 是事件，不在跳过记录里 |
+| 2、3、8、9、10 | 送配股上市、非流通股上市、增发新股上市、转配股上市、可转债上市 | 不收：没有出依据；单独准入这一类，按 ai.0 的重算放行数为 0 |
+| 4 | 未知股本变动 | 不收：含义未知 |
+| 6、7 | 增发新股、股份回购 | 不收：没有出依据，反事实为 0 |
+| 11、12 | 扩缩股、非流通股缩股 | 不收，也不得收：它改变股本并造成价格断续 |
+| 13、14 | 送认购权证、送认沽权证 | 不收：没有出依据，反事实为 0 |
+| 15 及表外 | 类别表里没有；ai.0 的计数显示这份包里有这类帧 | 不收：未知类别 |
+
+**category 5 为什么不收**（Kimi 非作者复核，`done/DAILY-ADJ-S2-ZEROEV-1210/whitelist-review.md`，2026-12-10 16:50 MST）：
+
+- 可核的公开材料把它定义为「股本变化」；四个数值字段是变动前后的流通盘与总股本（pytdx 的读取器把这几个浮点列命名为 `hongli_panqianliutong`、`peigujia_qianzongguben`、`songgu_qianzongguben`、`peigu_houzongguben`，该仓库 `pytdx/reader/gbbq_reader.py` 第 80–84 行；同一位置在除权除息记录里是红利、配股价、送股、配股）。
+- 公开示例里有前后股本不相等的 category 5 记录——直接违反「不改变股本」的硬门。白名单按类别生效，必须覆盖该类别的全部记录，一条反例就足以否决整类。
+- 个别记录前后相等，推不出整个类别不改变股本；「不造成价格跳空」也替代不了「不改变股本」这个硬条件。
+- ai.0 的重算（`bclass-count.md`，具名 2026-12-10 16:38:53 MST；只数股票）显示它是唯一有非零收益的类别：**单类准入至多 5（长窗）／132（短窗）**，而且要求该股的全部跳过帧都只属这一类、没有任何一条命中条件 2 或 3；其余 14 类的单类准入放行都是 0；**只有多类同时有依据，才可能触及 96／714 的天花板**（只被条件 1 挡下、没有被条件 3 挡下的股票数）。这些是收益计数，不是安全证据。
+
+**结单**（16:42 节「依据不成立：在 BOARD 记一行结单，不再报」）：白名单保持为空，不开准入 PR。以后要收任何一类，都走同一条路——先有可核的依据，再经非作者复核，再用一个小 PR 改配置。
+
+**白名单怎么用**：生产者对每只股票的每一条跳过记录逐条判断 C 守卫的三个条件，条件 1 查这张配置表。表为空时条件 1 命中一切跳过记录，选项 2 的放行数为 0。配置随 PR 评审改动，不在运行时改。
 
 ## 5. 读者与生产改动点
 
@@ -568,7 +634,7 @@ S1 的同构用例：`test_daily_adjustment_s1_pg.py:340-344`（给有事件的�
 | 2 | `_check_materials` `:181-183` | `:183` 把 payload 传给 `_snapshot`，相等检查原样成立；后面的参考收盘、日历检查与事件循环不动，零事件行返回空映射 |
 | 3 | `_store` `:243` | `max(..., default=<trade_dates[-1]>)`；锚点日不晚于今天已由 `:242` 保证 |
 | 4 | `_event_visibility` `:376-385` | 代码不改；第 1、2 处放行后它自然返回空映射而不是 `None` |
-| 5 | `_read` `:460` | 零事件行按「事件集为空」进入取因子分支。**只对日报冻结路径开放**：`_read` 加一个缺省关闭的关键字，只有 `read_adjustment_factors`（`:406-411`，`_capture` 是它在 app 里的唯一调用方）打开；正式重跑闸门走的 `_window_gaps`（`:544`）不打开，零事件行在那里仍是缺口 |
+| 5 | `_read` `:460` | 零事件行按「事件集为空」进入取因子分支。**只对日报冻结路径开放**（v3 收紧；ai.0 评审必改 1）：`_read` 与 `read_adjustment_factors`（`:406-411`）都加一个缺省关闭的关键字，只有日报的 `_capture`（`adjustments.py:146-166`）在调用时明确打开；通用读取入口不打开，正式重跑闸门走的 `_window_gaps`（`horizon_adjust_factors.py:544`）也不打开，零事件行在那两处仍是缺口。冻结证明的形状不变 |
 | 6 | `reports/adjustments.py::_materials_current` `:51-56` | 零事件行的 `source` 取自 `zero_events_source["source"]`，跳过 `len(sources) != 1`；`:66-71` 对零事件行不给 `_retired_events()` 豁免 |
 
 另加 `_store()` 开头的写入守卫（§3.6）。`register_version()` 不另加判断：它经 `_store`、`produced=False`，带标记的 payload 自然被拒。
@@ -579,36 +645,39 @@ S1 的同构用例：`test_daily_adjustment_s1_pg.py:340-344`（给有事件的�
 
 | 位置 | 改法 |
 |---|---|
-| `ingest/gbbq.py::decode_gbbq` `:104-108` | 跳过照旧，但把每条被跳过记录的 `(market, raw_code, category)` 交给一个可缺省的收集器；`decode_gbbq` 的签名与返回值不变（`read_gbbq_zip`、`cli/tb143_export.py:93` 不受影响）。归属规则：`raw_code` 去掉 NUL 后是 6 位 ASCII 数字 → 记到这 6 位数字名下，按类别计数（不看 `market`，宁可多归）；否则记为「无法归属」。取决于裁定① |
-| `ingest/gbbq.py::BareGbbqSnapshot` `:41-47` | 加一个带缺省值的字段 `skipped`（按码、按类别的计数，与无法归属的计数）。缺省值表示「未知」，未知按「有」处理，不派生；S1 用例按位置构造的 5 个实参照旧可用（`test_daily_adjustment_s1_pg.py:64-65`）。`read_gbbq_file`（`gbbq.py:69-72`）总是填它 |
-| `ingest/horizon_adjust_daily.py::_window` `:41-59` | 把会话与日历的计算（`:56-58`）提到空返回之前，零事件时同样报 `window_calendar_incomplete` |
-| `ingest/horizon_adjust_daily.py::produce_owned_close` `:103-106` | `selected` 为空不再直接 `return None`，改走零事件分支：按 §3.3 逐条检查 → 取锚点日参考收盘（`_bars`，`:62-74`）→ `register_reference_close`（`:115-116`）→ 调专用生产者。不带来源证明时结果与今天相同（`None`）。原因码由并列的新入口带出（返回值多一个原因字段）；`produce_owned_close` 的签名与返回类型不变，内部调新入口 |
-| `produce_owned_close` 开头（`horizon_adjust_daily.py:77-89`） | 加一条：代码以 `.BJ` 结尾即拒（`adjustment_unsupported_identity`）。CLI 的正则（`cli/daily_adjustment.py:30-32`）只护住 CLI 这一个入口，批量入口和触发槽位都走 `produce_owned_close` |
-| `features/horizon_adjust_factors.py` 新函数 `produce_zero_event_factors()` | 入参：快照、来源证明值对象、窗口、锚点日那条日线的版本行 id。自己重算 `source_evidence`、自己拼 payload（§3.2），调 `_store(conn, …, trade_dates[-1], "cumulative", K, transform_version, payload, rows, None, produced=True)`——与 `:326-327` 同一组键 |
-| `features/horizon_adjust_factors.py::_store`（`:226` 起） | 写入守卫（§3.6）。生产者与守卫之间对「库内观察回执」的核对做两次：专用生产者做一次（§3.3 第 2 条），`_store` 再做一次，后者才是对直接调用者的防线 |
-| `ingest/horizon_adjust_inputs.py::register_rights` `:135-189`、`RegisteredRights` `:26-30` | ① 多一个可缺省的入参 `attestation`：带了它才把来源证明摘要记进完整观察回执的 `stats`；`complete_sha256` 入参与 S1 行为不变，只管撤回，不再能给零事件授权。② 回报本轮写下的撤回头（题⑤的 C 要用）。不加表、不加列；`stats` 只在带 `attestation` 时多一个键 |
+| `ingest/gbbq.py::decode_gbbq` `:104-108` | 跳过照旧，但把每条被跳过记录的 `(market, raw_code, category)`、代码可解析与否、日期可解析与否与日期交给一个可缺省的收集器；`decode_gbbq` 的签名与返回值不变（`read_gbbq_zip`、`cli/tb143_export.py:93` 不受影响）。归属规则：`raw_code` 去掉 NUL 后是 6 位 ASCII 数字 → 记到这 6 位数字名下（不看 `market`，宁可多归）；否则记为「无法归属」。按裁定①（C 守卫） |
+| `ingest/gbbq.py::BareGbbqSnapshot` `:41-47` | 加一个带缺省值的字段 `skipped`（逐条的跳过记录，或按码的计数）。缺省值表示「未知」，未知按「有」处理，不派生；S1 用例按位置构造的 5 个实参照旧可用（`test_daily_adjustment_s1_pg.py:64-65`）。`read_gbbq_file`（`gbbq.py:69-72`）总是填它 |
+| `ingest/horizon_adjust_daily.py::_window` `:41-59` | **不改。** 空返回照旧排在日历计算之前——无证调用必须保持 S1 的原行为（ai.0 评审必改 2）。S2 分支需要的会话与日历在该分支里自己算（下一行） |
+| `ingest/horizon_adjust_daily.py::produce_owned_close` `:103-106` | `selected` 为空时分两路。**没有可信来源证明**：照 S1 原样 `return None`，不查日历、不加身份规则。**有可信来源证明**（`trusted_attestation()` 读到了，§3.5）：进入 S2 分支——`.BJ` 即拒；算会话与日历，缺覆盖报 `window_calendar_incomplete`；按 §3.3 逐条检查；取锚点日参考收盘（`_bars`，`:62-74`）→ `register_reference_close`（`:115-116`）→ 写逐码裁决 → 调专用生产者。原因码由并列的新入口带出（返回值多一个原因字段）；`produce_owned_close` 的签名与返回类型不变 |
+| `produce_owned_close` 开头（`horizon_adjust_daily.py:77-89`） | **不加东西。** v2 要在函数开头加「`.BJ` 即拒」，会改掉现有入口的行为；v3 把这条放进 S2 分支与批量入口（都是新路径）。CLI 的正则（`cli/daily_adjustment.py:30-32`）继续只护 CLI 这一个入口 |
+| `ingest/horizon_adjust_zero.py`（新模块，名字可由实现人调整）新函数 `produce_zero_event_factors()` | 放在 `ingest`，不放在 `features`（v2 放错了，两份评审都指出）：它要用 `BareGbbqSnapshot`、`source_evidence()`、来源证明读口，这些都在 `ingest`。入参：快照、窗口、锚点日那条日线的版本行 id。自己重算 `source_evidence`、自己调 `trusted_attestation()`、自己拼 payload（§3.2），先写逐码裁决，再调 `_store(conn, …, trade_dates[-1], "cumulative", K, transform_version, payload, rows, None, produced=True)`——与 `horizon_adjust_factors.py:326-327` 同一组键 |
+| `features/horizon_adjust_factors.py::_store`（`:226` 起） | 写入守卫（§3.6）：核逐码裁决、边界重核空集合、核库内观察回执。**没有回退**：无论分层怎么落，`_store` 或其更底层的唯一写入汇点必须 fail closed 地核裁决与回执；做不到就停止写入，不能删这一项（Kimi 复核必改 1） |
+| `ingest/horizon_adjust_inputs.py::register_rights` `:135-189`、`RegisteredRights` `:26-30` | ① `register_rights` 的签名与行为都不变（S1）。授权完整观察的是 `ingest` 里的一个内部函数：它先调 `trusted_attestation()`（§3.5），读到了才写下带来源证明摘要的完整观察回执；读不到就不授权。调用方传不进任何「受信」的对象。② 回报本轮写下的撤回头（题⑤的 C 要用）。不加表、不加列；`stats` 只在带来源证明时多一个键 |
 
 **`records_verified` 何时为真**：只由专用生产者在 `source_evidence()` 通过（`horizon_adjust_inputs.py:38-47`）、来源证明核对通过、库内观察回执核对通过之后写 `true`。读者见到 `true` 即信任其「已重算」，另做行内一致性核对（§3.4）。
 
-### 5.3 来源证明读口（v2 新增；取决于裁定⑨）
+### 5.3 来源证明读口（v2 新增；裁定⑨）
 
 | 位置 | 改法 |
 |---|---|
-| `ingest/gbbq_source.py`（新模块，名字可由实现人调整） | `read_source_attestation(path, now) -> SourceAttestation | None`，读法照 `read_grant`（`master/daily_delivery.py:59-106`）。放在 `ingest` 下，不进 API 链 |
+| `ingest/gbbq_source.py`（新模块，名字可由实现人调整） | `trusted_attestation(snapshot, now) -> Attestation | None`：按配置里的受保护目录自己读回执（读法照 `master/daily_delivery.py:59-106`），自己对手里的快照核对；不接受调用方传入的路径或对象。放在 `ingest` 下，不进 API 链 |
 | `app/config.py` | 两个键：来源证明目录、gbbq 文件路径。形状沿 `daily_bars_source`（`:529`），缺省关闭 |
 
 ### 5.4 原因码（名称可由实现人调整，语义不可）
 
 | 码 | 出现在 | 含义 |
 |---|---|---|
-| `zero_event_source_attestation_missing` | 生产／批量 | 读不到来源证明：没有、属主或权限不对、字段不全、已过期（§3.5）。取决于裁定⑨ |
+| `zero_event_source_attestation_missing` | 生产／批量 | 读不到来源证明：没有、属主或权限不对、字段不全、已过期（§3.5）。按裁定⑨ |
 | `zero_event_source_attestation_mismatch` | 生产／批量 | 来源证明与手里的快照对不上：哈希、字节数、声明条数、锚点日 |
-| `zero_event_source_stale` | 生产／批量 | 来源证明的 `trade_date`、或取得时刻的北京日期，不是锚点日；或取得时刻不早于 17:30 |
-| `zero_event_requires_complete_observation` | 生产 | 没有由来源证明授权的完整观察（取决于裁定⑧） |
+| `zero_event_source_stale` | 生产／批量 | 来源证明的 `trade_date` 不是锚点日，或回执生成时刻不早于 17:30 |
+| `zero_event_source_not_updated` | 生产／批量／日报 | 当日文件没更新（修改时间不是当日，或与上一交易日相比没有变化），或比对异常；日报写「来源未更新」（16:45 节） |
+| `zero_event_requires_complete_observation` | 生产 | 没有由来源证明授权的完整观察（裁定⑧） |
 | `zero_event_observation_receipt_mismatch` | 生产／`_store` | 库内观察回执与 payload 的证据或来源证明摘要不符 |
-| `zero_event_skipped_records` | 生产 | 该码有被跳过的记录，即情形 B（取决于裁定①） |
-| `zero_event_skipped_unattributable` | 批量 | 文件里有无法归属的跳过记录，全池不派生（取决于裁定①） |
-| `zero_event_after_retraction` | 生产 | 锚点日当天登记过撤回头（取决于裁定⑤） |
+| `zero_event_ruling_missing`、`zero_event_ruling_stale`、`zero_event_ruling_mismatch` | `_store` | 库里没有这个码的逐码裁决；裁决不是这把锁内最新的一次；裁决与本行的锚点、窗口、交易日或参考依赖对不上（v3 新增） |
+| `zero_event_active_head` | `_store` | 边界重核发现覆盖范围内有未撤回的权息头（v3 新增） |
+| `zero_event_skipped_records` | 生产 | 该码的跳过记录命中 C 守卫的任一条件（裁定①，16:38 节）；回执里记下命中的条件与类别 |
+| `zero_event_skipped_unattributable` | 批量 | 文件里有无法归属的跳过记录，整包不派生零事件（裁定①） |
+| `zero_event_after_retraction` | 生产 | 锚点日当天登记过撤回头（裁定⑤） |
 | `adjustment_unsupported_identity` | 生产／CLI | 北交所或身份不符（S1 已有，S2 多一处检查） |
 | `zero_events_flag`、`zero_events_source`、`zero_events_attestation`、`zero_events_inconsistent`、`zero_events_factor`、`zero_events_dependency` | 读者 | 认定失败的六类：标记不全、来源块不全或未验证、来源证明块不合法、与审计对不上、因子非全 1、依赖自相矛盾 |
 | `zero_events_registrable_only_by_producer` | `_store` | 带零事件标记的 payload 过不了写入守卫 |
@@ -617,47 +686,66 @@ S1 的同构用例：`test_daily_adjustment_s1_pg.py:340-344`（给有事件的�
 
 沿用的 S1 原因码不重复列（`truncated_file`、`unproved_frame_count`、`snapshot_out_of_order`、`reference_bar_required`、`window_calendar_incomplete`、`owned_scope_required`、`registration_outside_cutoff` 等）。日志只记码与计数，不记 payload 内容，也不出现代码与用户标识（沿 `adjustments.py:187-191` 与 S1 用例 `test_daily_adjustment_s1_pg.py:601-614`、`:500` 的规矩）。
 
-### 5.5 入口、调度与降级（取决于裁定⑦）
+### 5.5 入口、调度与降级（裁定⑦）
 
 **批量入口**：`python -m app.cli daily-adjustment --owner <uuid> [--start <date>] --apply`，登记进 `COMMANDS`（`cli/__main__.py:28-48`）。**不收 `--snapshot`，不收 `--complete-sha256`**：文件路径与来源证明目录取自配置。逐码各走两个事务，一码失败不影响其他码，末尾按原因计数，结果写进库内批量回执。单码 CLI 保留不动（S1 行为，只管事件与人工撤回；没有来源证明，它写不出零事件行）。
 
-**批量回执**：`pipeline_runs` 一行——`kind="daily_batch"`、`step="daily_adjustment.batch"`、`run_date=锚点日`、`status` 取 `ok`／`partial`／`failed`（都是表上已有的取值，`db/tables/realtime.py:307-308`，不需要迁移），`stats` 里放用户标识、逐码结果（事件序列／零事件／原因码）、按原因的计数、来源证明摘要。日批读库内回执当证据有先例（`daily_snapshot.py:79-117`）。
+**批量回执的时序**（v3 新增；ai.0 评审必改 4）：
 
-**触发槽位**（S2-T）：
+- 领取任务时先写一行 `running` 的回执（`kind="daily_batch"`、`step="daily_adjustment.batch"`、`run_date=锚点日`，`stats` 里放用户标识与本次领取的范围）；逐码处理完把同一行写成终态 `ok`／`partial`／`failed`，并补上逐码结果、按原因的计数、来源证明摘要。取值都是表上已有的（`db/tables/realtime.py:307-308`），不需要迁移。
+- **派生时不看终态回执。** 每只码派生前只核三样：本次已领取的任务（这一行回执属于本次、状态是 `running`）、收盘终值（锚点日那条最终麦蕊日线，`reference_bar_required`）、独立证据（来源证明与由它授权的完整观察，§3.3）。终态回执是结果，不是前置——否则「回执写完才算派生过、派生完才写回执」成了循环。
+- **终态回执用于验收与归类**（§5.6、§10）：验收看它是否在 17:30 前写成终态；日报归类只认「同用户、同锚点日、在报告截止前已是终态」的那一条。回执停在 `running`（进程中断）算「没有终态」，不用于归类。
+
+**触发槽位**（S2-T；裁定：S1 与 S2 共用这一个槽位）：
 
 - worker 的钟点计划（`workers/jobs.py:557`）里加一个任务，排在 17:15 的窗口，与收盘批次同窗（`:129`、`:566-574`）。任务签名沿 `daily_bars_fetch_task`（`marketdata/daily_bars.py:1350-1357`）：用户参数为空时对全部用户。
-- 任务按人执行：先等本人当日收盘批次就绪（`daily_bars_ready()`），就绪后跑批量入口；**17:30 减安全余量为截止**，没轮到的码记 `derivation_outside_cutoff`。等待不得长阻塞心跳（实现时核对 worker 的并发与超时设置，可用既有的延迟唤醒，`ingest/daily_bars_schedule.py:38-58`）。
-- 受配置开关控制，缺省关闭。
+- 任务按人执行：先等本人当日收盘批次就绪（`daily_bars_ready()`），就绪后调批量入口；**17:30 减安全余量为截止**，没轮到的码记 `derivation_outside_cutoff`。等待不得长阻塞心跳（实现时核对 worker 的并发与超时设置，可用既有的延迟唤醒，`ingest/daily_bars_schedule.py:38-58`）。
+- 批量入口由触发槽位统一调用；S1（有事件股票）与 S2（零事件股票）的派生都从这里进。事件路径在槽位里是否也要求当日来源证明，另裁（§8）；没有另裁之前按 S1 原样，不要来源证明。受配置开关控制，缺省关闭。
 - 为什么不能放进 `analyze()`：§2.10。
+
+**S2-T 的范围与硬门**（不在 S2-C1／C2／C3 内；裁定见 16:30、16:45、16:55 节，两份评审都要求列为开闸条件）：
+
+1. **不引入 pytdx：本地密钥表**（16:45 节定方向，16:55 节定做法）。A 与 C 并行、B 关闭。A：只写一个可配置的只读路径，加 fail closed 的错误码（`local_key_table_missing`／`unreadable`／`invalid_keys`／`unverified`），**默认不切换**，main 上 S1 现有链路保持原样；在真实表来源确认、样本输出逐条一致之前，不许改成「无表即拒」。C：由 Kimi 只读调研本机表来源（客户端安装目录和二进制内，只出位置、大小、哈希，不出表内容）；来源和许可证都落不了地时再报 DECIDE。B（tdxdata 0.2.15）：不可固定版本引入——它的 NOTICE 承认移植 pytdx 的解码并使用其常量表，上游清白不成立。实现 ai.4，评审 ai.0（§2.11）。
+2. **S1 的单码 CLI 登记进 `COMMANDS`**（它今天没有登记，`cli/__main__.py:28-48`）；单码与批量入口、共用的槽位、实际的调度回执都要验收。
+
+**部署改动的批准**（16:55 节）：回执生成器与受保护挂载的部署改动已由编排者代批（本机部署，不新增出网）。条件：先写出改动清单和回滚步骤（原 compose、挂载、定时器各一行）并放进 Git；ai.0 执行，另一席核验（实现人不自验）；只重建 worker，其余服务不动；收盘后执行。题⑨的受保护回执读口与「客户端旁证级」口径不变。
 
 **降级**（任何一种都不阻断日报：日报照出，缺口保留，类别如实）：
 
 | 情形 | 处置 | 日报类别 |
 |---|---|---|
 | 来源证明缺失、过期或与文件不符 | 整批不派生，回执记原因 | 证明缺失 |
+| 当日文件没更新，或比对异常（「来源未更新」） | 同上 | 证明缺失 |
 | 坏包、读文件失败 | 同上 | 证明缺失 |
 | 单码异常 | 记数，继续下一码 | 按该码的原因 |
 | 17:30 前没跑完 | 余下的码记 `derivation_outside_cutoff` | 功能或调度未做 |
 | 任务整体失败，或没被排进计划 | 没有回执，或回执为 `failed` | 功能或调度未做 |
+| 回执停在 `running`（进程中断，没有终态） | 不用于归类与验收 | 功能或调度未做 |
 | 开关关闭 | 不跑 | 功能或调度未做 |
 
 按原因的计数进日批输出的 `issues`（沿 `workers/daily.py:128-130` 的记法），逐码原因在批量回执里（题⑥）。
 
-**运行环境**（S2-T 的前置）：pytdx 进依赖清单与镜像（§2.11）。
-
-### 5.6 报告分类（取决于裁定⑥）
+### 5.6 报告分类（裁定⑥）
 
 | 位置 | 改法 |
 |---|---|
-| `reports/adjustments.py` 新函数 `adjustment_gap_class()` | 按 §4.6 的判别表返回缺口串；入参是连接、用户、证照、代码、锚点日、截点。两次查询：当日派生行的存在性、当日批量回执 |
-| `reports/dimensions.py::load_inputs` `:148-261` | 多记两样：该码在 `omitted` 里的条目（`body` 在 `:175` 处已在循环里）；这四项在锚点日为空时调用上面的函数，结果放进返回值 |
+| `reports/adjustments.py` 新函数 `adjustment_gap_class()` | 按 §4.6 的判别表返回缺口串；入参是连接、用户、证照、代码、锚点日、报告截止。两次查询：当日派生行的存在性、当日的批量回执 |
+| `reports/dimensions.py::load_inputs` `:148-261` | 多记两样，**都取自同一次选定的 owned 快照**（v3 新增；ai.0 评审必改 4）：① 该码在 `omitted` 里的条目——循环里找到该码的 instrument 时（`:183`），就从**这一份**快照的 `body`（`:175`）里取 `omitted`，不取遍历中别的快照的；这一日没有任何快照含该码的 instrument 时，显式选出当日的 owned 快照（`trade_date` 等于该日、按 `created_at` 最新，与 `:165-174` 的选法一致）读它的 `omitted`；选不出就当作「不在宇宙里」。② 这四项在锚点日为空时调用上面的函数，结果放进返回值 |
 | `reports/dimensions.py::collect` `:447-460` | 四项里值为空、且上面有结果 → `missing(key, <缺口串>)`。`f.close_qfq` 有值而 `f.rsi14` 为空（warmup 或平直序列，`:240-243`）照旧 `missing_input_or_warmup` |
-| `reports/adjustments.py::freeze` `:181-191` | 「没有版本行」「没冻上」「异常」三个计数各记一条日志（A 项，无论选哪个都做）；日志只记计数 |
-| `features/daily/gapFields.ts:32-42` | `GAP_ISSUE` 加五条文案（§4.6 表的右列） |
+| `reports/adjustments.py::freeze` `:181-191` | 「没有版本行」「没冻上」「异常」三个计数各记一条日志（基线，不随题⑥的选项变）；日志只记计数 |
+| `features/daily/gapFields.ts:32-42` | `GAP_ISSUE` 加八条文案——五个类别按根因分成八个缺口串（§4.6 表） |
 | `features/daily/DailyDimensions.tsx:13-18` | `gapText` 对 `adjust_` 开头的缺口串不加「（无数据源）」后缀 |
 | `schemas/enums.py:293-301`、`signals/models.py:72-75` | **不改**（`GapReason` 与 `Gap` 的形状都不动） |
 
-## 6. 契约同步（随 S2 实现 PR 一起提；每条取决于对应题的裁定）
+**归类的时点与范围**（v3 新增；ai.0 评审必改 4）：
+
+- 批量回执只认三条同时成立的：同用户（`stats.user_id` 等于这份报告的用户；用到的字段都不随证照变）、`run_date` 等于报告日、在**报告截止**（`report_bar_cutoff`，`daily_snapshot.py:41-43`，即不晚于当日 17:30）之前已是终态。迟到回执（截止后才写完）与旧一次尝试的回执都不参与归类——它们不能给已经冻结的快照重新解释缺口。
+- 「当日派生行」同样限定到同用户、同证照、`data_date` 等于报告日、在报告截止前可见。
+- 这样一份快照日后回读，类别与冻结当天相同。「代码就绪」（S2-C 合入、S2-T 未上线）这段时间四项显示「功能或调度未做」；「每天有来源」要等 S2-T 与回执生成都上线后的验收（§10），两者不混。
+
+**按根因归类**（v3 新增；Kimi 复核必改 3）：「按设计保留」只留明确的设计边界——北交所、撤回当天、宇宙外，另加证照未绑定；缺最终日线、日历不全、板块映射缺失都是数据没齐，归「没有行情（数据未齐）」，各给一个缺口串。五类的框架不变，变的是每一类里装什么。
+
+## 6. 契约同步（随 S2 实现 PR 一起提；各条按对应的裁定）
 
 | 文件:行 | 现在的话 | S2 改什么 |
 |---|---|---|
@@ -666,6 +754,8 @@ S1 的同构用例：`test_daily_adjustment_s1_pg.py:340-344`（给有事件的�
 | 同文件 `:361`（§7.1 第 1 条） | 「不得无条件装载空因子列表」 | 补一句：零事件序列的 `factors` 逐交易日显式为 1，不是空列表；正式重跑闸门不在本次放行范围 |
 | 同文件 `:165-284`（§3.4 键名表） | 没有三个新键 | 加 `zero_events`、`basis`、`zero_events_source` 三行与 `integrity_audit.source_attestation` 一行，并写明：派生行的 `source_key` 是 `"cumulative"`；`payload.snapshot_sha256` 是累计因子序列的身份键（事件序列与零事件序列都是 K）；`zero_events_source.snapshot_sha256` 是这份零事件证明所依据的那一次 gbbq 观察；`records_verified` 的范围（§3.2）（题②⑨） |
 | 同文件 `:224`、`:320`、`:333` | 「允许 []，表示无因子，不得解释为 1」「不新增错误码」「空序列均无可用因子并保留缺口」 | **不改**。前两句正是 S2 逐日写 1、不动闸门的依据 |
+| 同文件 `:225`（§3.4 键名表「权息快照哈希」） | 「…其哈希须与依赖的 ex_rights 版本 payload 中的 `snapshot_sha256` 一致」 | 加一句例外：零事件行没有 ex_rights 依赖，它的 `snapshot_sha256` 是稳定键 K（与事件序列行相同），一致性改由 `zero_events_source` 与来源证明块保证（ai.0 评审必改 1） |
+| 同文件 `:316`、`:333`（§6 P4 读取及其用例表） | `read_adjustment_factors` 按 §4 取数；合法版本返回 P4 四项 | 加一句：零事件行只由日报冻结路径消费（`_capture` 明确打开开关）；通用 P4 读取与正式重跑闸门缺省不认零事件行，读到时返回缺口（ai.0 评审必改 1） |
 | `docs/contracts/multi-source-ingest.md:74`、`:77` | 「最早交易日因子为 1（…「未验证」）」；北交所不补 1 | **不改**。空乘积为 1 是代数事实（探针 §2.6：事件集为空时乘积恒为 1），零事件行不依赖这句连乘公式已被验证；连乘的验证状态仍以这句自带的「未验证」标注为准。北交所保持缺口 |
 | 同文件 `:174` | 「其他 market（含北交所）、category 不为 1：跳过」 | 加半句：被跳过的记录须按码、按类别回报；零事件放行遇到该码有被跳过的记录即拒（题①） |
 | 同文件 `:176` | 「截断、包 sha256 与清单不符：整包拒绝」 | 补一句：日批的「清单」是当日来源证明回执（§3.5）；调用方传入的文件自哈希不算清单（题⑧⑨） |
@@ -674,33 +764,34 @@ S1 的同构用例：`test_daily_adjustment_s1_pg.py:340-344`（给有事件的�
 
 ## 7. 测试点
 
-虚构码 999991–999995；沿用 `tests/backend/unit/test_daily_adjustment_s1_pg.py` 的夹具与 `produce`／`freeze` 两个辅助函数。零事件用例另加一个辅助函数：它多带一份伪造的来源证明回执（属主与权限的伪造写法沿 `tests/backend/unit/test_daily_bars_grant_and_trade_date_t_t73b.py:236-276`），并调并列的新入口。
+虚构码 999991–999995；沿用 `tests/backend/unit/test_daily_adjustment_s1_pg.py` 的夹具与 `produce`／`freeze` 两个辅助函数。零事件用例另加一个辅助函数：它多带一份伪造的来源证明回执（属主与权限的伪造写法沿 `tests/backend/unit/test_daily_bars_grant_and_trade_date_t_t73b.py:236-276`），并调并列的新入口。无证的用例不带它，走 S1 原入口。
 
-1. **零事件正例。** 当日来源证明、由它授权的完整观察、包里没有该码 → 返回一个版本行：`payload.zero_events is True`、`basis == "zero_events"`、来源块五键齐且 `records_verified is True`；`integrity_audit.source_attestation` 五键齐；`factors` 条数等于 `trade_dates`、每项 `value == "1"`；**`source_key == "cumulative"`、`source_version == payload.snapshot_sha256 == K`**（取决于题②）；真实文件哈希只出现在 `zero_events_source.snapshot_sha256` 与 `integrity_audit.evidence.gbbq_snapshot_sha256`，两处相等；`dependency_ids` 只有锚点日那条 `daily_bar`；`_intact` 成立；`scope == "per_licence"`。`freeze()` 得到四键加 `factors` 的证明，`version_id` 是这一行；`load_inputs` 的 `f.close_qfq`／`f.high_qfq`／`f.low_qfq` 等于原价。
+1. **零事件正例。** 当日来源证明、由它授权的完整观察、包里没有该码 → 返回一个版本行：`payload.zero_events is True`、`basis == "zero_events"`、来源块五键齐且 `records_verified is True`；`integrity_audit.source_attestation` 五键齐；`factors` 条数等于 `trade_dates`、每项 `value == "1"`；**`source_key == "cumulative"`、`source_version == payload.snapshot_sha256 == K`**（裁定②）；真实文件哈希只出现在 `zero_events_source.snapshot_sha256` 与 `integrity_audit.evidence.gbbq_snapshot_sha256`，两处相等；`dependency_ids` 只有锚点日那条 `daily_bar`；`_intact` 成立；`scope == "per_licence"`。`freeze()` 得到四键加 `factors` 的证明，`version_id` 是这一行；`load_inputs` 的 `f.close_qfq`／`f.high_qfq`／`f.low_qfq` 等于原价。
 2. **不是补 1。** `payload.factors` 非空且逐日为 1；把同一行克隆成 `factors == []` 后 `freeze()` 为空。`prepare` 对空因子列表全空的行为由既有 `test_missing_factor_stays_gap_not_one` 继续钉住。
 3. **未标记的空依赖仍拒（负例）。** 既有 `test_registration_rejections` 不改不回退；另加一例：带 `zero_events` 标记走 `register_version` 被拒（`zero_events_registrable_only_by_producer`），仍无 `adjust_factor` 行。
-4. **四种情形**（取决于题①）。(a) 包里没有该码 → 派生。(b) **断言不派生**，不随裁定：只有 `category=2` 的记录（夹具的 `record(..., category=2)`）→ 原因码 `zero_event_skipped_records`；换成 category 11、12 与一个未知类别各一次 → 同样不派生。(c) 事件除权日早于 `start`，以及除权日晚于锚点日 → 派生；晚于锚点日的那条事件头不使读者拒绝；带窗口外事件、同时带被跳过记录 → 不派生。(d) 最后一个事件被撤回 → 与测试点 11 合并断言。
-5. **完整性门槛（负例，取决于裁定⑧）。** 没有由来源证明授权的完整观察 → 不派生、无版本行、`freeze()` 为空、原因码 `zero_event_requires_complete_observation`。S1 的四种坏包（`:285-293`）照旧整包拒绝。
+4. **四种情形**（裁定①与 C 守卫）。(a) 包里没有该码 → 派生。(b) **断言不派生，不随配置**：只有 `category=2` 的记录（夹具的 `record(..., category=2)`）→ 原因码 `zero_event_skipped_records`，命中条件 1（白名单默认为空）；换成 category 11、12 与一个表外类别各一次 → 同样不派生。(c) 事件除权日早于 `start`，且该码另有跳过记录——记录日期早于 `start`、代码与日期可解析、`market` 是 0／1：白名单里有这个类别（测试里用只供测试的配置项）→ 派生；白名单里没有 → 不派生；记录日期落在窗口内或晚于 `start` → 不派生（条件 3）；晚于锚点日的事件头本身不使读者拒绝。(d) 最后一个事件被撤回 → 与测试点 11 合并断言。
+5. **完整性门槛（负例，裁定⑧）。** 没有由来源证明授权的完整观察 → 不派生、无版本行、`freeze()` 为空、原因码 `zero_event_requires_complete_observation`。S1 的四种坏包（`:285-293`）照旧整包拒绝。
 6. **北交所仍是缺口（负例）。** `999991.BJ` 走 CLI 与 `produce_owned_close` 都被拒，无任何行；`compute_adjust_factors` 的 `.BJ` 分支不变。
 7. **截点内出现事件头（必加）。** (a) 零事件序列派生后，同日截点前用 `register_rights(complete_sha256=None)` 再登记一条窗口内事件 → `freeze()` 为空；(b) 该事件登记晚于 17:30 → 当天仍冻上，次日不冻；(c) 事件的除权日早于 `coverage_start` 或晚于锚点日 → 不影响；(d) 事件头分叉 → 不冻；(e) 只有撤回头 → 照常冻上。
-8. **同日双向取代**（取决于题②）。(a) 零事件→事件：上午零事件序列，下午截点前登记进一条窗口内事件并重派生 → 只有一个头，冻上的是事件序列，因子不全为 1。(b) 事件→零事件：同一天第二次派生把 `start` 挪到全部事件之后（情形 C）→ 只有一个头，冻上的是零事件序列，因子全为 1。(c) 两步里先后两行的 `source_key` 都是 `"cumulative"`，后一行的 `supersedes_id` 是前一行的 id。(d) 同一个观察时间重放 → 返回同一个版本行。撤回之后的转换不在这里，见测试点 11（v1 把它写在这里，与题⑤的推荐冲突）。
+8. **同日双向取代**（裁定②；需要生产者，随 S2-C2 交付）。(a) 零事件→事件：上午零事件序列，下午截点前登记进一条窗口内事件并重派生 → 只有一个头，冻上的是事件序列，因子不全为 1。(b) 事件→零事件：同一天第二次派生把 `start` 挪到全部事件之后（情形 C）→ 只有一个头，冻上的是零事件序列，因子全为 1。(c) 两步里先后两行的 `source_key` 都是 `"cumulative"`，后一行的 `supersedes_id` 是前一行的 id。(d) 同一个观察时间重放 → 返回同一个版本行。撤回之后的转换不在这里，见测试点 11（v1 把它写在这里，与题⑤的推荐冲突）。
 9. **观察时间单调。** 迟到旧包（取得更早、带事件）报 `snapshot_out_of_order`，零事件序列照常冻上。
-10. **跨日**（取决于题④）。D1 零事件序列冻上；D2 带当日来源证明的新观察派生出 D2 序列 → D2 冻上，D1 仍用 D1 的证明；D2 没有派生 → D2 为空，D1 不受影响。
-11. **撤回后转零事件的时机**（取决于题⑤）。按推荐 C：撤回当天 → 不派生，原因码 `zero_event_after_retraction`，`freeze()` 为空（S1 用例 `:258-262` 的原断言）；下一交易日带当日来源证明再跑 → 派生出零事件序列并冻上。
+10. **跨日**（裁定④）。D1 零事件序列冻上；D2 带当日来源证明的新观察派生出 D2 序列 → D2 冻上，D1 仍用 D1 的证明；D2 没有派生 → D2 为空，D1 不受影响。
+11. **撤回后转零事件的时机**（裁定⑤）。按裁定 C：撤回当天 → 不派生，原因码 `zero_event_after_retraction`，`freeze()` 为空（S1 用例 `:258-262` 的原断言）；下一交易日带当日来源证明再跑 → 派生出零事件序列并冻上。
 12. **参考收盘与日历守卫照旧（负例）。** 锚点日无最终麦蕊行 → `reference_bar_required`；日历缺一天 → `window_calendar_incomplete`（零事件时现在也会算到）；登记晚于 17:30 → `registration_outside_cutoff`；不在本人宇宙或无活跃证照 → `owned_scope_required`。
 13. **回滚（事务）。** 在零事件分支里注入异常 → 没有 `adjust_factor`、没有新 `daily_bar` 行，完整观察回执保留；去掉注入重跑成功。两会话负例：提交前另一会话 `freeze()` 为空，提交后才有证明。
 14. **读者真值表（负例）。** 对 §3.4「拒」的每一行造一条克隆行：`zero_events: false`、缺 `basis`、`basis` 是别的值、四个键只带其中几个、来源块缺键、`records_verified: false`、`receipt_id` 与审计不符、来源证明块不合法（通道不在清单、`trade_date` 不等于 `coverage_end`、`acquired_at` 不在锚点日或晚于 `obtained_at`、`published_at` 晚于 `acquired_at`，各一次）、带事件依赖、没有日线依赖、`factors` 含非 1 的值 → `freeze()` 为空；对已冻的证明做同样的改动，`frozen_factors()` 返回空。
 15. **正式重跑闸门不变。** `formal_rerun_gate` 对零事件行仍记 `adjust_factor_missing`，`ok` 为假。
 16. **审计**（题⑥）。`freeze()` 的日志各带计数，且不含 payload 细节（沿 `:601-614`）；生产侧每个拒绝原因各输出一次计数，日志里不出现代码与用户标识（沿 `:500`）。
-17. **批量入口**（取决于题⑦）。`read_gbbq_file` 只被调用一次（打桩计数）；不收 `--snapshot`、不收 `--complete-sha256`，传了即拒；逐码独立事务：第二只注入失败后第一只的行仍在、第三只照常；末尾计数对得上，批量回执的 `status` 与 `stats` 与之一致；`.BJ` 与宇宙外的码有明确码；缺 `--apply`、缺包、坏包在解码前拒绝（沿 `:139-152`）。
-18. **缺口文案**（取决于题⑥）。五类各一例：`omitted` 里的码 → `adjust_no_bars`；有当日派生行而没有冻结证明 → `adjust_reader_refused`；回执里的证明类原因 → `adjust_proof_missing`；设计类原因 → `adjust_held`；没有当日回执 → `adjust_not_run`。冻结成功的没有缺口；`f.close_qfq` 有值而 `f.rsi14` 为空 → 仍是 `missing_input_or_warmup`。前端对应用例各一条。
-19. **来源时效（负例，v2 新增）。** (a) D1 用包 P1 派生过；D2 没有当日的来源证明（只留着 D1 那一份），不换文件再跑 → 不派生，没有新的版本行、没有新的完整观察回执，原因码 `zero_event_source_attestation_missing`，D2 的 `freeze()` 为空。(b) 把 P1 复制一份，使 mtime 与读取时刻都是现在，仍然没有当日的来源证明 → 同 (a)，仍不派生。(c) 当日的来源证明写的是另一个哈希 → `zero_event_source_attestation_mismatch`。(d) 装错了：当日的路径下放着一份 `trade_date` 是昨天的证明 → `zero_event_source_stale`。
+17. **批量入口**（裁定⑦；随 S2-C2 交付，§10）。`read_gbbq_file` 只被调用一次（打桩计数）；不收 `--snapshot`、不收 `--complete-sha256`，传了即拒；逐码独立事务：第二只注入失败后第一只的行仍在、第三只照常；末尾计数对得上，批量回执的 `status` 与 `stats` 与之一致；`.BJ` 与宇宙外的码有明确码；缺 `--apply`、缺包、坏包在解码前拒绝（沿 `:139-152`）。
+18. **缺口文案**（裁定⑥；按根因）。§4.6 判别表里八个缺口串各至少一例，每类不止造一个最方便的例子：「没有行情（数据未齐）」的三个缺口串分别用缺当日最终日线、锚点日无本人证照的最终麦蕊日线（`reference_bar_required`）、日历缺一天、`security_board_missing` 来造；证照未绑定（`owned_snapshot_licence_unbound`）、北交所、撤回当天都归「按设计保留」；有当日派生行而没有冻结证明 → `adjust_reader_refused`；证明类原因 → `adjust_proof_missing`，含「来源未更新」；没有当日终态回执 → `adjust_not_run`。冻结成功的没有缺口；`f.close_qfq` 有值而 `f.rsi14` 为空 → 仍是 `missing_input_or_warmup`。前端对应用例各一条。
+19. **来源时效（负例，v2 新增）。** (a) D1 用包 P1 派生过；D2 没有当日的来源证明（只留着 D1 那一份），不换文件再跑 → 不派生，没有新的版本行、没有新的完整观察回执，原因码 `zero_event_source_attestation_missing`，D2 的 `freeze()` 为空。(b) 把 P1 复制一份，使 mtime 与读取时刻都是现在，仍然没有当日的来源证明 → 同 (a)，仍不派生。(c) 当日的来源证明写的是另一个哈希 → `zero_event_source_attestation_mismatch`。(d) 装错了：当日的路径下放着一份 `trade_date` 是昨天的证明 → `zero_event_source_stale`。(e) 当日的回执写着文件与上一交易日相比没有变化 → `zero_event_source_not_updated`，日报归「证明缺失」，文案带「来源未更新」。
 20. **伪完整证明（负例，v2 新增）。** (a) 调用方传 `--complete-sha256`，值等于文件自哈希，但没有来源证明 → 不派生（S1 会为它写完整观察回执，零事件分支不认）。(b) 应用进程自己写的「来源证明」：属主不是 root、权限不是 0444、目录可写，各一次 → 读作没有 → 不派生。(c) 字段多一个、少一个、`kind` 不对、超过 8192 字节、时间窗已过，各一次 → 读作没有。
-21. **直接生产写入口（负例，v2 新增）。** (a) `produce_adjust_factors` 的权息依赖为空 → 照旧抛 `snapshot_sha256`，没有任何行。(b) 直接调 `_store(..., produced=True)`，带形状合法的零事件 payload，但库里没有观察回执 → 拒，没有任何行。(c) 库里有回执，但 `stats.evidence` 与 payload 不符，或来源证明摘要不符 → 拒。(d) `register_version` 带标记 → 拒。(e) 专用生产者的签名里没有来源块入参：调用方传不进 `records_verified`（静态断言）。
+21. **直接生产写入口（负例，v2 新增；v3 扩到五类拒绝）。** (a) `produce_adjust_factors` 的权息依赖为空 → 照旧抛 `snapshot_sha256`，没有任何行。(b) 直接调 `_store(..., produced=True)`，带形状合法的零事件 payload，但库里没有逐码裁决 → 拒（`zero_event_ruling_missing`），没有任何行。(c) 有裁决，但它不是这把锁内最新的一次观察（之后又来了一次更新的完整观察）→ 拒（`zero_event_ruling_stale`）。(d) 同包有事件：覆盖范围内有一条未撤回的权息头 → 边界重核拒（`zero_event_active_head`）。(e) 非锚点依赖：依赖换成别的交易日的日线，或不是裁决里的参考版本行；窗口或交易日列表与裁决不符 → 拒（`zero_event_ruling_mismatch`）。(f) `register_version` 带标记 → 拒。(g) 用自己构造的对象调任何公开入口都拿不到「受信」（签名里没有这样的入参，静态断言）。(h) 直接走通用读取入口 `read_adjustment_factors`（缺省开关）读零事件行 → 得到缺口，不得到因子；只有 `_capture` 的调用得到因子。分层怎么调整，本条全部仍须通过。
 22. **`source_key` 双向取代（v2 新增）。** 与测试点 8 同一轮：两个方向的取代之后，`_heads()` 都只返回一行、`_eligible()` 找得到、`freeze()` 的 `version_id` 是后一行；把零事件行克隆成别的 `source_key`（同一个 `data_date`）→ `freeze()` 为空（零事件版的 S1 用例）。
-23. **跳过记录的归属与计数（v2 新增）。** 解码器对 category 2、5、11 的记录按码、按类别计数；category 1 而 `market` 不是 0／1 的记录也计入该码；代码字节解不出 6 位数字的记为无法归属，此时全池不派生（`zero_event_skipped_unattributable`）；计数进批量回执，日志与回执的错误串里不出现代码。
+23. **跳过记录的归属与 C 守卫**（v2 新增；v3 改）。解码器对 category 2、5、11 的记录按码、按类别计数，并回报每条的 `market`、代码可解析与否、日期可解析与否与日期；category 1 而 `market` 不是 0／1 的记录也计入该码，并命中条件 2；代码字节解不出 6 位数字的记为无法归属，此时整包不派生零事件（`zero_event_skipped_unattributable`）；条件 3 的三种情形（等于起点、窗口内、晚于锚点日）各一例命中，早于起点的不命中；计数进批量回执，日志与回执的错误串里不出现代码。
 24. **端到端数学对照（v2 新增）。** 虚构码、合成事件、逐日变化的收盘价：同一读者（`load_inputs`）下，零事件股票的 `f.close_qfq` 等于原价；有事件股票的 `f.close_qfq` 等于手算的 `raw(d)×A(d)/A(T)`。与外部真实序列的对照须另走授权（§9）。
-25. **调度与降级（v2 新增，S2-T）。** 开关关闭 → 没有回执，日报类别「功能或调度未做」；来源证明缺失 → 回执记原因，类别「证明缺失」；批处理中途失败 → 日报照常构建，缺口保留；截止时刻之后余下的码记 `derivation_outside_cutoff`。
+25. **调度与降级**（v2 新增；S2-T）。开关关闭 → 没有回执，日报类别「功能或调度未做」；来源证明缺失或「来源未更新」→ 回执记原因，类别「证明缺失」；批处理中途失败 → 日报照常构建，缺口保留；截止时刻之后余下的码记 `derivation_outside_cutoff`。时序对照（v3 新增）：回执停在 `running`、没有终态 → 不用于归类，类别「功能或调度未做」；迟到回执（17:30 后才写完终态）→ 不参与当日归类；重试（同日两次尝试）→ 只认截止前已是终态的最新一次；「关闭开关」与「跑了但全被挡下」在日报上是两个类别。代码就绪（C 合入、T 未上线）与每天有来源（客户端）（T、S 上线并验收）用同一段数据各断言一次。
+26. **无证与有证的分界、归类的时点**（v3 新增；ai.0 评审必改 2、4）。(a) 没有可信来源证明、包为空、日历缺一天 → 走 S1 原返回：返回 `None`，不抛 `window_calendar_incomplete`，没有任何行。(b) 有可信来源证明、日历缺一天 → 拒 `window_calendar_incomplete`。(c) 没有可信来源证明、`.BJ` 码直接调 `produce_owned_close` → 与 main 上相同的行为，不因为 S2 多出一条拒绝。(d) S1 的 18 个用例断言一行不改（§2.5）。(e) 一份已冻结的快照跨日回读，类别与冻结当天相同——截止后才写完的回执、旧一次尝试的回执都不改变它；被省略的码取的是同一份 owned 快照的 `omitted`。
 
 **RSI 的一处陷阱**：S1 夹具的收盘价是常数（`test_daily_adjustment_s1_pg.py:93-98`），全 1 因子下收盘序列平直，`dimensions.py:240-243` 按既有规则把 `f.rsi14` 置空。要断言 RSI 有值，另造逐日变化的收盘价，不改 S1 用例的夹具。
 
@@ -710,63 +801,77 @@ S1 的同构用例：`test_daily_adjustment_s1_pg.py:340-344`（给有事件的�
 
 - 不放行未标记的空依赖；不改读者键与取代语义；`produce_adjust_factors()` 不改。
 - 不改 `frozen_factors()` 的「只否决不回填」；不回填历史日报；只对新快照生效。
+- 无证调用保持 S1 的原行为：空包、撤回、旧证明的截止，一项都不动（ai.0 评审必改 2）。
 - 不放行正式重跑闸门里的零事件行（`formal_rerun_gate`、`_window_gaps`）；要放行另裁。
 - 不把 `mairui_jnfh` 事件放进 horizon 版本层（沿 S1 方案 §10）。
 - 与 G3 **无输入交集，但共享日报回归面**：不碰 `scalar()`、`financial_pit()`（`dimensions.py:264-301`、`:304-365`）与基本面文案；两者都要新快照才生效。它们共用 `load_inputs`、`collect` 与缺口模型，题⑥的改动落在同一个函数里，实施时要跑基本面日报的回归。
 - 北交所保持 `adjust_factor_missing`，不补 1。
-- 不做情形 B 的逐类支持（题①；另立一单，见 §4.1 第 5 条）。
+- 不为提高放行率放宽 C 守卫的三个条件；白名单只收有可核依据并经非作者复核的类别（§4.10），条件 3 挡下的不放宽（16:42 节）。
 - 不改人工单码入口的完整替换证明（S1 已合入，只用例钉着）。它仍只查自哈希，记为已知问题：建议另裁「人工入口的撤回也改走来源证明」。
 - **事件路径（S1）的时效不在本方案内改**：S1 的派生同样只比读取时刻。建议触发槽位里事件路径也要求当日来源证明（§4.7 依据 5 的同一个槽位）；是否这样定、人工入口要不要回溯，另裁。
 - 不做快照内拒绝码（题⑥的 B）；不扩事件定义（扩缩股等类别）。
+- 不申请外网、不引入 pytdx（16:45 节）；不承诺每日上线时间；8080 的同步等 main 上非确定性行的修法合入（16:55 节③，与 S2 无关的暂缓）。
 - 不调麦蕊、不改运行树、不清 HALT／STOP、不删数据、不重启服务；输出不含证券代码、价格、持仓金额、user_id、licence_id、令牌。
 
 ## 9. 未验证
 
-1. **真实 gbbq 文件**：本文只在合成文件上跑过解码与纯函数。真实文件的条数、尾部格式、`category` 分布，**有多少码毫无记录、多少码只有被跳过的记录、有多少无法归属的跳过记录**，零事件股票在生产库里有多少，都没有核。建议做一次只出计数的核对（哈希、字节数、声明条数、按类别的计数、错误码；不输出任何证券内容），它同时是题①裁定的输入。
-2. **来源证明的通道**（题⑨ 的 R1）：通达信权息数据有没有可编程取数的发布入口、是否带发布时间、是否每个交易日发布——没有核，本文不假设。
-3. **来源证明回执的安装**：受保护挂载在 8080 的部署里怎么挂、谁来装、宿主侧的计划任务能否以 root 写入——没有核。
-4. **17:15–17:30 窗口的实际余量**：日线终值几点入库、收盘批次几点完成、owned 快照几点构建、日批失败后会不会重建，都没有实测。派生本身的耗时见 §4.7，是秒级；瓶颈在收盘批次何时完成。
-5. **每码成本**只在 5 个虚构码、30 个会话的窗口、本机临时库上测过（§4.7）；上百只、长窗口、生产主机的负载下未测。
-6. **存储**只估了文本上限；jsonb 与压缩后的实际占用、W 在生产里的真实长度未测。
-7. **pytdx**：实际运行版本、布局哈希、许可、worker 镜像里装不装得上（§2.11）。
-8. **报告分类**（题⑥的 D）会改动钉着 `missing_input_or_warmup` 文案的后端与前端用例，具体哪些没有逐个核。
-9. **外部前复权的端到端对照**：本文只能用虚构码与合成事件做数学对照（测试点 24）；与外部真实序列的对照须另走授权，不在本方案内。
-10. **情形 B 的逐类证据**（哪些类别不影响价格）：没有做。
-11. **`_store` 在 `features` 层直接查 `pipeline_runs`** 是否与既有的分层静态门禁相容：没有核；不相容时把守卫上移一层（专用生产者所在的 `ingest` 模块），并在 `_store` 里保留除回执核对以外的三条。
-12. **读者六处的改法**只在读码层面推演，没有在一次性库上实跑（本单只写方案）。
+1. **真实 gbbq 文件**：本文只在合成文件上跑过解码与纯函数。条数、类别分布与零事件划分已由 ai.0 在本机只出计数地核过并按 C 守卫重算过（`done/DAILY-ADJ-S2-ZEROEV-1210/bclass-count.md`）：那是历史包的投影，用的是公开主数据，不是现役用户的宇宙，也不能证明跳过类别对价格的影响。零事件股票在生产用户的宇宙里有多少，没有核。
+2. **白名单**：保持为空。category 5 经 Kimi 复核不收（§4.10），其余类别没有出依据、也不追；所以选项 2 的放行数停在 0。
+3. **客户端这条路**（裁定⑨的通道）：本机通达信客户端是不是每个交易日都在 17:15 前更新 gbbq、更新是否完整、ai.0 的回执生成器能不能稳定在 17:15 前把回执放到受保护挂载——都没有核。「没更新」的判据取严的一头（§3.5），实现前要请组长与回执生成器对齐。
+4. **受保护挂载的安装**：它在 8080 的部署里怎么挂、宿主侧的计划任务能否以 root 写入——没有核。
+5. **17:15–17:30 窗口的实际余量**：日线终值几点入库、收盘批次几点完成、owned 快照几点构建、日批失败后会不会重建，都没有实测。派生本身的耗时见 §4.7，是秒级；瓶颈在收盘批次何时完成。
+6. **每码成本**只在 5 个虚构码、30 个会话的窗口、本机临时库上测过（§4.7）；上百只、长窗口、生产主机的负载下未测。
+7. **存储**只估了文本上限；jsonb 与压缩后的实际占用、W 在生产里的真实长度未测。批量回执与逐码裁决也进 `pipeline_runs` 的 JSONB：全池的回执查询与 JSONB 负载要量化（ai.0 评审）；实测必须加索引时另报 DECIDE。
+8. **本地密钥表**（16:55 节）：它的真实来源（客户端安装目录或二进制内）、版本与布局怎么核，由 Kimi 只读调研，本文不假设结论；只读路径默认不切换，样本输出逐条一致之前不改成「无表即拒」。
+9. **报告分类**（题⑥的 D）会改动钉着 `missing_input_or_warmup` 文案的后端与前端用例，具体哪些没有逐个核。
+10. **外部前复权的端到端对照**：本文只能用虚构码与合成事件做数学对照（测试点 24）；与外部真实序列的对照须另走授权，不在本方案内。
+11. **跳过类别逐类的价格影响**：没有做。ai.0 的计数显示这份包里有一个类别表之外的类别（category 15）与两种非沪深市场，逐类出依据时要一并看。
+12. **`_store` 在 `features` 层直接查 `pipeline_runs`** 是否与既有的分层静态门禁相容：没有核。依赖方向已核清（§2.8）。**不相容时的处置不是回退**：守卫必须落在唯一写入汇点上并 fail closed，做不到就停止写入、报 DECIDE（§3.6 第 4 条）；分层怎么调，测试点 21 都要全部通过。
+13. **读者六处的改法**只在读码层面推演，没有在一次性库上实跑（本单只写方案）。
 
 ## 10. 交付范围、顺序与门禁
 
-1. 裁定 §4 的八题（可只回选项串，例如「①2 ②A ③A ④A ⑤C ⑥D ⑦D ⑧2 ⑨R1」）。
-2. 非作者复审这一版（ROLES：ai.2），先看 §3.5、§3.6、§4.9 这三处新增的设计，再看 §4.7 的时序。
-3. **工作包**（由组长定人；实现 ai.4，评审 ai.0）：
+1. **九题已裁定**（orch/tmux-direction@2c494aa5，16:30 节）：「①2 ②A ③A ④A ⑤C ⑥D ⑦D ⑧2 ⑨R1」；其后 16:38 节定了题①的守卫口径 C、16:42 节定了白名单只追 category 5、16:45 节把题⑨的通道改为本机客户端旁证、定了不引入 pytdx，16:55 节定了密钥表的做法（默认不切换）。改裁回到编排者。
+2. **合入 #932 的条件**（16:30、16:42 节）：Kimi 的反证与 ai.0 的评审都通过，组长就合入，接着做 S2-C1、C2、C3、S2-T。选项 2 的放行数先按 0 如实报，不因此阻断合入。
+3. **交付顺序**（裁定）与工作包（实现人照 ROLES，ai.4 为主；评审交 ai.0）：
 
-| 包 | 内容 | 合入后的可见变化 |
-|---|---|---|
-| **S2-C1 读者与写入守卫** | 读者六处、判据函数、`_store` 写入守卫；测试点 1–3、14、15、21、22 | 无：库里还没有零事件行 |
-| **S2-C2 零事件生产者** | 解码器回报被跳过的记录、来源证明读口、专用生产者、原因码、批量入口与批量回执；测试点 4–13、19–21、23 | 无：不带来源证明时结果与今天相同 |
-| **S2-C3 报告分类与可观测性** | §5.6；测试点 16、18、24 | 有：四项的缺口文案从「缺少输入数据」变成「功能或调度未做」 |
-| **S2-S 来源证明的来源**（另单） | 题⑨：通道核实、取数与回执安装 | 无（对用户） |
-| **S2-T 每日触发闭环**（另单） | 触发槽位、降级、pytdx 进镜像、开闸前的实测；测试点 17、25 与下面的验收 | 有：零事件股票的四项开始有值 |
+| 次序 | 包 | 内容 | 合入后的可见变化 |
+|---|---|---|---|
+| ① | **S2-C1 读者与写入守卫** | 读者六处、判据函数、`_store` 写入守卫（逐码裁决的核对、边界重核、观察回执核对）、读取边界；测试点 2、3、14、15、21 的拒绝用例、22 的读者一半 | 无：库里还没有零事件行 |
+| ① | **S2-C2 零事件生产者** | 解码器回报被跳过的记录、C 守卫与白名单配置、来源证明读口、逐码裁决、专用生产者、原因码、批量入口与批量回执；测试点 1、4–13、19、20、21 的正例、22 的双向取代、23、26、17 的批量入口部分 | 无：不带来源证明时结果与今天相同 |
+| ① | **S2-C3 报告分类与可观测性** | §5.6；测试点 16、18、24 | 有：四项的缺口文案从「缺少输入数据」变成「功能或调度未做」 |
+| ② | **S2-T 每日触发闭环** | 触发槽位（S1 与 S2 共用）、降级、开闸前的实测，以及两项硬门——本地密钥表的可配置只读路径（默认不切换；A 与 C 并行，B 关闭）、S1 的单码 CLI 登记进 `COMMANDS`；测试点 25 | 有：有事件股票（S1）的四项开始每天有值；零事件股票在每日回执到位前显示「证明缺失」。**回执生成器上线并验收前，对外仍只报「代码就绪」** |
+| ③ | **S2-S 每日回执** | ai.0 的工具：每个交易日 17:15 前自动生成来源证明回执并放到受保护挂载（§3.5、题⑨）。**不需要用户批外网** | 上线并通过验收之后，零事件股票的四项才有值；日报写「每天有来源（客户端）」，不写成官方证明 |
 
-   三个代码包可独立回退，分 PR 提；S2-S、S2-T 各有自己的授权前置。v1 的两包分法（S2-a 放行本体、S2-b 批量入口与可观测性）并入上表。
+   三个代码包**分别开 PR**，可独立回退；三包之间没有先后（v3 的分配保证每一包自洽，见下）。v1 的两包分法（S2-a、S2-b）并入上表。
 
-4. **完成定义**：「代码就绪」＝ S2-C1–C3 合入、CI 全绿、同步 8080。「每天有来源」＝ 代码就绪 ＋ S2-S、S2-T 落地 ＋ 第 5 条的验收通过。S2 这件事只在「每天有来源」达成时报收尾；此前一律报「代码就绪」。
-5. **验收**（「每天有来源」这一级；非作者只读验收，ROLES：ai.2）。连续 5 个交易日（天数由组长定），每个交易日、每个有活跃证照的用户：
-   - 三道硬门各有库内证据（§1）：当日的来源证明回执、由它授权的完整观察回执、17:30 前完成的批量回执；
-   - 通过守卫的零事件股票在新快照上四项有值、因子全 1、`f.close_qfq` 等于原价（平直收盘序列的 RSI 另算，见 §7）；
+**三包怎么做到各自自洽**（v3 新增；Kimi 复核必改 4）：v2 把需要生产者的正例与双向取代分给了 C1，而生产者在 C2，先做 C1 时那些用例造不出来；又把批量入口的测试点分给了 S2-T，而批量代码在 C2。v3 这样分：
+
+- C1 只放不需要生产者的用例：读者侧用例用**直接插入的行**（沿 S1 用例 `clone()` 的写法，`test_daily_adjustment_s1_pg.py:301-307`），写入守卫只测拒绝。C1 合入后，库里仍然写不出零事件行——因为生产者在 C2。
+- 需要生产者的正例、双向取代、逐码裁决、批量入口与回执，全在 C2，与代码同一个 PR。
+- S2-T 只留实际调度与降级的用例（测试点 25）。
+- 这样不需要把 C2 排到 C1 前面。若实现时仍要调三包的先后，属于改裁定的交付顺序，单列「需编排者重看」（§11.4）。
+
+4. **完成定义**：「代码就绪」＝ S2-C1–C3 合入、CI 全绿、同步 8080。「每天有来源（客户端）」＝ 代码就绪 ＋ S2-T、S2-S 落地 ＋ 第 5 条的验收通过；它不是官方证明。S2 这件事只在「每天有来源（客户端）」达成时报收尾；此前一律报「代码就绪」，**不承诺每日上线时间**。
+5. **验收**（「每天有来源（客户端）」这一级；非作者只读验收，ROLES：ai.2）。连续 5 个交易日（天数由组长定），每个交易日、每个有活跃证照的用户：
+   - 三样证据各有库内记录（§1）：当日的来源证明回执、由它授权的完整观察回执、17:30 前写成终态的批量回执；
+   - 通过守卫的零事件股票在新快照上四项有值、因子全 1、`f.close_qfq` 等于原价（平直收盘序列的 RSI 另算，见 §7）——前提是白名单里已经有经复核的类别，否则这一天验收的是「缺口与类别如实」，不是「有值」；
    - 北交所仍是缺口；有事件股票的因子与前一交易日逐值相同（没有新事件时）；
    - 没有冻上的股票，四项的缺口都落在五类之一，没有笼统的 `missing_input_or_warmup`；
-   - 降级演练各一次（可在非生产环境）：去掉来源证明 → 「证明缺失」；关掉触发 → 「功能或调度未做」；不换文件到下一交易日 → 「证明缺失」；
+   - 降级演练各一次（可在非生产环境）：去掉来源证明 → 「证明缺失」；当日文件不更新 → 「来源未更新」；关掉触发 → 「功能或调度未做」；
    - 开闸前的一次性库实测：N 取到上百只、窗口取到生产的真实长度（测试码规则只允许 5 个虚构码，N 上百的实测要先裁定测试码规则）。
-6. ai.0 非作者评审，先核四样：§3.4 真值表每一行都有对应用例；测试点 7 的五个子情形齐；测试点 19–23 五组负例齐；`git diff … | grep '^-def test_'` 为空，且 S1 的 18 个用例断言未改。
+
+   生产联通、真实计数与客户端更新的稳定性可以各走独立的验收，不必等这一条。
+6. ai.0 非作者评审实现时，先核五样：§3.4 真值表每一行都有对应用例；测试点 7 的五个子情形齐；测试点 19–23、26 的负例齐；`git diff … | grep '^-def test_'` 为空，且 S1 的 18 个用例断言未改；无证调用与有证调用的分界（测试点 26）。
 7. CI：主 CI 与范围安全检查全绿；组长按 DIRECTION 13:58 节合入。
-8. 同步 8080（ai.0）：S2-C 无迁移、无补算；S2-T 另含 pytdx 进镜像的一次重建。
+8. 同步 8080（ai.0）：S2-C 无迁移、无补算；S2-T 另含 worker 镜像的一次重建（只重建 worker）。
 9. 任何一步与本文口径冲突，或实现时发现 §2.3 六处之外还有「至少一条权息依赖」的假设 → 报 DECIDE，不自行改。
 
 **回滚**：没有迁移、没有新表新列。回退 S2-C 的代码后，已写入的零事件行留在表里无害——旧读者在 `_check_materials` 抛错，`freeze()` 计数后跳过，这些股票回到缺口。S2 存量期间冻进快照的零事件证明，回退后被旧读者否决（`frozen_factors()` 返回空），四项变回空值，不会出错的数。回退 S2-C3 后缺口文案回到 `missing_input_or_warmup`。关掉触发槽位的开关即停止派生，已派生的行留在库里，同样无害。不需要删数据。
 
 ## 11. 反证处置与版本差异
+
+§11.1、§11.2、§11.3 记的是 v2 怎么处置反证的；其中被 v3 改掉的写法（跳过记录的守卫、来源证明的形状、pytdx 的处置等）以 §11.4 为准。
 
 ### 11.1 七条阻断
 
@@ -797,3 +902,44 @@ S1 的同构用例：`test_daily_adjustment_s1_pg.py:340-344`（给有事件的�
 4. **不变的**：题③④⑤的选项与推荐；读者六处；正式重跑闸门不放行；契约同步的主干；不补 1、不回填、无迁移。
 5. **实测新增**：解码 5 批、跳过记录的归属与代价、每码成本、payload 大小（§4.7）。
 6. **v1 §11 的三条收紧项**：`register_version` 拒收带标记的 payload → 改为 `_store` 的守卫（更严，覆盖两条路径）；零事件行不给 `_retired_events()` 豁免 → 保留；读者要求因子全 1 且与 `integrity_audit` 一致 → 保留，并加来源证明块的一致性。评审仍可删后两条。
+7. **v2 新查出的两处事实**（v3 补记；Kimi 指出这一节漏列）：pytdx 不在依赖清单（§2.11）；仓内没有调度调用 S1 的入口、触发槽位同时服务 S1（§2.10、题⑦）。
+
+### 11.4 v2 → v3 差异
+
+**按 DIRECTION 的五节裁定改的**（派单 `pane/DAILY-ADJ-S2-V3-1210.md` 与七张追加单及 16:31 MST 的一条追加消息）：
+
+1. **九题已裁定**（16:30 节）：状态由「待裁定」改为「已裁定」，写上选项串；全文清掉「待裁定」，「取决于裁定几」改为「按裁定几」；各题的「选别的改哪里」改名「若改裁，改哪里」，留作对照。
+2. **题①的守卫口径定为 C**（16:38 节）：逐条判断跳过记录，三个条件命中任一即挡；v2 的「该码有任何跳过记录即拒」作废。白名单做成可配置项、默认空、单列 §4.10；只追 category 5，其余 14 类不追（16:42 节）；category 5 的依据经 Kimi 复核不成立，判不收，白名单保持为空（16:50 结单）。S2 的主体不等白名单；选项 2 的放行数按 0 如实报，方案不抄录计数（§4.10 只写了 16:40 追加单点名要写的那一组敏感度数字）。
+3. **题⑨的通道改为本机客户端旁证**（16:45 节）：不申请外网，取数代理归档；来源是本机通达信客户端每天更新的 gbbq；回执由 ai.0 的工具每交易日 17:15 前自动生成；没更新就留缺口、原因「来源未更新」；强度标「客户端旁证级」，日报只写「每天有来源（客户端）」。选项仍是裁定⑨R1。
+4. **不引入 pytdx**（16:45 节定方向，16:55 节定做法）：本地密钥表只做成可配置的只读路径加 fail closed 的错误码，默认不切换，main 上 S1 现有链路保持原样；来源确认、样本输出逐条一致之前不许改成「无表即拒」。A 与 C 并行，B（tdxdata 0.2.15）不可引入。v2 的「固定版本写进依赖清单」作废。S1 的单码 CLI 登记进 `COMMANDS`、S1 与 S2 共用触发槽位不变，同为 S2-T 的硬门。
+5. **交付顺序**（16:30 节）：S2-C1、S2-C2、S2-C3 分别开 PR → S2-T → S2-S（S2-S 不再等外网批准，16:45 节）。合入条件：Kimi 的反证与 ai.0 的评审都通过，组长就合；放行数为 0 不阻断。
+
+**并入 ai.0 评审的四项必改**（`done/DAILY-ADJ-S2-ZEROEV-1210/review-v2.md`；组长指示一次改完）：
+
+| # | 必改 | v3 怎么改的 | 落在哪 |
+|---|---|---|---|
+| 1 | 把逐码裁决绑定到写路径，零事件只在日报消费 | 新增「逐码裁决先于写入」：生产者在派生事务里、调 `_store` 之前写下绑定全部材料的裁决；`_store` 守卫在同一把锁内读最新裁决并逐项比对，再在边界上重核空集合。信任的取得收口：读口不接受调用方传入的路径或对象，`register_rights` 的签名不变。读取边界：`_read` 与 `read_adjustment_factors` 的开关都缺省关闭，只有日报的 `_capture` 打开。契约补 `horizon-inputs-base.md:225` 的零事件例外与 P4 的日报专用范围。补五类拒绝用例 | §3.5、§3.6、§5.1、§5.2、§5.3、§6、测试点 21 |
+| 2 | 保住 S1 无证空包的原行为 | 严格日历与 `.BJ` 规则只放在进入可信 S2 分支之后；无证调用照 S1 原样返回 `None`，`_window` 与函数开头都不动。补「无可信证＋缺日历仍走 S1 原返回」与「有可信证＋缺日历才拒」的对照；18 个 S1 断言全保留 | §3.3、§5.2、§8、测试点 26 |
+| 3 | 整理九题的可选集合与安全底线 | 题①去掉可放 B 的两个选项；题⑧把「可信来源不可省」列为底线，选项只关乎要不要留观察回执；题⑨分清读口、裁定的通道、归档的取数代理、不做的 R2、不等价的 P、不启用的 N；写明「当日更新」的证据标准。「八题」改为「九题」；题⑥的 A 改为共同基线；题⑦的 C 标明不成立 | §3.5、§4.1、§4.6、§4.7、§4.8、§4.9 |
+| 4 | 明确批量回执的时序与日报归类的时点 | 派生只核本次已领取的任务、收盘终值、独立证据；终态回执用于验收与归类，不是派生的前置（§1 的循环已解）。归类限定同用户、同日、报告截止前已是终态；迟到与旧一次尝试的回执不参与。`omitted` 只取同一次选定的 owned 快照。补缺终态、迟到回执、重试、关闭开关的对照 | §1、§5.5、§5.6、测试点 18、25、26 |
+
+**并入 Kimi 复核的四项必改**（`done/DAILY-ADJ-S2-ZEROEV-1210/redteam-v2.md`，七条阻断 5 解决／2 部分）：
+
+| # | 必改 | v3 怎么改的 | 落在哪 |
+|---|---|---|---|
+| 1 | §9 的回退会拿掉 `_store` 的回执核验 | 回退删掉：无论分层怎么落，唯一写入汇点必须 fail closed 地核裁决与回执，做不到就停止写入、报 DECIDE；分层调整后测试点 21 全部仍须通过 | §3.6、§9 第 12 项 |
+| 2 | 专用生产者放错了模块 | 生产者与来源证明读口移到 `ingest`；`features` 里的 `_store` 只查表对象，步骤名与 `scope_key` 的算法放到两边都能引的小模块 | §2.8、§3.6、§5.2、§5.3 |
+| 3 | 日报根因映射不准 | 「按设计保留」只留北交所、撤回当天、宇宙外，另加证照未绑定；缺最终日线、日历不全、板块映射缺失归「没有行情（数据未齐）」，各给一个缺口串。五类框架不变 | §4.6、§5.6、测试点 18 |
+| 4 | 三个代码包的测试与实现顺序不闭合 | C1 只放不需要生产者的用例；需要生产者的正例、双向取代、批量入口的测试随 C2；S2-T 只留调度与降级。三包各自自洽，先后不变 | §10 |
+
+**两处事实改正**（ai.0 抽核第 10 处与范围判断）：题①依据里「窗口外事件不进乘积」的引句改正（排除早于 `start` 的是 `_window` 的选择，`horizon_adjust_daily.py:45`；`gbbq.py:262`、`:276` 只设上限）；§2.8 的「不能反向 import ingest」改为准确的依赖方向（`horizon_adjust_factors.py:21` 已 import 纯解码模块；不能做的是反向 import `horizon_adjust_inputs`，`horizon_adjust_inputs.py:14` 依赖 factor 模块）。
+
+**v1 → v2 差异补记**（Kimi 指出 §11.3 漏列）：v2 另查出 pytdx 不在依赖清单（§2.11）、仓内没有调度调用 S1 的入口（§2.10、题⑦）。
+
+**需编排者重看**：没有。四项必改、守卫 C、题⑨的通道改写、不引入 pytdx 与密钥表的做法都出自裁定，没有改动已裁定选项的口径；三包的自洽分配也没有调换裁定的先后。以下五处请知悉：
+
+- 题①的非裁定选项被替换（旧选项 1、3 删除，只留「只放行 A」与裁定项 2）；裁定项 2 的口径未变。
+- 题⑧的非裁定选项 1 改为「只认来源证明、不留观察回执」；裁定项 2 未变。
+- 「当日文件没更新」在 §3.5 取了严的一头（修改时间不是当日，或内容与上一交易日相同都算没更新）。16:45 节的原话是「当日文件没更新或比对异常」；若只要修改时间是当日就算更新，改 §3.5 的核对与测试点 19(e)。
+- 题⑨的选项名仍是 R1，含义按 16:45 节是「本机客户端＋ai.0 的每日回执」；表里把旧的取数代理单列为「归档」。
+- 白名单为空，选项 2 的放行数为 0（ai.0 的重算；category 5 经复核不收）。方案按「主体不等白名单」写：读者、写入守卫、生产者、报告分类照做，零事件股票暂时都留缺口，日报说得出类别。
