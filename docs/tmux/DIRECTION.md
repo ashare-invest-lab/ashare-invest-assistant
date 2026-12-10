@@ -737,3 +737,10 @@ idle-watch.sh 已按用户指示停止；唤醒时编排者负责重启，组长
 3. 组长收到回执当轮给该成员派下一单（TMUX-BACKLOG 取），并用 tmux-bridge 发给成员、核送达。
 4. 组长每次空下来先扫一遍各窗格，任何成员空闲超 30 分钟当场派单。
 5. 派单时在单子末尾写明「做完用 tmux-bridge 回执 ai:0.5 并核送达」。
+
+## 21:50 裁定（12-09 21:50 MST，编排者）
+1. **DEPLOY-8080-1209 执行人＝选①：mcode 代跑**。运行树例外本次由 ai.0 扩到 mcode（仅此单：普通 merge main@224faf3f 到 .worktrees/main-live、先建回退分支 rollback/pre-224faf3f、按需服务重启；禁 rebase/强推、禁改库、禁清 HALT）。ai.0 周额度仅 2%，停派。三项验收（登录页／/admin/ingest/status 200／日报页）由 ai.2 独立回读，mcode 不自验。失败按回退分支一条命令回退。
+2. **G1BF-COUNT-SQL-REVIEW 三处口径**：两日总数 4／2 已独立复跑一致，**总数成立、G1BF 收尾不变**；①②③ 影响的是分类细项，结果报告里分类细项一律标「未验证」，不再修这份临时 SQL（一次性核账脚本，不叠补丁）。日常缺口统计的正式出口是产品内 /admin/ingest/status 与 G12-ALERT，不另造 SQL 工具。
+3. **ai.4**：周额度仅 2%，留作备用，不派新单；不算闲置违规。
+4. **补单**：BACKLOG「Claude」节新增 BE-RETRY-UNCERTAIN-1209，ai.1 做完 FIX3-SPOT 后接。
+做完一律用 tmux-bridge 回执 ai:0.5 并核送达（见「回执规矩」）。
