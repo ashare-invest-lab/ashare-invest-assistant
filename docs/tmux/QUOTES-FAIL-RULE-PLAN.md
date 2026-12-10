@@ -1,7 +1,7 @@
 # QUOTES-FAIL-RULE-1210：盘中全市场行情「一次失败即停当天」的修复方案（只文档）
 
 - 抬头：2026-12-10 02:17 MST（America/Denver）｜执行人：mcode（ai.5，组长）｜派单：DIRECTION「01:47 派单」
-- 状态：**方案第 2 版，未写代码。** 按 ai.1 的非作者反证（`done/QUOTES-FAIL-RULE-REVIEW-1210/QUOTES-FAIL-RULE-REVIEW-1210.result.md`，BLOCK：R1／R2／R3）修订，待复审后再定稿。
+- 状态：**方案第 3 版，未写代码。** 第 2 版按 ai.1 第一次反证（R1／R2／R3）修订；第 3 版按 ai.1 第二次反证（`done/QUOTES-FAIL-RULE-REVIEW2-1210/QUOTES-FAIL-RULE-REVIEW2-1210.result.md`，BLOCK：跨日计数、已回答仍可被重试）修订，待复审后再定稿。
 - 基线：`origin/main@9fe4a09e`，行号相对 `src/backend/`。
 - 依据：`done/QUOTES-ROUND-STALL-1210/…result.md`、`done/QUOTES-FAIL-IMPACT-1210/…result.md`、ai.1 反证（含一次实跑：main 原样副本 78 通过／4 预期失败；只套第 1 版 4.1 的副本 74 通过／4 失败）。
 - 方式：只读代码与上述报告；未连库写、未跑采集、未调麦蕊或任何外部行情接口、未改代码／运行树／库。
@@ -14,6 +14,14 @@
 | **R2** 只套 4.1 实跑有 4 个既有用例从通过变失败，方案却写「原样通过」 | 第 7 节测试点 9 换成一张表：4 个用例各自的新期望与理由（含第二个的取舍），另列 6 个实跑确认不变的用例。 |
 | **R3** 权威条件里没有当日上限，另有一项多余 | 4.1 一次写全最终条件：去掉多余的 `failed & (c.id == attempt)`，把上限写进 `used`，并写明计数与 `used` 同锁同事务。 |
 | 非阻断修正 | 写入幂等论证改写（`payload` 带 `observation_minute`，每个 slot 都是新的一批）；「换 licence 绕过同 slot 失败」经反证确认不会发生，关闭该待确认项；`incomplete_intraday` 数上限时去掉 licence 条件；与 BE-RETRY 的**策略差别**写成有意；措辞由「首次失败后至多再试 N−1 次」改为「当天至多 N 条连续无应答失败」；计费披露加重；4.4 日志改为只在原因变化时记。 |
+
+## 第 3 版改了什么
+
+| 第二次反证项 | 第 3 版的处理 |
+|---|---|
+| **B1** 上限项缺「当天」限定，跨日会让次日盘中从第一个 tick 起静默不发（实跑 S4） | 4.1 上限项改为 `same_day & intraday & unanswered_streak >= N`；4.3 写全窗口与清零口径（当天、本端点、两个请求方、从新到旧、跳过 `dropped`、遇 `done` 或任何带 HTTP 状态的行即停）。 |
+| **B2** 行上 `http_status` 为空不等于上游没回答：`credential_echo_rejected`（200 应答里回显证书，`_reject_credential_echo()` 在 `_fetch_with_egress()` 返回前抛出）会被当成无应答而连发（实跑 S7） | 4.2 新增「取回后本地拒绝」一类：`credential_echo_rejected` **当天即停并记日志**；实现若顺带把已取到的 HTTP 状态记进行里，可归入 `answered_failed`。 |
+| 非阻断事实修正 | 4.2「带停止的失败」二选一定案为「看当前 HALT／STOP 文件」，第 7 节表第 4 行随之改为「夹具放真闩后不发」并加「闩清除后可发」用例；计费披露由「多出 N−1 笔」改为「多出 N 笔（盘中 N 次＋盘后 1 次）」；4.3 写明 `no_eligible_quote` 这类已回答行同样清零；4.3 增加 `daily_failed_cap` 取值校验（≥1 的整数）；4.4 把 `used` 之外的静默返回路径也纳入日志；第 7 节写明「本端点超时自动再试是对本端点的有意变更」，实现时一并改 `request_market()` 注释。 |
 
 ## 结论
 
@@ -73,12 +81,13 @@ used = … where endpoint_key == SOURCE_KEY and (
     | cooling
     | (same_day & consumed)                              # 收盘一天一次 ＋ 同一 slot 不重发（不变）
     | (same_day & answered_failed)                       # R1：上游回答过的失败，当天即停（不变）
-    | (intraday & consecutive_unanswered_failures >= N)  # R3：上限写进权威条件；只停盘中轮
+    | (same_day & intraday & unanswered_streak >= N)     # R3+B1：上限写进权威条件；只停盘中轮；只数当天
 )
 ```
 
 - 去掉第 1 版的 `failed & (c.id == attempt)`：同一 attempt 的失败行状态不是 `dropped`，本来就被 `same_day & consumed` 挡住（R3）。
-- `intraday` 就是 `:183` 已算好的 `session != "closed"`；上限只挡盘中轮，盘后观察保留它那一次机会、不占上限。
+- `intraday` 就是 `:183` 已算好的 `session != "closed"`；上限只挡盘中轮，盘后观察保留它那一次机会、**不计入也不受上限约束**。
+- **`same_day` 是 B1 的修复**：计数只限当天，前一天以 N 条无应答失败收尾不会让次日盘中从第一个 tick 起静默不发（反证实跑 S4）。
 - 上限的计数与 `used` 在**同一把 `pg_try_advisory_xact_lock(SOURCE_KEY)`、同一个事务**里完成（R3）。
 
 ### 4.2 失败分类
@@ -87,19 +96,31 @@ used = … where endpoint_key == SOURCE_KEY and (
 |---|---|---|
 | **已回答的失败** `answered_failed` | `status == 'failed'` 且 `http_status` 非空 且 `mairui_code != 'no_eligible_quote'` 且非 `incomplete_intraday` | 当天即停（不变）。含 429／103／503／5xx 与残缺响应。 |
 | **无应答失败** `unanswered_failed` | `status == 'failed'` 且 `http_status` 为空 且 `mairui_code != 'no_eligible_quote'` | 不再当天即停；计入连续上限。超时、连接中断、无证据的发送前拒绝都属于这一类。 |
-| **带停止的失败** | 现在与超时同为 `status=failed`＋`bulk_unconfirmed`＋`http_status` 空，行上区分不开（`persistent_halt`：reason ∈ {`egress_halt_present`, `STOP_or_halt_present`}） | 建议**不改行结构**：以「当前 HALT／STOP 文件是否仍存在」为条件——开头已有 `rt.STOP.exists() or rt.HALT.exists()` 早退，闩仍在则不发，闩已由授权人清除则后续 slot 可继续。若团队要求行上可审计，另选：在失败行记 `mairui_code = 'bulk_halt'`（或加字段记 reason），归入「当天即停」。二选一，实现时实跑 `test_bulk_presend_requires_proof_and_respects_halt[True-egress_halt_present]` 确认。 |
+| **取回后本地拒绝** `post_fetch_local_reject`（B2） | `request_market()` 里 `status, body = rt._fetch_with_egress(...)` **尚未返回**时抛出：`credential_echo_rejected`（`_reject_credential_echo()`，200 应答里回显证书）；取回之后出口层收尾的本地异常同理。行上 `http_status` 为空，与超时**区分不开** | **当天即停并记日志**（它本来就该让人看见）。实现若顺带把已取到的 HTTP 状态记进行里，可归入 `answered_failed`。测试点：200 且回显证书 → 当天不再发。 |
+| **带停止的失败** | 现在与超时同为 `status=failed`＋`bulk_unconfirmed`＋`http_status` 空，行上区分不开（`persistent_halt`：reason ∈ {`egress_halt_present`, `STOP_or_halt_present`}） | **定案（不再二选一）**：不改行结构，以「当前 HALT／STOP 文件是否仍存在」为条件——开头已有 `rt.STOP.exists() or rt.HALT.exists()` 早退，闩仍在则不发，闩已由授权人清除则后续 slot 可继续。生产上成立（`request_market()` 开头查的 `rt.HALT`、传给出口的 `halt`、出口 `check_gates()` 查的共享闩是同一个文件 `daily_lists.HALT`，`STOP` 同理）；夹具里这几条路径分开打桩，所以第 7 节表第 4 行要按「夹具放真闩」改。 |
 
-### 4.3 上限计数口径
+### 4.3 上限计数口径（B1：窗口与清零写全）
 
-- 数**连续**的无应答失败：**成功（`status == 'done'`）即清零**；`dropped` 不清零也不计数。
-- 只数 `http_status` 为空的失败；`no_eligible_quote` 与**任何 licence** 的 `incomplete_response` 都不数（数上限时去掉 `incomplete_intraday` 的 licence 条件）。
+**窗口**（反证 B1 的修复；不限定当天会让次日盘中从第一个 tick 起静默不发，实跑 S4）：
+
+1. 只看**当天**（北京日）、**本端点键**、`market.intraday` 与 `market.close` 两个请求方的行（写这个端点键的只有这两个）。
+2. 按请求时间**从新到旧**扫。
+3. **跳过 `dropped`**（不计也不清零；实现时是「跳过」而不是「停」）。
+4. 遇到 `status == 'done'`，或**任何带 HTTP 状态的行**就停——已回答说明上游是活的，计数清零。`no_eligible_quote` 这类已回答行同样清零。
+5. 剩下的无应答失败（`http_status` 为空）才计数。
+
+**其余口径**：
+
 - 按端点数，不分 licence。
+- `no_eligible_quote` 与**任何 licence** 的 `incomplete_response` 都不数（数上限时去掉 `incomplete_intraday` 的 licence 条件）。
 - 默认 **N=3**（可配置，新增 `daily_failed_cap`，与 `all_market_interval_s` 同处 `app/config_files.py:60` 附近）。上游持续故障时没有成功，连续计数照样到 N 即停。
-- 措辞：语义是「当天至多 N 条**连续**无应答失败请求」，不是「首次失败后至多再试 N−1 次」；中间成功的轮次不受限。
+- **取值校验**：`daily_failed_cap` 必须是 **≥1 的整数**；0 或负数会让盘中轮全天不发（反证指出）。
+- 措辞：语义是「**盘中**至多 N 条**连续**无应答失败请求，**盘后观察另有 1 次**」，不是「首次失败后至多再试 N−1 次」；中间成功的轮次不受限。盘后那一次**不计入也不受上限约束**（它只受 `same_day & consumed` 管，发过一次当天不再发）。
 
 ### 4.4 可观测性
 
 - `used` 非空时现在静默 `return totals`（`:216-217`）。改为按原因（unresolved／cooling／same-slot consumed／close consumed／answered failed／daily cap）记日志或计数——**只在原因变化时记**，按 tick 记会一天多出近千行。
+- `used` 之外的静默返回路径也按原因记（反证建议）：没有 30 天观察、owner 或许可不允许、清单为空、没有抢到锁——这些路径停了现在也没有痕迹。
 - 可选巡检项：交易时段内距上一条全市场行情行已过多少分钟，超阈值告警。
 
 ### 4.5 与 BE-RETRY-UNCERTAIN 的口径一致性
@@ -121,7 +142,7 @@ used = … where endpoint_key == SOURCE_KEY and (
 3. 同一 slot 不重发：attempt id 唯一 ＋ `consumed` ＋ `cooling`；未决（queued／`finished_at` 空）仍挡住，跨日也不放（既有设计）。
 4. 收盘一天一次：`same_day & consumed` 不变，含不可用响应。
 5. **不重复写（论证按反证改写）**：`_write_rows`（`app/marketdata/realtime_collect.py:352-410`）对 `(code, ts, source, source_licence_id, revision)` 做 `on_conflict_do_nothing`，revision 由 `content_fingerprint` 决定（`:374-386`）——**同一批之内**相同内容不新增行。但盘中行的 `payload` 带 `observation_minute`（`validated_rows()`），所以后一个 slot 即使行情完全相同也是新的一批，照样写自己那五千多行。正确说法：**写入行数 = 成功的 slot 数 × 代码数，与没有失败的那天一样；同一批不会写两次**。
-6. **计费披露**：结果不明的那一次可能已被上游处理并计费；自动再试至多让当天多出 N−1 笔这类请求；**上游回答过的失败不自动再试**。上游计费口径未验证（第 8 节）。
+6. **计费披露**：结果不明的那一次可能已被上游处理并计费；自动再试至多让当天多出 **N 笔**这类请求（持续故障时盘中 N 次＋盘后 1 次；反证指出第 2 版少算一笔）；**上游回答过的失败不自动再试**（含 `credential_echo_rejected`）。上游计费口径未验证（第 8 节）。
 7. 30 天观察门槛、HALT／STOP、session 判定不变。
 
 ## 6 反证三问
@@ -141,7 +162,8 @@ used = … where endpoint_key == SOURCE_KEY and (
 
 **改动点**
 - `src/backend/app/marketdata/realtime_close.py`：4.1 的 `used` 条件与失败分类（4.2）；上限计数（4.3）；原因日志（4.4）。
-- 配置：新增可选 `daily_failed_cap`（默认 3），与 `all_market_interval_s` 同处（`app/config_files.py:60` 附近）。
+- 配置：新增可选 `daily_failed_cap`（默认 3，**取值须为 ≥1 的整数**），与 `all_market_interval_s` 同处（`app/config_files.py:60` 附近）。
+- 注释与契约：把「本端点超时自动再试至多 N 次」写明是**对本端点的有意变更**（`request_market()` 的注释里现在只写了「超时不重试」；契约里「网络异常不重试」的条款管的是日 K 与分钟线，不管这个端点），实现时一并改注释。
 
 **测试点**（虚构数据、假出口、不真调）
 1. 同 slot 失败后再 tick → 仍被挡（不重发）；
@@ -152,14 +174,17 @@ used = … where endpoint_key == SOURCE_KEY and (
 6. `no_eligible_quote` 与任何 licence 的 `incomplete_response` 不计入上限；
 7. **上游回答过的失败（429／103／503／5xx）→ 当天即停，不自动再试**；
 8. `unresolved`／`cooling` 仍挡住（含换 licence 场景）；
-9. **既有用例的期望表**（R2；实跑基线：main 原样 78 通过／4 预期失败）：
+9. **跨日**：前一天以 N 条无应答失败收尾 → 次日盘中第一个 slot **照发**；N−1 条**不跨日累计**；
+10. **200 且回显证书（`credential_echo_rejected`）→ 当天不再发**（B2）；
+11. 授权人清除闩之后，后续 slot 可发（配合第 12 条表第 4 行的「夹具放真闩」）；
+12. **既有用例的期望表**（R2；实跑基线：main 原样 78 通过／4 预期失败）：
 
 | 用例 | 现钉住的规则 | 第 2 版的新期望 | 理由 |
 |---|---|---|---|
 | `test_intraday_bulk_failure_through_the_close[TimeoutError-None-bulk_unconfirmed-False]` | 盘中一次超时之后，当天下一个 slot 和盘后观察都不发 | **改为**：冷却结束后的下一个 slot 继续发，盘后观察也发 | 超时无 HTTP 状态，属无应答失败，正是本方案要改的行为；断言须随规则更新（不是「改断言让它绿」） |
 | `test_incomplete_intraday_allowance_stays_with_original_licence` | 第一个 owner 的盘中残缺响应之后，第二个 owner 不能接手后续 slot 和盘后观察 | **不变** | 残缺响应带 HTTP 200，属「已回答的失败」，仍当天即停，且不带 licence 条件 → licence 隔离不变 |
 | `test_bulk_presend_requires_proof_and_respects_halt[False-egress_shared_pause]` | 没有证据的发送前拒绝记为失败之后，盘后观察不发 | **改为**：后续 slot 与盘后观察可发，计入连续上限 | 该行 `http_status` 为空，属无应答失败；取舍是「按端点自动再试至多 N 次」，风险是若实际已发出可能重复计费（已披露） |
-| `test_bulk_presend_requires_proof_and_respects_halt[True-egress_halt_present]` | 带停止的失败之后，盘后观察不发 | **闩仍在时不变**；若夹具在失败后清掉了闩，则改为「闩清除后允许后续 slot」 | 按 4.2 的建议以「当前 HALT／STOP 是否仍存在」为条件；实现时实跑确认 |
+| `test_bulk_presend_requires_proof_and_respects_halt[True-egress_halt_present]` | 带停止的失败之后，盘后观察不发 | **改为**：夹具**放真闩文件**后，盘后那一次**不发**（闩仍在）；另加一条用例「闩由授权人清除后，后续 slot 可发」 | 4.2 已定案以「当前 HALT／STOP 是否仍存在」为条件；反证实跑：现夹具从头到尾没有闩文件、停止只是替身抛出的 reason，按定案做法一定会变，所以表里不再写「若夹具清掉了闩」 |
 
    实跑确认**不变**的六个：`test_unconfirmed_attempt_is_not_reissued`、`test_pre_send_busy_can_yield_and_retry_but_response_error_cannot`、`test_close_is_consumed_across_authorized_owners`、`test_midnight_does_not_release_unresolved_bulk`、`test_open_with_only_auction_quotes_waits_for_a_new_slot`、`test_shared_pause_drops_only_the_unstarted_bulk_attempt`。
 
