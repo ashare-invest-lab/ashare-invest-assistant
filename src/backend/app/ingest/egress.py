@@ -964,7 +964,8 @@ def mairui_get(
             exc, (WireNetworkError, OSError, http.client.HTTPException)
         ):
             _persist_pause(engine, core, licence_id, user_id, Signal.NETWORK, clock())
-        # From here on the errors are local ones: an answer that had arrived keeps its status.
+        # The error observation above is the egress's own evidence and stays as it was. From here
+        # on the error goes to the caller: an answer that had arrived keeps its status on it.
         if isinstance(exc, DailyHaltError):
             answered_status(exc, answered)
             raise

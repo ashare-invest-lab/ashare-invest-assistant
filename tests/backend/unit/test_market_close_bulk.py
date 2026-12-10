@@ -16,7 +16,7 @@ from app.ingest import egress
 from app.ingest import egress_limiter as pacing
 from app.ingest.core import IngestCore
 from app.ingest.daily_lists import DailyHaltError
-from app.ingest.egress import IncompleteResponseError, WireNetworkError, answered_status
+from app.ingest.egress import IncompleteResponseError, answered_status
 from app.marketdata import realtime_close as bulk
 from app.marketdata import realtime_collect as rt
 from app.marketdata import realtime_publish as publisher
@@ -943,23 +943,21 @@ def test_point_10_a_credential_echo_in_the_answer_ends_the_day(
 def test_point_13_a_local_failure_after_the_answer_ends_the_day(
     world, monkeypatch, redis_url, tmp_path, caplog, wrap_up_error,  # noqa: F811
 ):
+    # The three ways the egress's wrap-up can fail: an ordinary error, a network error and
+    # one that is a daily halt already. The egress wraps the first two into new errors.
     caplog.set_level(logging.INFO, logger=LOGGER)
-    seen = []
+    sends = []
+    failed_once = []
     settle = pacing.settle
-    broken = []
 
     def transport(path, _secret):
-        seen.append(path)
-        if path != bulk.ENDPOINT:
-                return 200, [dict(QUOTE, t=MORNING.isoformat())]
+        sends.append(path)
         return 200, [dict(QUOTE, t=MORNING.isoformat())]
-
-    broken_error = []
 
     def fail_once(*args, **kwargs):
         # The egress's own bookkeeping fails after the upstream has answered.
-        if not broken:
-            broken.append(1)
+        if not failed_once:
+            failed_once.append(1)
             raise wrap_up_error("transport_or_response_failed_no_retry")
         return settle(*args, **kwargs)
 
@@ -967,13 +965,11 @@ def test_point_13_a_local_failure_after_the_answer_ends_the_day(
     take = live_round(world, monkeypatch, redis_url, tmp_path, transport)
     with pytest.raises(DailyHaltError, match="transport_or_response_failed_no_retry") as caught:
         take(MORNING)
-    broken_error.append(caught.value)
     for at in (MORNING + SLOT, MORNING + 2 * SLOT, CLOSE, CLOSE + SLOT):
         take(at)
-    assert seen == [bulk.ENDPOINT] and broken == [1]
-    # Whatever the egress wraps its own failure into, the answered status travelled with it.
-    assert isinstance(broken_error[0], (DailyHaltError, WireNetworkError))
-    assert broken_error[0].http_status == 200
+    assert sends == [bulk.ENDPOINT] and failed_once == [1]
+    # Whatever error the egress raised in the end, the answered status travelled with it.
+    assert caught.value.http_status == 200
     # The answer had arrived: its status is on the row, which ends the day.
     assert market_rows(world) == [("market.intraday", "failed", 200, "bulk_unconfirmed")]
     assert skip_lines(caplog, "reason=answered_failed") == [
@@ -1007,29 +1003,19 @@ def test_4_4_the_other_silent_returns_are_named(world, monkeypatch, tmp_path, ca
 
 
 def test_4_4_the_streak_follows_the_window_rules():  # plan 4.3
-    def rows(*items):
-        return list(items)
+    failure = ("failed", None, "bulk_unconfirmed")
 
     # Newest first: two unanswered failures, then a success ends the count.
-    assert bulk._unanswered_streak(rows(("failed", None, "bulk_unconfirmed"),
-                                       ("failed", None, "bulk_unconfirmed"), ("done", 200, None),
-                                       ("failed", None, "bulk_unconfirmed"))) == 2
-    # Any row with an HTTP status ends it, answered non-failures included.
-    assert bulk._unanswered_streak(rows(("failed", None, "bulk_unconfirmed"),
-                                       ("failed", 200, "incomplete_response"),
-                                       ("failed", None, "bulk_unconfirmed"))) == 1
-    assert bulk._unanswered_streak(rows(("failed", None, "bulk_unconfirmed"),
-                                       ("failed", 200, "no_eligible_quote"),
-                                       ("failed", None, "bulk_unconfirmed"))) == 1
-    # Dropped rows are skipped, not counted and not an end.
-    assert bulk._unanswered_streak(rows(("dropped", None, None),
-                                       ("failed", None, "bulk_unconfirmed"),
-                                       ("dropped", None, None),
-                                       ("failed", None, "bulk_unconfirmed"))) == 2
+    assert bulk._unanswered_streak([failure, failure, ("done", 200, None), failure]) == 2
+    # Any row with an HTTP status ends it, answered failures included.
+    assert bulk._unanswered_streak([failure, ("failed", 200, "incomplete_response"), failure]) == 1
+    assert bulk._unanswered_streak([failure, ("failed", 200, "no_eligible_quote"), failure]) == 1
+    # Dropped rows are skipped: not counted, and not an end.
+    assert bulk._unanswered_streak(
+        [("dropped", None, None), failure, ("dropped", None, None), failure]) == 2
     # A queued row is not a failure.
-    assert bulk._unanswered_streak(rows(("queued", None, None),
-                                       ("failed", None, "bulk_unconfirmed"))) == 1
-    assert bulk._unanswered_streak(rows()) == 0
+    assert bulk._unanswered_streak([("queued", None, None), failure]) == 1
+    assert bulk._unanswered_streak([]) == 0
 
 
 def test_4_2_an_answer_keeps_its_status_on_a_local_error():
@@ -1056,7 +1042,6 @@ def test_4_3_the_cap_must_be_a_positive_integer():
     for value in (0, -1, 2.5, 2.0, "3", "three", None, True, False):
         with pytest.raises(ValueError):
             intervals(daily_failed_cap=value)
-
 
 
 def test_invalid_numbers_or_unknown_units_do_not_poison_other_symbols():
