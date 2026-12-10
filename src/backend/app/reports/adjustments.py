@@ -3,6 +3,7 @@
 from bisect import bisect_left
 from datetime import date, datetime
 from decimal import Decimal
+from logging import getLogger
 from uuid import UUID
 
 from sqlalchemy import Connection, RowMapping, select
@@ -12,6 +13,7 @@ from app.features import horizon_adjust_factors as af
 from app.marketdata.daily_snapshot import active_licence_id, report_bar_cutoff
 
 c = horizon_input_versions.c
+log = getLogger(__name__)
 
 
 def _intact(row: RowMapping) -> bool:
@@ -58,8 +60,13 @@ def _materials_current(
         c.data_date.between(af._day(p["coverage_start"]), min(af._day(p["coverage_end"]), anchor)),
         user_id=row.user_id, code=row.code, kind="ex_rights", source=source,
     )
+    if any(r.branches != 1 for r in rights):
+        return False
     # A later independent head is not covered by an earlier explicit replacement.
-    extra = {(r.id, r.source_key) for r in rights if r.id not in ids}
+    extra = {
+        (r.id, r.source_key) for r in rights
+        if r.id not in ids and r.payload.get("retracted") is not True
+    }
     if extra and not extra <= _retired_events(conn, row):
         return False
 
@@ -76,6 +83,15 @@ def _materials_current(
                if isinstance(r.payload, dict) and r.payload.get("adj_type") == "none")
 
 
+def _ended(row: RowMapping, anchor: date, cutoff: datetime) -> bool:
+    if not isinstance(row.payload, dict) or row.available_at >= cutoff:
+        return False
+    try:
+        return af._day(row.payload.get("coverage_end")) < anchor
+    except ValueError:
+        return False
+
+
 def _eligible(
     conn: Connection, owner: UUID, licence: UUID, raw: af.Payload,
     days: list[date], cutoff: datetime,
@@ -83,7 +99,8 @@ def _eligible(
     code = raw["security_code"]
     heads = [
         r for r in af._visible(conn, owner, licence, code, cutoff)
-        if r.scope == "per_licence" and af._overlaps(r, str(days[0]), str(days[-1]))
+        if r.scope == "per_licence" and not _ended(r, days[-1], cutoff)
+        and af._overlaps(r, str(days[0]), str(days[-1]))
     ]
     # Do not splice different cumulative series, even if their coverage is adjacent.
     if len(heads) != 1:
@@ -161,6 +178,7 @@ def freeze(
         c.code.in_([i["security_code"] for i in instruments]), c.available_at <= cutoff,
     ).distinct()))
     days = [date.fromisoformat(d) for d in sessions]
+    capture_errors = 0
     for raw in instruments:
         if raw["security_code"] not in codes:
             continue
@@ -168,7 +186,9 @@ def freeze(
             _capture(conn, owner, licence, raw, days, cutoff)
         except (KeyError, ValueError, TypeError, ArithmeticError):
             # Malformed material must not suppress unadjusted report facts.
-            continue
+            capture_errors += 1
+    if capture_errors:
+        log.warning("report_adjustment_capture_errors count=%d", capture_errors)
 
 
 def frozen_factors(

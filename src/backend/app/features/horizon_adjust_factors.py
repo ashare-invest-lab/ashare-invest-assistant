@@ -147,6 +147,8 @@ def _dependencies(conn: Connection, ids: Sequence[UUID], user_id: UUID, licence_
         _require(_legal_source(r), "dependency_source")
         _require(isinstance(r.payload, dict) and r.payload.get("code", code) == code,
                  "dependency_code")
+        _require(r.kind != "ex_rights" or r.payload.get("retracted") is not True,
+                 "retracted_dependency")
         _require(r.available_at is not None, "dependency_visibility_unknown")
     return rows
 
