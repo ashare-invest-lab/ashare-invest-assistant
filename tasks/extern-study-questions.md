@@ -72,8 +72,8 @@
 | HTTP 503 数据缺失类 | 可能（已回答 200/503 都可能计次） | 不自动重取 | 记缺口，停本轮；不写 HALT | `classification=data_missing`；`missing_reason=data_missing` |
 | 其他 5xx | **可能**（服务端可能已处理） | 不允许自动重取 | **硬停＋HALT** | `classification=server_error`；HALT；outbox failed/halted |
 | 4xx／102／403（证书无效／未开通／其他客户端错误） | **可能** | 不允许 | **硬停＋HALT**；102 同时把证书置 invalid | `http_status`／`mairui_code=102`；HALT；licence 状态事件 |
-| HTTP 200 但内容坏／无法识别 | **可能**（已应答） | 不允许自动重取 | **硬停＋HALT** | `classification=unknown_response` 或 `client_error`；HALT；`pipeline_runs.stats.response` 留 http_status/classification |
-| HTTP 200 空页／字段缺失 | 可能（按请求次数） | 仅 0059 B 类：`settled_empty`＋`later_close` 证据，一次定向重取 | 不硬停；记 missing，继续其他代码 | pipeline/outbox 记 `partial`/`failed`；`target_results` 记 missing_reason；`daily_bars_retry_registry`（`retry_class=settled_empty`、`evidence=later_close`） |
+| HTTP 200 但内容坏／无法识别／字段缺失 | **可能**（已应答） | 不允许自动重取 | **硬停＋HALT** | `classification=unknown_response` 或 `client_error`；HALT；`pipeline_runs.stats.response` 留 http_status/classification |
+| HTTP 200 结构有效且可结算的空 200（`settled_empty`） | 可能（按请求次数） | 仅 0059 B 类：`settled_empty`＋`later_close` 证据，一次定向重取 | 不硬停；记 missing，继续其他代码 | pipeline/outbox 记 `partial`/`failed`；`target_results` 记 missing_reason；`daily_bars_retry_registry`（`retry_class=settled_empty`、`evidence=later_close`） |
 | 单标的不足／上市前日期 | 可能 | 不重取 | 记 missing／pre-listing，继续其他代码 | `issues=daily_bars_missing:<code>`；pre-listing 在 complete 证据下清除 |
 | 重试登记已存在且未终止 | 不发送，故不计费 | 不允许 | 直接拒绝 | `daily_bars_multiday_retry_already_registered`／`retry_registry_mismatch`；0059 复合主键 |
 | HALT／STOP 已存在 | 不发送，故不计费 | 不允许 | skip | 读 HALT/STOP；`daily_bars_upstream_halted` |
@@ -155,15 +155,26 @@
 - `features.pipeline.prepare` 对缺因子日的 qfq 特征给 `null` 并记 `adjust_factor_missing:<date>`；`f.amount` 仍可给未复权金额（`features/pipeline.py:197-224`）。
 - 依赖 qfq 的策略卡/预检把 `*_qfq` 映射到 `qfq` 读源（`src/backend/app/strategy/cards/preflight.py:70-77`）；G6 历史校验在非 qfq 时直接记 `adjustment_not_qfq` 并拒绝（`src/backend/app/strategy/g6_history.py:116-118`）；跟踪在缺 qfq 价/因子时记 `qfq_prices_or_factors`（`src/backend/app/tracking/engine.py:260-266`）。
 
-按情形的披露表：
+按读口拆开（当前实现）：
 
-| 情形 | qfq 读口 | 页面／接口 | 策略 |
-|---|---|---|---|
-| 确实没有权息事件（S2 前） | 无 `adjust_factor` 版本，qfq 为空，`gaps` 记 `adjust_factor_missing` | `/bars?adjust=qfq` 返回空＋`data_status=unavailable`＋`no_source`；前端可回落 none 并明确标注 | 需要 qfq 的特征为 `null`，拒绝正式结论 |
-| 事件快照缺失／未知（不是「确无权息」） | 同上，无合格版本 | 同上；不得把空的 qfq 解释成「无事件」 | 同上；不得用 1 或 none 冒充 qfq |
-| 有事件但除权日前参考价缺失 | `produce_owned_close` 拒绝（`reference_bar_required`／`adjust_factor_missing:<ex_date>`） | 该版本不产生；读口保持缺口 | 同上 |
-| 因子版本覆盖不足／某日无合格观测 | `FactorBundle.gaps` 逐日列出；该日 qfq 为 `null` | `data_status=partial`；`gaps` 逐日可见 | 受影响日拒绝 qfq 特征 |
-| 因子完整 | qfq 四价；`adjust_as_of`／`data_as_of` 可见 | `fresh`（最新）或 `stale`（非最新） | 可用 qfq；仍受数据时点/缺口检查 |
+**A. 日报求值链（`features.pipeline` / `FactorBundle`，实际已接线）**
+
+| 情形 | 求值链结果 | 策略 |
+|---|---|---|
+| 确实没有权息事件（S2 前） | 无合格 `adjust_factor` 版本，`read_adjustment_factors` 返回空 `factors`＋`adjust_factor_missing:<date>`；`produce_owned_close` 不写版本 | 需要 qfq 的特征为 `null`，拒绝正式结论 |
+| 事件快照缺失／未知（不是「确无权息」） | 同上，不补 1 | 同上；不得用 1 或 none 冒充 qfq |
+| 有事件但除权日前参考价缺失 | `produce_owned_close` 拒绝（`reference_bar_required`／`adjust_factor_missing:<ex_date>`），版本不产生 | 同上 |
+| 因子版本覆盖不足／某日无合格观测 | `FactorBundle.gaps` 逐日列出；该日 qfq 为 `null` | 受影响日拒绝 qfq 特征 |
+| 因子完整 | `prepare` 用 `raw(d)×A(d)/A(T)` 算 qfq 四价；`available_at`／`snapshot_sha256` 可核 | 可用 qfq；仍受数据时点/缺口检查 |
+
+**B. `/securities/{code}/bars` 的 qfq 读口（当前实现：占位，未接线）**
+
+| 情形 | 当前响应 | 前端／策略 |
+|---|---|---|
+| 任何 qfq 请求（当前） | owned reader 只接 `freq=d` 且 `adjust=none`；qfq 与周 K 直接返回 `PlaceholderBarsReader` 内容：`data_status=unavailable`、`data_as_of=null`、`gaps=[{key:"bars",reason:"no_source"}]`（`bars_read.py:149-163`、`owned_daily_read.py:50-55`） | 只有该精确空响应且 reason=`no_source` 时才回落 none；回落只消费 none 窗口，不拼接两个口径 |
+| 未来接线后（方案，不是现状） | 若 qfq 接线，才可能返回 qfq 四价并带 `adjust_as_of`／`data_as_of`；需另立实现与验收 | 同上；策略仍按日报求值链的 `adjust_factor_missing` 拒绝 |
+
+**结论**：「因子完整→qfq 四价」只属于 A（日报求值链）；当前 `/bars` 不会因为因子完整而返回 qfq，仍是占位 `unavailable`＋`no_source`。两套缺口状态不能混用：A 是逐日 `adjust_factor_missing`，B 是整段 `no_source`。
 
 **何时可用 none**：只在展示层「qfq 确认无来源」时回落 raw none，并保持 `adjust=none` 的独立缓存/游标；策略端不得把 none 当 qfq。**何时保持 qfq 缺口**：没有合格 `adjust_factor` 版本、覆盖不足、事件可见时点未知、参考价缺失，或无法区分「零事件」与「快照缺失」时，一律保持 `adjust_factor_missing`，不补 1、不静默降级。
 
@@ -205,6 +216,8 @@
 
 **管理员模拟入口**：`creation.create()` 对 `simulating` 版本只允许 admin 建实例（`:181-189`），实例直接写 `status=active`、`origin=user`、`confirmed_at=now`（`:277-297`）；运行时 `runnable()` 对 `simulating` 只放行 `role=admin`（`src/backend/app/strategy/runtime.py:6-8`）。所以当前「模拟阶段由谁启动」的答案是：**admin 本人**，通过管理员 lifecycle API 把版本推到 `simulating`，再用受控入口建实例；没有第二个「模拟启动」人工确认，也没有独立 paper 账户。
 
+**是否可委托**：当前**无委托机制，默认不可委托**——lifecycle 端点要求请求者本人是持有有效 `password_login` 管理员会话的 admin；数据模型没有代理人/委托记录字段，也没有「另一管理员代为启动」的入口。建议若将来允许委托，须由 owner admin 显式授权并记录委托人、被委托人、版本 SHA、原因、有效期，且被委托人仍须是 admin；未落地前一律按「不可委托」处理。
+
 ### 3.3 确认链、绑定与审计
 
 - 内容绑定：`content_sha256()` 对卡字段、字段认知、引用、`config`、`params_schema`、规则片段、特征集版本、`kind`、`code_entry` 做规范化 JSON 哈希（`reviews.py:35-52`）；lifecycle 检查 review 的 `target_strategy_version_id`、`require_approved()`、`require_current()` 与当前内容 SHA（`:434-451`）。因此批准绑定的是**具体内容**，不是策略名。
@@ -223,7 +236,7 @@
 1. 保留 vn.py 的两阶段：先初始化/校验（配置、依赖、可见时点、许可/回执、G1–G7），再启动；未初始化不得启动。
 2. 版本状态按现码：`draft → simulating` 需 G7＋密码再认证；`simulating → published` 在 G2/G6 证据链落地前保持拒绝，不能把「G7 过」当「可发布」。
 3. 模拟启动明确为 admin 的受控动作：lifecycle API＋建实例；记录 actor、review_id、内容 SHA、时间、IP 粗粒度；普通用户只能运行 published/observing。
-4. 新增模拟运行记录（若产品需要）应独立于 tracking 和真实账户；明确谁发起、谁批准、是否可委托、确认绑定的版本/配置摘要、日志与读回。
+4. 新增模拟运行记录（若产品需要）应独立于 tracking 和真实账户；明确谁发起、谁批准、确认绑定的版本/配置摘要、日志与读回。委托机制当前未实现，按「不可委托」处理；若将来开放，先补 owner admin 授权记录与被委托人约束。
 5. 实盘启用仍须用户本人批准；模拟启动规则不能替代实盘批准。
 
 ### 3.6 未验证
@@ -258,7 +271,7 @@
 
 | 用例 | Backtrader 行为（按固定源码） | 本项目建议 |
 |---|---|---|
-| 普通完整周（周一至周五都交易） | 5 根日线合成 1 根周线；开=周一开、高=周内最高、低=周内最低、收=周五收、量额求和；时间=周五的 datetime | 同左；时间标签用最后交易日 15:00 北京时间（本项目显示口径，不是 Backtrader 的 rightedge） |
+| 普通完整周（周一至周五都交易） | 5 根日线合成 1 根周线；开=周一开、高=周内最高、低=周内最低、收=周五收、量求和（固定 `_Bar` 不含成交额字段）；时间=周五的 datetime | 同左；时间标签用最后交易日 15:00 北京时间；量额按本项目口径求和并在响应中标注（不是 Backtrader 的 rightedge） |
 | 节日短周（如周一至周四交易、周五休市） | 4 根日线合成；最后一条是周四；不会补周五 | 同左；时间=周四；不生成周五空 bar |
 | 整周无交易（如国庆整周） | 没有任何输入 bar，`last()` 不输出；没有「零 OHLC 周线」 | 读口返回无 item＋显式 gap（如 `no_session`），不返回 0/0/0/0 |
 | 周内部分交易日停牌 | 只聚合实际送进来的日线；停牌日不参与 high/low/volume；若停牌日仍送 NaN 行，需在数据层先剔除 | 用 `is_suspended`／缺行剔除；开=首个可交易日开、收=最后可交易日收；不零填充 |
