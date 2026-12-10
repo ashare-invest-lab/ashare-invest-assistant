@@ -7,11 +7,18 @@ import struct
 from bisect import bisect_left
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from importlib.metadata import PackageNotFoundError, version
+from logging import getLogger
+from os import fstat
 from pathlib import Path
 from typing import TypedDict
 from zipfile import ZipFile
+
+log = getLogger(__name__)
+_PYTDX_PROJECTED_VERSION = "1.72"
+_PYTDX_LAYOUT_SHA256 = "2cdbe88a76fd70bdb3338d1cf5e2400e16412994c8cf5e1eafbefe2dcabd2e45"
 
 
 class GbbqRefused(Exception):  # noqa: N818 - 契约用语「拒绝」
@@ -29,6 +36,40 @@ class GbbqEvent:
     bonus_ratio: Decimal
     rights_ratio: Decimal
     source: str = "tdx_gbbq"
+
+
+@dataclass(frozen=True)
+class BareGbbqSnapshot:
+    sha256: str
+    size: int
+    declared_records: int
+    obtained_at: datetime
+    events: tuple[GbbqEvent, ...]
+
+
+def read_gbbq_file(path: Path, keys: Sequence[int]) -> BareGbbqSnapshot:
+    """Read and hash the same bytes. No bare-file trailer is yet verified."""
+    with path.open("rb") as stream:
+        before = fstat(stream.fileno())
+        content = stream.read()
+        obtained_at = datetime.now(UTC)
+        after = fstat(stream.fileno())
+    if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (
+        after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns
+    ) or len(content) != before.st_size:
+        raise GbbqRefused("snapshot_changed")
+    if len(content) < 4:
+        raise GbbqRefused("truncated_file")
+    count, = struct.unpack_from("<I", content)
+    size = 4 + count * 29
+    if len(content) < size:
+        raise GbbqRefused("truncated_file")
+    if len(content) != size:
+        raise GbbqRefused("unproved_frame_count")
+    return BareGbbqSnapshot(
+        hashlib.sha256(content).hexdigest(), size, count, obtained_at,
+        tuple(decode_gbbq(content, keys)),
+    )
 
 
 def decode_gbbq(content: bytes, keys: Sequence[int]) -> list[GbbqEvent]:
@@ -95,14 +136,36 @@ def decode_gbbq(content: bytes, keys: Sequence[int]) -> list[GbbqEvent]:
     return result
 
 
+def _project_pytdx_table(raw: bytes, package_version: str) -> bytes:
+    used = 1042 * 4
+    if len(raw) == used:
+        return raw
+    if len(raw) != 1044 * 4:
+        raise GbbqRefused("invalid_keys")
+    # The audited reader only addresses words 0..1041. Never adapt another layout.
+    if (package_version != _PYTDX_PROJECTED_VERSION
+            or hashlib.sha256(raw).hexdigest() != _PYTDX_LAYOUT_SHA256):
+        raise GbbqRefused("pytdx_layout_changed_decide")
+    tail = raw[used:]
+    log.warning("gbbq_pytdx_projection version=%s omitted_bytes=%d omitted_sha256=%s",
+                package_version, len(tail), hashlib.sha256(tail).hexdigest())
+    return raw[:used]
+
+
 def load_pytdx_keys() -> tuple[int, ...]:
-    """运行时借用格式表，不在项目依赖或仓库中保存真实密钥表。"""
+    """Load the public format table at runtime, keeping the decoder shape strict."""
     try:
         from pytdx.reader.gbbq_reader import GbbqReader  # type: ignore[import-not-found]
-    except ImportError as exc:
+
+        package_version = version("pytdx")
+    except (ImportError, PackageNotFoundError) as exc:
         raise GbbqRefused("pytdx_unavailable") from exc
-    raw = bytes.fromhex(GbbqReader.hexdump_keys)
-    return struct.unpack("<" + "I" * (len(raw) // 4), raw)
+    try:
+        raw = bytes.fromhex(GbbqReader.hexdump_keys)
+    except ValueError as exc:
+        raise GbbqRefused("invalid_keys") from exc
+    projected = _project_pytdx_table(raw, package_version)
+    return struct.unpack("<" + "I" * (len(projected) // 4), projected)
 
 
 def read_gbbq_zip(
