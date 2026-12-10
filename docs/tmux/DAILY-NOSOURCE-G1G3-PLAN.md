@@ -1,5 +1,7 @@
 # DAILY-NOSOURCE-1210：G1＋G3 根治方案（只文档）
 
+> **已被 S1／S2 取代（2026-12-10 07:25 MST 裁定，orch/tmux-direction@972e394b）**：本方案第 3 次复审 BLOCK 后收回拆单。S1＝`docs/tmux/DAILY-ADJ-S1-PLAN.md`（有事件股票全链路；回执改内容寻址 id；分支 `ds/DAILY-ADJ-S1-1210`）；S2＝`DAILY-ADJ-S2-ZEROEV-1210`（零事件放行，S1 合入后再出方案）；G3 另走。本文只留作历史记录，不再作为实施依据。
+
 - 抬头：2026-12-10 03:02 MST（America/Denver）｜执行人：ai.5（mcode，组长）｜来源：DIRECTION 03:02 派单
 - 基线：`origin/main@9fe4a09e`，行号相对 `src/backend/`。
 - 范围：只读。未调麦蕊、未补采、未改代码、未清 HALT／STOP、未动 outbox、未同步。DB 查询全部 `BEGIN READ ONLY`，只出计数与键名。
