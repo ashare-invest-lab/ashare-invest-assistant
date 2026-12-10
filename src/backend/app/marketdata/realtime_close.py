@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import datetime as dt
+import logging
 import uuid
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from decimal import Decimal, InvalidOperation
 
-from sqlalchemy import Connection, Engine, select, text
+from sqlalchemy import Connection, Engine, func, select, text
 
 from app.aggregates.market_overview import _row_value, _stock_rows
 from app.config import Settings
@@ -27,6 +28,54 @@ SOURCE_KEY = "mairui.ssjy_all"
 START = dt.time(15, 5)
 END = dt.time(17)
 FIELDS = ("p", "o", "h", "l", "yc", "pc", "v", "cje")
+log = logging.getLogger(__name__)
+#: Reasons that keep the round away for long. They get one warning line each time one starts
+#: and one info line when it ends. The other reasons are the normal rhythm between two sends
+#: (cooling, the slot already used, the close already taken, outside the session): they are
+#: only counted, so that a healthy day writes no lines at all.
+_STALLS = frozenset({
+    "halt_or_stop", "owner_not_allowed", "no_observation", "no_codes", "unresolved",
+    "answered_failed", "daily_failed_cap",
+})
+#: The last reason each owner's round was not sent, and how often each reason was hit.
+_last_skip: dict[uuid.UUID, str] = {}
+_skip_counts: Counter[str] = Counter()
+
+
+def _skip(owner: uuid.UUID, reason: str) -> None:
+    """Name a silent return (plan 4.4): counted every time, logged only when a stall starts."""
+    _skip_counts[reason] += 1
+    previous = _last_skip.get(owner)
+    if reason != previous:
+        if reason in _STALLS:
+            log.warning("market_round_skipped reason=%s", reason)
+        elif previous in _STALLS:
+            log.info("market_round_resumed after=%s", previous)
+    _last_skip[owner] = reason
+
+
+def _sent(owner: uuid.UUID) -> None:
+    previous = _last_skip.pop(owner, None)
+    if previous in _STALLS:
+        log.info("market_round_resumed after=%s", previous)
+
+
+def _unanswered_streak(rows: Iterable[tuple[str, int | None, str | None]]) -> int:
+    """Today's consecutive unanswered failures, counted from the newest row back (plan 4.3).
+
+    ``dropped`` rows are skipped; the first ``done`` row or row with an HTTP status ends the
+    count: the upstream answered, so it is alive. Only ``failed`` rows without a status count,
+    and ``no_eligible_quote`` never does.
+    """
+    streak = 0
+    for status, http_status, mairui_code in rows:
+        if status == "dropped":
+            continue
+        if status == "done" or http_status is not None:
+            break
+        if status == "failed" and mairui_code != "no_eligible_quote":
+            streak += 1
+    return streak
 
 
 def _number(value: object) -> Decimal | None:
@@ -149,6 +198,7 @@ def request_market(
     """Observe one licensed batch, sharing the realtime collector's single egress."""
     totals: Counter[str] = Counter()
     if settings.realtime_quotes_source != "mairui" or (verification_is_offline() and not upstream):
+        _skip(owner, "source_disabled")
         return totals
     now = clock()
     day = now.astimezone(BEIJING).date()
@@ -156,10 +206,15 @@ def request_market(
     interval = max(60, settings.business.realtime.intervals.all_market_interval_s)
     with engine.begin() as conn:
         session = _session(conn, settings, now)
-        if session is None or rt.STOP.exists() or rt.HALT.exists():
+        if rt.STOP.exists() or rt.HALT.exists():
+            _skip(owner, "halt_or_stop")
+            return totals
+        if session is None:
+            _skip(owner, "outside_session")
             return totals
         licence = active_licence_id(conn, owner, now)
         if licence is None or owner not in rt._approved_owners(conn):
+            _skip(owner, "owner_not_allowed")
             return totals
         # An active personal quote licence alone does not establish access to bulk.
         c = calls.c
@@ -177,17 +232,20 @@ def request_market(
             .limit(1)
         )
         if observed is None:
+            _skip(owner, "no_observation")
             return totals
         intraday = session != "closed"
         slot = f"live:{int(now.timestamp()) // interval}" if intraday else f"close:{day}"
         requester = "market.intraday" if intraday else "market.close"
         attempt = uuid.uuid5(licence, f"{SOURCE_KEY}:{slot}")
-        # The endpoint has one close per market day, including an unusable response.
-        # Changing owners cannot bypass an unresolved attempt or retry a failed call.
+        # The endpoint has one close per market day, including an unusable response. Changing
+        # owners cannot bypass an unresolved attempt or the cooling after a failed call, and a
+        # failure the upstream answered ends the day for every owner (plan 4.1).
         acquired = conn.scalar(
             text("SELECT pg_try_advisory_xact_lock(hashtext(:k))"), {"k": SOURCE_KEY}
         )
         if not acquired:
+            _skip(owner, "lock_busy")
             return totals
         same_day = c.requested_at >= day_start
         # A partial 200 consumes its observation slot. A later snapshot has a new time.
@@ -197,26 +255,47 @@ def request_market(
             & c.http_status.is_not_distinct_from(200)
             & c.mairui_code.is_not_distinct_from("incomplete_response")
         )
-        failed = (
+        # A failure the upstream answered (any HTTP status) still ends the day. A failure
+        # without one is counted toward the daily cap below instead (plan 4.2).
+        answered_failed = (
             (c.status == "failed")
+            & c.http_status.is_not(None)
             & c.mairui_code.is_distinct_from("no_eligible_quote")
             & ~incomplete_intraday
         )
         consumed = (c.status != "dropped") & ((c.id == attempt) | (c.requester == "market.close"))
         unresolved = (c.status == "queued") | c.finished_at.is_(None)
         cooling = c.finished_at > now - dt.timedelta(seconds=interval)
-        used = conn.scalar(
-            select(c.id)
-            .where(
-                c.endpoint_key == SOURCE_KEY,
-                unresolved | cooling | (same_day & (failed | consumed)),
-            )
-            .limit(1)
+        # One query, one row: for each reason, whether any request of this endpoint meets it.
+        # The reasons together are the one guard (plan 4.1); they are named so that a skipped
+        # round can say why (plan 4.4).
+        reasons = (
+            ("unresolved", unresolved),
+            ("cooling", cooling),
+            ("same_slot_consumed", consumed & (c.id == attempt)),
+            ("close_consumed", same_day & consumed & (c.requester == "market.close")),
+            ("answered_failed", same_day & answered_failed),
         )
-        if used is not None:
+        flags = conn.execute(select(
+            *(func.bool_or(condition).label(name) for name, condition in reasons)
+        ).where(c.endpoint_key == SOURCE_KEY)).mappings().one()
+        reason = next((name for name, condition in reasons if flags[name]), None)
+        if reason is None and intraday:
+            # Counted here, under the same lock and in the same transaction as the guard.
+            streak = _unanswered_streak(conn.execute(
+                select(c.status, c.http_status, c.mairui_code)
+                .where(c.endpoint_key == SOURCE_KEY, same_day,
+                       c.requester.in_(("market.intraday", "market.close")))
+                .order_by(c.requested_at.desc(), c.id.desc())
+            ).all())
+            if streak >= settings.business.realtime.intervals.daily_failed_cap:
+                reason = "daily_failed_cap"
+        if reason is not None:
+            _skip(owner, reason)
             return totals
         codes = sorted({str(_row_value(row, "code")) for row in _stock_rows(conn, day)})
         if not codes:
+            _skip(owner, "no_codes")
             return totals
         conn.execute(
             calls.insert().values(
@@ -232,6 +311,7 @@ def request_market(
                 status="queued",
             )
         )
+        _sent(owner)
     finish = calls.update().where(
         calls.c.id == attempt,
         calls.c.requested_at == now,
@@ -303,8 +383,10 @@ def request_market(
             if settled.rowcount != 1:
                 raise rt.RealtimeCollectionStoppedError("bulk_receipt_missing")
     except Exception as exc:
-        # Only a proven pre-wire rejection can release this slot. In particular,
-        # never retry a timeout, a lost commit acknowledgement, or an HTTP error.
+        # Only a proven pre-wire rejection can release this slot. An HTTP error, or a
+        # rejection after an answer, is never retried the same day. A timeout or a lost commit
+        # acknowledgement is retried in later slots until the daily cap: a deliberate change for
+        # this endpoint only (plan QUOTES-FAIL-RULE-1210, 4.1-4.3).
         reason = str(exc) if isinstance(exc, rt.RealtimeCollectionStoppedError) else None
         refused_early = status is None and reason in {
             "egress_lease_unavailable",
@@ -318,6 +400,9 @@ def request_market(
         failure_code = "bulk_pre_send" if dropped else "bulk_unconfirmed"
         if isinstance(exc, IncompleteResponseError):
             status, failure_code = exc.http_status, exc.evidence_code
+        elif not dropped and status is None:
+            # An answer received before a local rejection: the egress attached its status.
+            status = getattr(exc, "http_status", None)
         with engine.begin() as conn:
             conn.execute(
                 finish.values(

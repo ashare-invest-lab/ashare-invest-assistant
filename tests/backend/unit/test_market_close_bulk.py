@@ -1,24 +1,27 @@
 """Day-close snapshots go through the owned scheduler and an isolated database."""
 
 import datetime as dt
+import logging
+import uuid
 from decimal import Decimal
 from unittest.mock import Mock
 
 import pytest
 from app.config import Settings, load_yaml_dir
-from app.config_files import BusinessConfig
+from app.config_files import BusinessConfig, RealtimeIntervals
 from app.db.tables.licences import mairui_egress_limits
 from app.db.tables.market import quotes_snapshot
 from app.db.tables.ops import ingest_request_log
 from app.ingest import egress
 from app.ingest import egress_limiter as pacing
 from app.ingest.core import IngestCore
-from app.ingest.egress import IncompleteResponseError
+from app.ingest.daily_lists import DailyHaltError
+from app.ingest.egress import IncompleteResponseError, WireNetworkError, answered_status
 from app.marketdata import realtime_close as bulk
 from app.marketdata import realtime_collect as rt
 from app.marketdata import realtime_publish as publisher
 from app.workers import jobs
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from tests.backend.unit.test_daily_bars_gapfill import CODES, LICENCE, NOW, OWNER, world  # noqa: F401
 from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
@@ -286,14 +289,14 @@ def test_bulk_insert_with_generic_prepared_plan(world):  # noqa: F811
 
 
 @pytest.mark.parametrize(
-    ("failure", "expected_status", "expected_code", "resumes"),
+    ("failure", "expected_status", "expected_code"),
     [
-        (IncompleteResponseError, 200, "incomplete_response", True),
-        (TimeoutError, None, "bulk_unconfirmed", False),
+        (IncompleteResponseError, 200, "incomplete_response"),
+        (TimeoutError, None, "bulk_unconfirmed"),
     ],
 )
 def test_intraday_bulk_failure_through_the_close(
-    world, monkeypatch, tmp_path, failure, expected_status, expected_code, resumes  # noqa: F811
+    world, monkeypatch, tmp_path, failure, expected_status, expected_code  # noqa: F811
 ):
     allow_bulk(world.engine)
     monkeypatch.setenv("MAIRUI_MODE", "replay")
@@ -328,10 +331,12 @@ def test_intraday_bulk_failure_through_the_close(
             quotes_snapshot.c.payload["endpoint"].astext == bulk.SOURCE_KEY
         ))
 
+    # Plan QUOTES-FAIL-RULE-1210, section 7 table row 1: neither failure ends the day. The
+    # slot that failed is not reused; the next slot goes out and so does the close.
     next_slot = morning + dt.timedelta(seconds=60)
     for clock in (morning, morning + dt.timedelta(seconds=59), next_slot, CLOSE, CLOSE):
         tick(clock)
-    assert sent == ([morning, next_slot, CLOSE] if resumes else [morning])
+    assert sent == [morning, next_slot, CLOSE]
 
 
 def test_incomplete_intraday_allowance_stays_with_original_licence(
@@ -515,37 +520,543 @@ def test_shared_pause_drops_only_the_unstarted_bulk_attempt(world, monkeypatch, 
         ]
 
 
-@pytest.mark.parametrize(("proven_pre_send", "reason"), [
-    (False, "egress_shared_pause"),
-    (True, "egress_halt_present"),
-])
-def test_bulk_presend_requires_proof_and_respects_halt(
-    world, monkeypatch, tmp_path, proven_pre_send, reason,  # noqa: F811
+def refused_before_the_wire(monkeypatch, reason, latch=None):
+    """The egress refuses without proof of a pre-wire rejection: a failed row with no status.
+
+    With ``latch`` the refusal is the one the egress gives while a HALT file sits there; the
+    stub puts that file where the round looks for it, as in production (one file for every
+    check, plan section 4.2).
+    """
+    attempted = []
+
+    def refuse(*_args, **_kwargs):
+        attempted.append(1)
+        if latch is not None:
+            latch.touch()
+        raise rt.RealtimeCollectionStoppedError(reason)
+
+    monkeypatch.setattr(rt, "_fetch_with_egress", refuse)
+    return attempted
+
+
+def test_table_row_3_an_unproven_refusal_is_retried_up_to_the_cap_and_the_close_still_goes(
+    world, monkeypatch, tmp_path,  # noqa: F811
 ):
     allow_bulk(world.engine)
-    settings = Settings(_env_file=None, realtime_quotes_source="mairui")
     monkeypatch.setattr(rt, "STOP", tmp_path / "STOP")
     monkeypatch.setattr(rt, "HALT", tmp_path / "HALT")
     monkeypatch.setenv("MAIRUI_MODE", "replay")
-    attempted = []
+    refused_before_the_wire(monkeypatch, "egress_shared_pause")
+    settings = Settings(realtime_quotes_source="mairui")
 
-    def stop_after_evidence(*_args, on_pre_send_refusal, **_kwargs):
-        attempted.append(1)
-        if proven_pre_send:
-            on_pre_send_refusal()
-        raise rt.RealtimeCollectionStoppedError(reason)
+    def take(at):
+        with pytest.raises(rt.RealtimeCollectionStoppedError, match="egress_shared_pause"):
+            return bulk.request_market(settings, world.engine, OWNER, clock=lambda: at,
+                                      upstream=refused_before_the_wire)
 
-    monkeypatch.setattr(rt, "_fetch_with_egress", stop_after_evidence)
-    morning = NOW.replace(hour=10, minute=23)
-    with pytest.raises(rt.RealtimeCollectionStoppedError, match=reason):
-        bulk.request_market(settings, world.engine, OWNER, clock=lambda: morning, upstream=stop_after_evidence)
-    assert not bulk.request_market(settings, world.engine, OWNER, clock=lambda: CLOSE, upstream=stop_after_evidence)
-    assert len(attempted) == 1
-    with world.engine.connect() as conn:
-        c = ingest_request_log.c
-        assert conn.execute(select(c.status, c.http_status, c.mairui_code).where(
-            c.requested_at == morning
-        )).one() == ("failed", None, "bulk_unconfirmed")
+    # Plan section 7 table row 3: the row has no HTTP status, so it is an unanswered failure.
+    for at in (MORNING, MORNING + SLOT, MORNING + 2 * SLOT):
+        take(at)
+    # A fourth unanswered failure of the day would exceed the cap: not even attempted.
+    assert not bulk.request_market(settings, world.engine, OWNER, clock=lambda: MORNING + 3 * SLOT,
+                                  upstream=refused_before_the_wire)
+    # The post-close observation is not limited by the cap.
+    take(CLOSE)
+    assert market_rows(world) == [("market.intraday", "failed", None, "bulk_unconfirmed")] * 3 + [
+        ("market.close", "failed", None, "bulk_unconfirmed"),
+    ]
+
+
+def test_table_row_4_a_failure_while_the_latch_sits_there_keeps_the_round_stopped(
+    world, monkeypatch, tmp_path,  # noqa: F811
+):
+    allow_bulk(world.engine)
+    monkeypatch.setenv("MAIRUI_MODE", "replay")
+    latch = tmp_path / "HALT"
+    monkeypatch.setattr(rt, "HALT", latch)
+    monkeypatch.setattr(rt, "STOP", tmp_path / "STOP")
+    attempted = refused_before_the_wire(monkeypatch, "egress_halt_present", latch)
+    settings = Settings(realtime_quotes_source="mairui")
+
+    def take(at):
+        with pytest.raises(rt.RealtimeCollectionStoppedError, match="egress_halt_present"):
+            return bulk.request_market(settings, world.engine, OWNER, clock=lambda: at,
+                                      upstream=refused_before_the_wire)
+
+    take(MORNING)
+    assert latch.exists()
+    # While the latch is there nothing is sent, the close included.
+    assert not bulk.request_market(settings, world.engine, OWNER, clock=lambda: MORNING + SLOT,
+                                  upstream=refused_before_the_wire)
+    assert not bulk.request_market(settings, world.engine, OWNER, clock=lambda: CLOSE,
+                                  upstream=refused_before_the_wire)
+    assert attempted == [1]
+    assert market_rows(world) == [("market.intraday", "failed", None, "bulk_unconfirmed")]
+
+
+def test_point_11_once_an_operator_clears_the_latch_later_slots_are_sent(
+    world, monkeypatch, tmp_path,  # noqa: F811
+):
+    allow_bulk(world.engine)
+    monkeypatch.setenv("MAIRUI_MODE", "replay")
+    latch = tmp_path / "HALT"
+    monkeypatch.setattr(rt, "HALT", latch)
+    with monkeypatch.context() as patch:
+        refused_before_the_wire(patch, "egress_halt_present", latch)
+        settings = Settings(realtime_quotes_source="mairui")
+        with pytest.raises(rt.RealtimeCollectionStoppedError, match="egress_halt_present"):
+            bulk.request_market(settings, world.engine, OWNER, clock=lambda: MORNING,
+                               upstream=refused_before_the_wire)
+    assert market_rows(world) == [("market.intraday", "failed", None, "bulk_unconfirmed")]
+    latch.unlink()  # an authorized operator clears it
+    round_ = Round(world, monkeypatch, tmp_path, ["ok"], halt=latch)
+    round_.tick(MORNING + SLOT)
+    round_.tick(MORNING + SLOT + dt.timedelta(seconds=30))
+    assert round_.sent == [MORNING + SLOT]
+    assert market_rows(world)[1:] == [("market.intraday", "done", 200, None)]
+
+
+# ---------------------------------------------------------------------------------
+# QUOTES-FAIL-RULE-1210: the plan's fourth version, section 7. Test points 1-13. Every
+# upstream is a fake, every code is one of the five fictitious ones, nothing calls Mairui.
+
+MORNING = NOW.replace(hour=10, minute=0, second=0, microsecond=0)
+SLOT = dt.timedelta(seconds=60)
+LOGGER = "app.marketdata.realtime_close"
+
+
+@pytest.fixture(autouse=True)
+def fresh_skip_state():
+    """One test's logged stall must not silence the next one's (same owner, same process)."""
+    bulk._last_skip.clear()
+    bulk._skip_counts.clear()
+    yield
+    bulk._last_skip.clear()
+    bulk._skip_counts.clear()
+
+
+class Round:
+    """The scheduler task with a scripted upstream for the market-wide endpoint.
+
+    ``outcomes`` gives the answer to the n-th market-wide send (the last one repeats): "ok",
+    "timeout", "incomplete", "no_quotes" (an empty 200 answer), "103" or an HTTP status.
+    ``sent`` lists the clocks of the market-wide requests the upstream saw.
+    """
+
+    def __init__(self, w, monkeypatch, tmp_path, outcomes, settings=None, halt=None):
+        allow_bulk(w.engine)
+        self.w = w
+        self.settings = settings or Settings(realtime_quotes_source="mairui")
+        monkeypatch.setattr(rt, "STOP", tmp_path / "STOP")
+        monkeypatch.setattr(rt, "HALT", halt or tmp_path / "HALT")
+        monkeypatch.setenv("MAIRUI_MODE", "replay")
+        self.outcomes = outcomes
+        self.sent = []
+
+    def answer(self, outcome, at):
+        if outcome == "timeout":
+            raise TimeoutError()
+        if outcome == "incomplete":
+            raise IncompleteResponseError()
+        if outcome == "no_quotes":
+            return 200, [dict(QUOTE, t=(at - dt.timedelta(days=1)).isoformat())]
+        if outcome == "103":
+            return 200, {"code": 103}
+        if isinstance(outcome, int):
+            return outcome, {}
+        return 200, [dict(QUOTE, t=at.isoformat())]
+
+    def upstream(self, at):
+        def reply(path, _secret):
+            if path != bulk.ENDPOINT:
+                return 200, [QUOTE]
+            self.sent.append(at)
+            return self.answer(self.outcomes[min(len(self.sent) - 1, len(self.outcomes) - 1)], at)
+
+        return reply
+
+    def tick(self, at):
+        return rt.realtime_quotes_task(self.settings, engine=self.w.engine, clock=lambda: at,
+                                      upstream=self.upstream(at))
+
+    def take(self, owner, at):
+        return bulk.request_market(self.settings, self.w.engine, owner, clock=lambda: at,
+                                  upstream=self.upstream(at))
+
+
+def market_rows(w, since=None):
+    """This endpoint's request rows since ``since`` (by default today), oldest first.
+
+    The fixture's own observation of the day before is left out.
+    """
+    c = ingest_request_log.c
+    with w.engine.connect() as conn:
+        return [tuple(row) for row in conn.execute(
+            select(c.requester, c.status, c.http_status, c.mairui_code)
+            .where(c.endpoint_key == bulk.SOURCE_KEY,
+                   c.requested_at >= (since or NOW.replace(hour=0, minute=0)))
+            .order_by(c.requested_at))]
+
+
+def skip_lines(caplog, token):
+    return [record.getMessage() for record in caplog.records if token in record.getMessage()]
+
+
+def test_point_1_the_slot_that_failed_is_not_reused(world, monkeypatch, tmp_path):  # noqa: F811
+    round_ = Round(world, monkeypatch, tmp_path, ["timeout"])
+    with pytest.raises(TimeoutError):
+        round_.tick(MORNING)
+    round_.tick(MORNING)
+    round_.tick(MORNING + dt.timedelta(seconds=59))
+    assert round_.sent == [MORNING]
+    assert market_rows(world) == [("market.intraday", "failed", None, "bulk_unconfirmed")]
+
+
+def test_points_2_and_3_the_next_slot_and_the_close_go_out_after_an_unanswered_failure(
+    world, monkeypatch, tmp_path,  # noqa: F811
+):
+    round_ = Round(world, monkeypatch, tmp_path, ["timeout", "ok"])
+    with pytest.raises(TimeoutError):
+        round_.tick(MORNING)
+    # Point 2: cooling over, a new slot goes out.
+    round_.tick(MORNING + SLOT)
+    # A healthy round keeps its rhythm: one request per slot.
+    round_.tick(MORNING + 2 * SLOT)
+    round_.tick(MORNING + 2 * SLOT + dt.timedelta(seconds=30))
+    # Point 3: the post-close observation is not held back by the intraday failure.
+    assert round_.tick(CLOSE) == 1
+    round_.tick(CLOSE + SLOT)
+    assert round_.sent == [MORNING, MORNING + SLOT, MORNING + 2 * SLOT, CLOSE]
+    assert market_rows(world) == [
+        ("market.intraday", "failed", None, "bulk_unconfirmed"),
+        ("market.intraday", "done", 200, None),
+        ("market.intraday", "done", 200, None),
+        ("market.close", "done", 200, None),
+    ]
+
+
+@pytest.mark.parametrize(("outcome", "row", "error"), [
+    ("timeout", ("market.close", "failed", None, "bulk_unconfirmed"), TimeoutError),
+    ("no_quotes", ("market.close", "failed", 200, "no_eligible_quote"), None),
+    (503, ("market.close", "failed", 503, "bulk_unconfirmed"), rt.RealtimeCollectionStoppedError),
+])
+def test_point_4_the_close_is_taken_once_whatever_the_answer(
+    world, monkeypatch, tmp_path, outcome, row, error,  # noqa: F811
+):
+    round_ = Round(world, monkeypatch, tmp_path, [outcome])
+    if error is None:
+        round_.tick(CLOSE)
+    else:
+        with pytest.raises(error):
+            round_.tick(CLOSE)
+    round_.tick(CLOSE + SLOT)
+    round_.tick(CLOSE + 10 * SLOT)
+    assert round_.sent == [CLOSE] and market_rows(world) == [row]
+
+
+def test_point_5_three_unanswered_failures_in_a_row_stop_the_round_till_the_close(
+    world, monkeypatch, tmp_path, caplog,  # noqa: F811
+):
+    caplog.set_level(logging.INFO, logger=LOGGER)
+    round_ = Round(world, monkeypatch, tmp_path, ["timeout"])
+    for at in (MORNING, MORNING + SLOT, MORNING + 2 * SLOT):
+        with pytest.raises(TimeoutError):
+            round_.tick(at)
+    # The cap is reached: later slots are not even attempted, and the stall is named once.
+    round_.tick(MORNING + 3 * SLOT)
+    round_.tick(MORNING + 4 * SLOT)
+    assert round_.sent == [MORNING, MORNING + SLOT, MORNING + 2 * SLOT]
+    # The post-close observation keeps its one chance and is not limited by the cap.
+    with pytest.raises(TimeoutError):
+        round_.tick(CLOSE)
+    round_.tick(CLOSE + SLOT)
+    assert len(round_.sent) == 4 and round_.sent[-1] == CLOSE
+    skipped = [record for record in caplog.records if "market_round_skipped" in record.getMessage()]
+    assert [record.getMessage() for record in skipped] == [
+        "market_round_skipped reason=daily_failed_cap"]
+    assert skipped[0].levelno == logging.WARNING
+    assert [m for m in skip_lines(caplog, "market_round_resumed") if "after=daily_failed_cap" in m]
+    assert bulk._skip_counts["daily_failed_cap"] == 2
+    # Only the cap stop and its end were logged: nothing per tick.
+    assert [record.getMessage() for record in caplog.records if record.name == LOGGER] == [
+        "market_round_skipped reason=daily_failed_cap",
+        "market_round_resumed after=daily_failed_cap",
+    ]
+
+
+def test_point_5_a_success_resets_the_count(world, monkeypatch, tmp_path):  # noqa: F811
+    round_ = Round(world, monkeypatch, tmp_path,
+                   ["timeout", "timeout", "ok", "timeout"])
+    for index in range(6):
+        at = MORNING + index * SLOT
+        if index == 2:
+            round_.tick(at)
+        else:
+            with pytest.raises(TimeoutError):
+                round_.tick(at)
+    # Two failures, a success, then three in a row: the cap comes after the sixth send only.
+    round_.tick(MORNING + 6 * SLOT)
+    round_.tick(MORNING + 7 * SLOT)
+    assert round_.sent == [MORNING + index * SLOT for index in range(6)]
+
+
+def test_point_5_the_cap_comes_from_the_configuration(world, monkeypatch, tmp_path, repo_root):  # noqa: F811
+    files = load_yaml_dir(repo_root / "config")
+    files["realtime"]["intervals"]["daily_failed_cap"] = 1
+    settings = Settings.model_construct(
+        realtime_quotes_source="mairui", business=BusinessConfig.model_validate(files))
+    round_ = Round(world, monkeypatch, tmp_path, ["timeout"], settings=settings)
+    with pytest.raises(TimeoutError):
+        round_.tick(MORNING)
+    round_.tick(MORNING + SLOT)
+    round_.tick(MORNING + 2 * SLOT)
+    assert round_.sent == [MORNING]
+    with pytest.raises(TimeoutError):
+        round_.tick(CLOSE)
+    assert round_.sent == [MORNING, CLOSE]
+
+
+def test_point_6_an_incomplete_answer_resets_the_count(world, monkeypatch, tmp_path):  # noqa: F811
+    round_ = Round(world, monkeypatch, tmp_path,
+                   ["timeout", "timeout", "incomplete", "timeout"])
+    for index, error in enumerate((TimeoutError, TimeoutError, IncompleteResponseError,
+                                  TimeoutError, TimeoutError, TimeoutError)):
+        with pytest.raises(error):
+            round_.tick(MORNING + index * SLOT)
+    round_.tick(MORNING + 6 * SLOT)
+    # Had the incomplete answer counted, the round would have stopped after the third send.
+    assert len(round_.sent) == 6
+    assert ("market.intraday", "failed", 200, "incomplete_response") in market_rows(world)
+
+
+def test_point_6_an_empty_answer_neither_counts_nor_stops_the_day(
+    world, monkeypatch, tmp_path,  # noqa: F811
+):
+    round_ = Round(world, monkeypatch, tmp_path, ["timeout", "timeout", "no_quotes", "timeout"])
+    for index, error in enumerate((TimeoutError, TimeoutError, None, TimeoutError,
+                                  TimeoutError, TimeoutError)):
+        if error is None:
+            assert round_.tick(MORNING + index * SLOT) == 0  # an empty answer writes nothing
+        else:
+            with pytest.raises(error):
+                round_.tick(MORNING + index * SLOT)
+    round_.tick(MORNING + 6 * SLOT)
+    assert len(round_.sent) == 6
+    assert ("market.intraday", "failed", 200, "no_eligible_quote") in market_rows(world)
+
+
+@pytest.mark.parametrize(("outcome", "status"), [(429, 429), ("103", 200), (503, 503), (500, 500)])
+def test_point_7_a_failure_the_upstream_answered_ends_the_day(
+    world, monkeypatch, tmp_path, outcome, status,  # noqa: F811
+):
+    round_ = Round(world, monkeypatch, tmp_path, [outcome])
+    with pytest.raises(rt.RealtimeCollectionStoppedError):
+        round_.take(OWNER, MORNING)
+    # Only the market-wide round is driven: a 503 also makes the collector persist a latch,
+    # which would stop the personal phase of the scheduler task for its own reason.
+    for at in (MORNING + SLOT, MORNING + 2 * SLOT, MORNING + 3 * SLOT, CLOSE, CLOSE + SLOT):
+        assert not round_.take(OWNER, at)
+    assert round_.sent == [MORNING]
+    assert market_rows(world) == [("market.intraday", "failed", status, "bulk_unconfirmed")]
+
+
+def test_point_8_the_cooling_after_a_failure_applies_to_every_owner(
+    world, monkeypatch, tmp_path, second_bulk_owner,  # noqa: F811
+):
+    round_ = Round(world, monkeypatch, tmp_path, ["timeout", "ok"])
+    with pytest.raises(TimeoutError):
+        round_.tick(MORNING)
+    # Half a minute later another owner is still inside the cooling of that failure.
+    assert not round_.take(second_bulk_owner, MORNING + dt.timedelta(seconds=30))
+    # The next slot is a new attempt: it goes out, and the count is per endpoint.
+    assert round_.take(second_bulk_owner, MORNING + SLOT)["written"] == 1
+    assert round_.sent == [MORNING, MORNING + SLOT]
+    assert market_rows(world)[:1] == [("market.intraday", "failed", None, "bulk_unconfirmed")]
+
+
+@pytest.mark.parametrize("yesterday", [2, 3])
+def test_point_9_yesterdays_failures_do_not_count_today(world, monkeypatch, tmp_path, yesterday):  # noqa: F811
+    round_ = Round(world, monkeypatch, tmp_path, ["timeout", "ok"])
+    with world.engine.begin() as conn:
+        for index in range(yesterday):
+            # The day before closed on unanswered failures, 20 seconds apart.
+            at = MORNING - dt.timedelta(days=1) + dt.timedelta(seconds=20 * index)
+            conn.execute(ingest_request_log.insert().values(
+                licence_id=LICENCE, endpoint_key=bulk.SOURCE_KEY, requester="market.intraday",
+                priority="P0", status="failed", http_status=None,
+                mairui_code="bulk_unconfirmed", requested_at=at, finished_at=at))
+    with pytest.raises(TimeoutError):
+        round_.tick(MORNING)
+    # Today's first slot went out, and today's one failure leaves two more before the cap.
+    round_.tick(MORNING + SLOT)
+    assert round_.sent == [MORNING, MORNING + SLOT]
+
+
+def live_round(w, monkeypatch, redis_url, tmp_path, transport):
+    """The market-wide round in live mode: the real egress, a fake transport."""
+    allow_bulk(w.engine)
+    monkeypatch.setenv("MAIRUI_MODE", "live")
+    monkeypatch.setattr(rt, "STOP", tmp_path / "STOP")
+    monkeypatch.setattr(rt, "HALT", tmp_path / "HALT")
+    settings = Settings(_env_file=None, realtime_quotes_source="mairui", redis_url=redis_url,
+                        ingest_paused_key=w.key)
+    monkeypatch.setattr(egress, "get_settings", lambda: settings)
+    monkeypatch.setattr(rt, "get_ingest_core", lambda: IngestCore(w.rates, engine=w.engine))
+
+    def take(at):
+        return bulk.request_market(settings, w.engine, OWNER, clock=lambda: at,
+                                  upstream=transport,
+                                  secret_loader=lambda *_: "fictional-test-placeholder")
+
+    return take
+
+
+def test_point_10_a_credential_echo_in_the_answer_ends_the_day(
+    world, monkeypatch, redis_url, tmp_path, caplog,  # noqa: F811
+):
+    # One level for the capturing handler: a second set_level would tighten it and drop the line.
+    caplog.set_level(logging.INFO)
+    seen = []
+
+    def transport(path, secret):
+        seen.append(path)
+        if path != bulk.ENDPOINT:
+            return 200, [dict(QUOTE, t=MORNING.isoformat())]
+        # The upstream answers 200 and its rows carry the credential back.
+        return 200, [dict(QUOTE, t=MORNING.isoformat(), note=secret)]
+
+    take = live_round(world, monkeypatch, redis_url, tmp_path, transport)
+    with pytest.raises(rt.RealtimeCollectionStoppedError, match="credential_echo_rejected"):
+        take(MORNING)
+    for at in (MORNING + SLOT, MORNING + 2 * SLOT, CLOSE, CLOSE + SLOT):
+        take(at)
+    assert seen == [bulk.ENDPOINT]
+    # The row keeps the status of the answer, so it reads "answered" and stops the day.
+    assert market_rows(world) == [("market.intraday", "failed", 200, "bulk_unconfirmed")]
+    tokens = skip_lines(caplog, "realtime_credential_echo_rejected")
+    assert len(tokens) == 1 and "fictional-test-placeholder" not in tokens[0]
+    assert skip_lines(caplog, "reason=answered_failed") == [
+        "market_round_skipped reason=answered_failed"]
+
+
+@pytest.mark.parametrize("wrap_up_error", [RuntimeError, OSError, DailyHaltError])
+def test_point_13_a_local_failure_after_the_answer_ends_the_day(
+    world, monkeypatch, redis_url, tmp_path, caplog, wrap_up_error,  # noqa: F811
+):
+    caplog.set_level(logging.INFO, logger=LOGGER)
+    seen = []
+    settle = pacing.settle
+    broken = []
+
+    def transport(path, _secret):
+        seen.append(path)
+        if path != bulk.ENDPOINT:
+                return 200, [dict(QUOTE, t=MORNING.isoformat())]
+        return 200, [dict(QUOTE, t=MORNING.isoformat())]
+
+    broken_error = []
+
+    def fail_once(*args, **kwargs):
+        # The egress's own bookkeeping fails after the upstream has answered.
+        if not broken:
+            broken.append(1)
+            raise wrap_up_error("transport_or_response_failed_no_retry")
+        return settle(*args, **kwargs)
+
+    monkeypatch.setattr(pacing, "settle", fail_once)
+    take = live_round(world, monkeypatch, redis_url, tmp_path, transport)
+    with pytest.raises(DailyHaltError, match="transport_or_response_failed_no_retry") as caught:
+        take(MORNING)
+    broken_error.append(caught.value)
+    for at in (MORNING + SLOT, MORNING + 2 * SLOT, CLOSE, CLOSE + SLOT):
+        take(at)
+    assert seen == [bulk.ENDPOINT] and broken == [1]
+    # Whatever the egress wraps its own failure into, the answered status travelled with it.
+    assert isinstance(broken_error[0], (DailyHaltError, WireNetworkError))
+    assert broken_error[0].http_status == 200
+    # The answer had arrived: its status is on the row, which ends the day.
+    assert market_rows(world) == [("market.intraday", "failed", 200, "bulk_unconfirmed")]
+    assert skip_lines(caplog, "reason=answered_failed") == [
+        "market_round_skipped reason=answered_failed"]
+
+
+def test_4_4_the_other_silent_returns_are_named(world, monkeypatch, tmp_path, caplog):  # noqa: F811
+    caplog.set_level(logging.INFO, logger=LOGGER)
+    monkeypatch.setattr(rt, "STOP", tmp_path / "STOP")
+    monkeypatch.setattr(rt, "HALT", tmp_path / "HALT")
+    monkeypatch.setenv("MAIRUI_MODE", "replay")
+    settings = Settings(realtime_quotes_source="mairui")
+
+    def take(at):
+        return bulk.request_market(settings, world.engine, OWNER, clock=lambda: at,
+                                  upstream=lambda *_: pytest.fail("nothing may be sent"))
+
+    # No observation in the last 30 days: the round stays away, and says why once.
+    assert not take(MORNING) and not take(MORNING + SLOT)
+    assert skip_lines(caplog, "market_round_skipped") == ["market_round_skipped reason=no_observation"]
+    assert bulk._skip_counts["no_observation"] == 2
+    allow_bulk(world.engine)
+    (tmp_path / "HALT").touch()
+    assert not take(MORNING + 2 * SLOT)
+    assert skip_lines(caplog, "market_round_skipped")[-1] == "market_round_skipped reason=halt_or_stop"
+    (tmp_path / "HALT").unlink()
+    # Outside the session nothing is sent and nothing is logged: that is the normal rhythm.
+    assert not take(NOW.replace(hour=20))
+    assert bulk._skip_counts["outside_session"] == 1
+    assert skip_lines(caplog, "outside_session") == []
+
+
+def test_4_4_the_streak_follows_the_window_rules():  # plan 4.3
+    def rows(*items):
+        return list(items)
+
+    # Newest first: two unanswered failures, then a success ends the count.
+    assert bulk._unanswered_streak(rows(("failed", None, "bulk_unconfirmed"),
+                                       ("failed", None, "bulk_unconfirmed"), ("done", 200, None),
+                                       ("failed", None, "bulk_unconfirmed"))) == 2
+    # Any row with an HTTP status ends it, answered non-failures included.
+    assert bulk._unanswered_streak(rows(("failed", None, "bulk_unconfirmed"),
+                                       ("failed", 200, "incomplete_response"),
+                                       ("failed", None, "bulk_unconfirmed"))) == 1
+    assert bulk._unanswered_streak(rows(("failed", None, "bulk_unconfirmed"),
+                                       ("failed", 200, "no_eligible_quote"),
+                                       ("failed", None, "bulk_unconfirmed"))) == 1
+    # Dropped rows are skipped, not counted and not an end.
+    assert bulk._unanswered_streak(rows(("dropped", None, None),
+                                       ("failed", None, "bulk_unconfirmed"),
+                                       ("dropped", None, None),
+                                       ("failed", None, "bulk_unconfirmed"))) == 2
+    # A queued row is not a failure.
+    assert bulk._unanswered_streak(rows(("queued", None, None),
+                                       ("failed", None, "bulk_unconfirmed"))) == 1
+    assert bulk._unanswered_streak(rows()) == 0
+
+
+def test_4_2_an_answer_keeps_its_status_on_a_local_error():
+    error = RuntimeError("synthetic")
+    assert answered_status(error, 200) is error and error.http_status == 200
+    # A status already there is kept; no answer means no status.
+    kept = IncompleteResponseError()
+    assert answered_status(kept, 503) is kept and kept.http_status == 200
+    unanswered = RuntimeError("synthetic")
+    assert answered_status(unanswered, None) is unanswered
+    assert not hasattr(unanswered, "http_status")
+
+
+def test_4_3_the_cap_must_be_a_positive_integer():
+    def intervals(**changes):
+        return RealtimeIntervals.model_validate({
+            "quote_interval_s": 15, "all_market_interval_s": 60, "pro_tier1_interval_s": 60,
+            "pro_tier2_interval_s": 300, "stale_threshold_s": None, **changes})
+
+    # The key is optional: a realtime.yaml that does not carry it starts with a cap of 3.
+    assert intervals().daily_failed_cap == 3
+    assert intervals(daily_failed_cap=1).daily_failed_cap == 1
+    # An integer of at least 1, strictly: not zero, not negative, not a fraction, not a string.
+    for value in (0, -1, 2.5, 2.0, "3", "three", None, True, False):
+        with pytest.raises(ValueError):
+            intervals(daily_failed_cap=value)
+
 
 
 def test_invalid_numbers_or_unknown_units_do_not_poison_other_symbols():
@@ -645,3 +1156,42 @@ def test_midnight_does_not_release_unresolved_bulk(world, monkeypatch, tmp_path)
         clock=lambda: CLOSE,
         upstream=lambda *_: pytest.fail("unresolved bulk attempt"),
     )
+
+
+def test_4_4_every_silent_return_has_a_name(world, monkeypatch, tmp_path, caplog):  # noqa: F811
+    caplog.set_level(logging.INFO, logger=LOGGER)
+    monkeypatch.setenv("MAIRUI_MODE", "replay")
+    monkeypatch.setattr(rt, "STOP", tmp_path / "STOP")
+    monkeypatch.setattr(rt, "HALT", tmp_path / "HALT")
+    allow_bulk(world.engine)
+    settings = Settings(realtime_quotes_source="mairui")
+
+    def upstream(*_):
+        pytest.fail("nothing may be sent")
+
+    # Replay mode without a transport: the round is switched off for this process.
+    assert not bulk.request_market(settings, world.engine, OWNER, clock=lambda: MORNING)
+    assert bulk._skip_counts["source_disabled"] == 1
+    # An owner without a usable licence.
+    assert not bulk.request_market(settings, world.engine, uuid.uuid4(), clock=lambda: MORNING,
+                                  upstream=upstream)
+    assert bulk._skip_counts["owner_not_allowed"] == 1
+    # Another connection holds the endpoint's lock: this tick gives way without waiting.
+    with world.engine.connect() as other:
+        other.execute(text("SELECT pg_advisory_lock(hashtext(:key))"), {"key": bulk.SOURCE_KEY})
+        try:
+            assert not bulk.request_market(settings, world.engine, OWNER, clock=lambda: MORNING,
+                                          upstream=upstream)
+            assert bulk._skip_counts["lock_busy"] == 1
+        finally:
+            other.execute(text("SELECT pg_advisory_unlock(hashtext(:key))"), {"key": bulk.SOURCE_KEY})
+    # An empty universe.
+    monkeypatch.setattr(bulk, "_stock_rows", lambda *_: [])
+    assert not bulk.request_market(settings, world.engine, OWNER, clock=lambda: MORNING,
+                                  upstream=upstream)
+    assert bulk._skip_counts["no_codes"] == 1
+    # Two of these are stalls and are named in the log when they start, once each.
+    assert [record.getMessage() for record in caplog.records if record.name == LOGGER] == [
+        "market_round_skipped reason=owner_not_allowed",
+        "market_round_skipped reason=no_codes",
+    ]

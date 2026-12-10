@@ -252,6 +252,18 @@ def single_egress(engine: Engine) -> Iterator[EgressLease | None]:
             lock.commit()
 
 
+def answered_status(error: BaseException, status: int | None) -> BaseException:
+    """An answer that arrived before a local failure keeps its HTTP status on the error.
+
+    Callers tell "answered" from "unanswered" by that status, so an error raised after the
+    upstream answered must carry it (plan QUOTES-FAIL-RULE-1210, 4.2). A status already on
+    the error is kept.
+    """
+    if status is not None and getattr(error, "http_status", None) is None:
+        error.__dict__["http_status"] = status
+    return error
+
+
 class WireNetworkError(DailyHaltError):
     """Transport failed with unknown delivery after admission to the shared exit."""
 
@@ -832,6 +844,8 @@ def mairui_get(
 
     authorization_refused = False
     wire_started_at: float | None = None
+    # The HTTP status once the upstream has answered, set before any local wrap-up runs.
+    answered: int | None = None
     try:
         limited = False
         try:
@@ -884,6 +898,7 @@ def mairui_get(
                             None if on_raw_response is None else observe_raw_response
                         ),
                     )
+                    answered = status_code or None
                 else:
                     at_wire()
                     if decimal:
@@ -892,6 +907,7 @@ def mairui_get(
                         status_code, body = transport(path, secret, query)
                     else:
                         status_code, body = transport(path, secret)
+                    answered = status_code or None
                     if on_response is not None and status_code:
                         observe_response(body)
             pre_send_failed = status_code == 0 and not wire_started
@@ -948,12 +964,16 @@ def mairui_get(
             exc, (WireNetworkError, OSError, http.client.HTTPException)
         ):
             _persist_pause(engine, core, licence_id, user_id, Signal.NETWORK, clock())
+        # From here on the errors are local ones: an answer that had arrived keeps its status.
         if isinstance(exc, DailyHaltError):
+            answered_status(exc, answered)
             raise
         if isinstance(exc, (OSError, http.client.HTTPException)):
-            raise WireNetworkError("transport_or_response_failed_no_retry") from None
+            raise answered_status(
+                WireNetworkError("transport_or_response_failed_no_retry"), answered) from None
         if isinstance(exc, Exception):
-            raise DailyHaltError("transport_or_response_failed_no_retry") from None
+            raise answered_status(
+                DailyHaltError("transport_or_response_failed_no_retry"), answered) from None
         raise
 
     if status_code == 503 and signal == Signal.UNKNOWN_RESPONSE:

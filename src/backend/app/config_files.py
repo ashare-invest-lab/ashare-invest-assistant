@@ -58,6 +58,9 @@ def _ordered_pair(pair: tuple[Any, Any], what: str) -> None:
 class RealtimeIntervals(_Strict):
     quote_interval_s: Annotated[int, Field(ge=5)]
     all_market_interval_s: PosInt
+    #: 盘中全市场轮连续「无应答失败」的上限，严格 ≥1 的整数。可选键：部署上单独管理、
+    #: 还没有这一键的 realtime.yaml 照常启动，取 3。出处：方案 QUOTES-FAIL-RULE-1210 第 4.3 节。
+    daily_failed_cap: Annotated[StrictInt, Field(ge=1)] = 3
     pro_tier1_interval_s: PosInt
     pro_tier2_interval_s: PosInt
     #: ``null`` = 2 × ``quote_interval_s``（见 :attr:`effective_stale_threshold_s`）
