@@ -881,13 +881,23 @@ def test_point_5_the_cap_comes_from_the_configuration(world, monkeypatch, tmp_pa
     assert round_.sent == [MORNING, CLOSE]
 
 
-def test_point_6_an_incomplete_answer_resets_the_count(world, monkeypatch, tmp_path):  # noqa: F811
+@pytest.mark.parametrize("other_licence", [False, True])
+def test_point_6_an_incomplete_answer_resets_the_count(
+        world, monkeypatch, tmp_path, other_licence, second_bulk_owner,  # noqa: F811
+):
     round_ = Round(world, monkeypatch, tmp_path,
                    ["timeout", "timeout", "incomplete", "timeout"])
     for index, error in enumerate((TimeoutError, TimeoutError, IncompleteResponseError,
                                   TimeoutError, TimeoutError, TimeoutError)):
-        with pytest.raises(error):
-            round_.tick(MORNING + index * SLOT)
+        at = MORNING + index * SLOT
+        if index == 2 and other_licence:
+            # Plan 4.3: an incomplete answer is left out for every licence, not only for the
+            # licence that received it. The other owner holds a licence of its own.
+            with pytest.raises(error):
+                round_.take(second_bulk_owner, at)
+        else:
+            with pytest.raises(error):
+                round_.tick(at)
     round_.tick(MORNING + 6 * SLOT)
     # Had the incomplete answer counted, the round would have stopped after the third send.
     assert len(round_.sent) == 6
