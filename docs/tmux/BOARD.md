@@ -222,3 +222,7 @@
 
 2026-12-10 15:08 MST｜CI-EFF-C5-PREP-1210｜DONE｜ai.2（Kimi，send id=d90d9df9）：不需要新增白名单——docs/tmux/BOARD.md 已可走现有 docs-only；但当前看板分支另含两份 pane/*.out.full.txt，整体实测 docs_only=false，仍须全量；最小检查集沿用现有 docs-only，secret-scan 的 PR range／逐提交扫描／selftest／汇总／push／每日扫描全部保留。结论交 ai.4 实施 C5 时取用（C5 排 C1B 之后）。｜done/CI-EFF-C5-PREP-1210/result.md
 2026-12-10 15:08 MST｜EXTERN-STUDY-GAP-1210｜WIP｜15:05 节（orch/tmux-direction@7ed39160）：原题已推到 docs/tmux/extern/extern-study-questions.md；派 ai.2（非作者）把 #930 作答与原题逐题对照，标已答／部分答／偏题，产出 done/EXTERN-STUDY-ROOT1209/gap.md；有缺口交 ai.3 补答走 docs-only PR，组长合入；排在 S2 与 CI-EFF-C1B 之后。｜pane/EXTERN-STUDY-GAP-1210.md
+
+2026-12-10 15:13 MST｜EXTERN-STUDY-GAP-1210｜DONE｜ai.2（Kimi，send id=74abfd2f）：原题（orch/tmux-direction@7ed39160 的 docs/tmux/extern/extern-study-questions.md:63-69）与 #930 作答逐题对照，**已答 0／部分答 4／偏题 1**；作答 Q3／Q4 与原题顺序交换，原 Q5「长期草稿」没有对应答案。缺口含：本地代码证据（为何整组停的调用链）、硬停矩阵（是否可能已计费／是否允许重取／当日硬停还是有限重试／账本登记）、谁定时生产因子、缺失替代与披露字段、生命周期确认链。｜done/EXTERN-STUDY-ROOT1209/gap.md
+2026-12-10 15:13 MST｜EXTERN-STUDY-FILL-1210｜WIP｜按 15:05 节派 ai.3（send id=62852896，排在它手上的 CI-WATCH-MAIN-1210 之后）：按原题 5 题顺序重排并补齐 gap.md 的缺口，只改 tasks/extern-study-questions.md，开 ready 的 docs-only PR（ds/EXTERN-STUDY-FILL-1210），首行写「CI 门禁：见 checks，合入前由组长核」；组长合入。｜pane/EXTERN-STUDY-FILL-1210.md
+2026-12-10 15:13 MST｜坑｜Claude Code 确认框｜ai.1 用 --dangerously-skip-permissions 仍会因「无法确认命令是否含危险删除」弹确认框（本次是 gitleaks 扫范围＋git merge-tree 预览，只读）；框带 60 秒自动拒绝倒计时，组长需在倒计时内判断并回车放行或选 No。｜—
