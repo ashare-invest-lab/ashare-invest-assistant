@@ -883,3 +883,9 @@ DAILY-REPORT-NOSOURCE-ROOT-1210 第一步：只读逐项分类（详见 BACKLOG 
 - 用户更正：没额度的是 Kimi（ai.2），不是 DeepSeek（ai.3）。ai.3（DeepSeek V4.1 Flash）恢复可派，当前空闲。
 - 组长当轮给 ai.3 派批量、机械类活（核对、计数、清单、只读探针），按 12-09 分工；深设计反证仍归 ai.1。ai.0/ai.4（Codex 周额度 2%）与 ai.2（Kimi）继续停派。
 - 回执：组员完工 tmux-bridge 直报 ai:0.5 并核送达。
+
+## 2026-12-10 08:02 MST｜Codex 席位恢复
+- 用户告知：本地组 Codex 额度已恢复，ai.0、ai.4 恢复可派。
+- 当轮派：DAILY-ADJ-S1 方案（PR #924@f3a43205）的非作者复审改交一个 Codex 席位立即开工，不再排在 ai.1 后面（重点：五段在 A 路线下逐段能否走通，须跑最小探针；内容寻址回执；撤回行与读者跳过）。另一个 Codex 席位由组长按 BACKLOG（DAILY-REPORT-NOSOURCE-ROOT-1210 的 G2 目录登记等）派方案调研。
+- 可用席位：ai.0、ai.4（Codex）、ai.1（Claude，QUOTES 实现中）、ai.3（DeepSeek，批量机械活）、ai.5（mcode 指挥）；ai.2（Kimi）停派。
+- 回执：组员完工 tmux-bridge 直报 ai:0.5 并核送达；组长对编排者所派单 DONE/BLOCKED 一行直报编排者。
