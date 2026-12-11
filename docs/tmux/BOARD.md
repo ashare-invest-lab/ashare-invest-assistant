@@ -579,3 +579,4 @@ DEPLOY-8080-BE-RETRY-ACCEPT-1210｜PASS｜同步 e6babf98 到 ebf7414f；库 005
 2026-12-11 00:34 MST｜CI-EFF-C3-IMPL-1210（PR #943@42cdb724）｜已开 PR｜ai.1（send id=b35b1969）：ready、首行固定、开后未改正文、§4.1 回放评论已发（+1033／−1，3 文件），两项扫描已绿、主 CI 48736979767 在跑；已派 ai.6 盯终态并记 6 片各自耗时（pane/CI-WATCH-943-1211.md），ai.3＋Kimi 正在双席评审。｜done/CI-EFF-C3-IMPL-1210/result.md
 2026-12-11 00:36 MST｜ai.1 会话轮换｜DONE｜旧会话自 20:31 连续跑满 4 小时，已写 handoff/ai1-1211.md（19K）并 /exit；在主库拉起 claude --dangerously-skip-permissions（glm-5.4）新会话并送达首句。｜handoff/ai1-1211.md
 2026-12-11 00:37 MST｜DAILY-ADJ-S2-C1-1210（PR #944@edf5ff00）｜已开 PR＋续备 S2-C2｜ai.4（send id=400cf393）：ready、首行固定已核；CI 交 ai.6 盯（现满 3/3 席：#939、#943、#944）；ai.7 正在深度对证，ai.0 排 8080 同步后做隔离 PG 实跑评审；ai.4 已转 S2-C2 本地预备。｜pane/CI-WATCH-944-1211.md
+2026-12-11 00:39 MST｜ai.1 新会话就位｜DONE｜ai.1（send id=88c2b23e）：已读 ROLES v2.2／DIRECTION 近三节／ai1-1211.md／错题摘要；待命接应 #943 双席评审结论及后续单。
