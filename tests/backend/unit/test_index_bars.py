@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import os
 import runpy
 import uuid
 from collections.abc import Iterator
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import psycopg
 import pytest
@@ -18,6 +21,7 @@ from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 from app.aggregates.models import MarketClock
+from app.api.v1.securities import security_bars
 from app.config import Settings
 from app.config_files import IngestConfig
 from app.db.migration_check import MigrationLineageError
@@ -32,13 +36,16 @@ from app.db.tables.ops import ingest_request_log
 from app.ingest import egress, index_bars
 from app.ingest.core import IngestCore
 from app.ingest.index_bars import IndexCollector, IndexWindow, _directory, plan_window
+from app.marketdata import owned_daily_read
+from app.marketdata.bars_read import BarsQuery, BarsResponse, empty_bars
 from app.marketdata.daily_bars import (
     DailyBar,
     DailyBarsResult,
     upsert_daily_bars,
     upsert_index_daily_bars,
 )
-from app.marketdata.index_bars import DATASET, ENDPOINT, ENDPOINT_KEY, final_at
+from app.marketdata.index_bars import DATASET, ENDPOINT, ENDPOINT_KEY, SOURCE, final_at
+from app.marketdata.owned_daily_read import OwnedDailyBarsReader
 from app.schemas.enums import MarketSession
 from psycopg import sql
 from sqlalchemy import (
@@ -52,6 +59,8 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.engine import make_url
+from starlette.datastructures import QueryParams
+from starlette.requests import Request
 
 from tests.backend.unit.test_gbe_gap_582_market_overview_pg import (
     read_three_entries,
@@ -105,6 +114,192 @@ def seed(conn: Connection) -> None:
         {"date": day, "is_open": day in DAYS}
         for day in (DAYS[0] + dt.timedelta(days=n) for n in range((DAY - DAYS[0]).days + 1))
     ])
+
+
+@pytest.fixture
+def index_reader(db, monkeypatch) -> tuple[Engine, OwnedDailyBarsReader, uuid.UUID, uuid.UUID]:
+    engine, _ = db
+    with engine.begin() as conn:
+        seed(conn)
+        seed_security(conn, STOCK, kind="stock")
+        owner, licence = seed_owner(conn)
+    monkeypatch.setattr(owned_daily_read, "_now", lambda: STAMP)
+    return engine, OwnedDailyBarsReader(engine), owner, licence
+
+
+def _put_cache_bar(conn: Connection, code: str, day: dt.date, **fields: object) -> None:
+    # Only the disposable PostgreSQL fixture receives these synthetic prices.
+    values = {
+        "code": code, "trade_date": day, "adj_type": "none", "source": SOURCE,
+        "fetched_at": final_at(day), "is_suspended": False,
+        "open": Decimal("10"), "high": Decimal("12"),
+        "low": Decimal("9"), "close": Decimal("11"),
+    }
+    conn.execute(insert(daily_bars).values(**(values | fields)))
+
+
+def _bars_query(raw: str = "freq=d&adjust=none") -> BarsQuery:
+    return BarsQuery.parse(QueryParams(raw))
+
+
+def _nullable_model_payload(code: str) -> dict[str, Any]:
+    day = DAY.isoformat()
+    return empty_bars(code, "合成名称", _bars_query()) | {
+        "data_status": "partial",
+        "data_as_of": STAMP.isoformat(),
+        "items": [{
+            "t": day, "open": "10", "high": "12", "low": "9", "close": "11",
+            "pre_close": None, "volume": None, "amount": None, "avg_price": None,
+            "is_final": True,
+        }],
+        "gaps": [
+            {"key": f"bars.{day}.{field}", "reason": "no_source", "message": f"{field}未核"}
+            for field in ("volume", "amount")
+        ],
+    }
+
+
+def test_owned_index_qfq_fallback_and_paginated_final_raw_bars(index_reader, monkeypatch):
+    engine, reader, owner, licence = index_reader
+    with engine.begin() as conn:
+        _put_cache_bar(conn, INDEX, DAYS[-3], source_licence_id=licence, volume=0)
+        for day in DAYS[-2:]:
+            _put_cache_bar(conn, INDEX, day, source_licence_id=licence)
+
+    def unexpected_s2(*args, **kwargs):
+        pytest.fail("an index entered the stock adjustment chain")
+
+    monkeypatch.setattr(owned_daily_read, "_read_owned_daily_qfq", unexpected_s2)
+    qfq = reader.read(owner, INDEX, _bars_query("freq=d&adjust=qfq"))
+    assert qfq["adjust"] == "qfq" and qfq["adjust_as_of"] is None
+    assert qfq["items"] == [] and qfq["data_status"] == "unavailable"
+    assert qfq["gaps"] == [
+        {"key": "bars", "reason": "no_source", "message": "前复权不可用：adjust_held"}
+    ]
+
+    raw = reader.read(owner, INDEX, _bars_query("freq=d&adjust=none&limit=2"))
+    assert [row["t"] for row in raw["items"]] == [str(day) for day in DAYS[-2:]]
+    assert raw["adjust"] == "none" and raw["adjust_as_of"] is None
+    assert raw["data_status"] == "partial" and raw["next_before"] == str(DAYS[-2])
+    assert raw["items"][-1] == {
+        "t": str(DAY), "open": "10.0000", "high": "12.0000", "low": "9.0000",
+        "close": "11.0000", "pre_close": None, "volume": None, "amount": None,
+        "avg_price": None, "is_final": True,
+    }
+    assert raw["gaps"] == [
+        {"key": f"bars.{day}.{field}", "reason": "no_source", "message": f"{field}未核"}
+        for day in DAYS[-2:] for field in ("volume", "amount")
+    ]
+    assert BarsResponse.model_validate(raw) == BarsResponse.model_validate(
+        dict(raw), context={"is_index": True},
+    )
+    with pytest.raises(ValueError):
+        BarsResponse.model_validate(dict(raw))
+
+    request = Request({"type": "http", "query_string": b"freq=d&adjust=none&limit=2"})
+    response = security_bars(INDEX, request, SimpleNamespace(user_id=owner), reader, None)
+    assert response.status_code == 200 and json.loads(response.body) == raw
+
+    older = reader.read(
+        owner, INDEX, _bars_query(f"freq=d&before={raw['next_before']}&adjust=none&limit=2"),
+    )
+    assert [row["t"] for row in older["items"]] == [str(DAYS[-3])]
+    assert older["next_before"] is None
+    assert older["items"][0]["volume"] == "0.0000" and older["items"][0]["amount"] is None
+    assert [gap["key"] for gap in older["gaps"]] == [f"bars.{DAYS[-3]}.amount"]
+    BarsResponse.model_validate(older)
+
+
+def test_stock_model_rejects_nullable_fields_even_with_matching_gaps():
+    with pytest.raises(ValueError):
+        BarsResponse.model_validate(_nullable_model_payload(STOCK))
+
+
+@pytest.mark.parametrize("bad_disclosure", ["missing", "reason", "unknown-reason", "day", "status"])
+def test_index_model_rejects_mismatched_disclosures(bad_disclosure):
+    payload = _nullable_model_payload(INDEX)
+    if bad_disclosure == "missing":
+        payload["gaps"].pop()
+    elif bad_disclosure == "reason":
+        payload["gaps"][0]["reason"] = "suspended"
+    elif bad_disclosure == "unknown-reason":
+        payload["gaps"][0]["reason"] = "invented_reason"
+    elif bad_disclosure == "day":
+        payload["gaps"][0]["key"] = f"bars.{DAYS[-2]}.volume"
+    else:
+        payload["data_status"] = "fresh"
+    with pytest.raises(ValueError):
+        BarsResponse.model_validate(payload, context={"is_index": True})
+
+
+@pytest.mark.parametrize(
+    ("field", "value"), [("open", None), ("high", Decimal(0)), ("low", Decimal(-1))],
+)
+def test_owned_index_refuses_incomplete_or_nonpositive_prices(index_reader, field, value):
+    engine, reader, owner, licence = index_reader
+    with engine.begin() as conn:
+        _put_cache_bar(conn, INDEX, DAY, source_licence_id=licence, **{field: value})
+    result = reader.read(owner, INDEX, _bars_query())
+    assert result["items"] == [] and result["data_status"] == "unavailable"
+    assert result["gaps"] == [
+        {"key": f"bars.{DAY}", "reason": "no_source", "message": "日线缓存字段不完整"}
+    ]
+
+
+def test_owned_stock_rejects_index_source_and_missing_volume_amount(index_reader):
+    engine, reader, owner, licence = index_reader
+    with engine.begin() as conn:
+        _put_cache_bar(conn, STOCK, DAYS[-2], source_licence_id=licence, volume=100, amount=200)
+        _put_cache_bar(conn, STOCK, DAY, source_licence_id=licence, source="mairui")
+    result = reader.read(owner, STOCK, _bars_query())
+    assert result["items"] == []
+    assert [(gap["key"], gap["reason"]) for gap in result["gaps"]] == [
+        (f"bars.{DAY}", "no_source"),
+    ]
+
+
+def test_owned_index_rejects_stock_fake_and_tdx_sources(index_reader):
+    engine, reader, owner, licence = index_reader
+    with engine.begin() as conn:
+        for day, source in zip(DAYS[-3:], ("mairui", "fake", "tdx_local"), strict=True):
+            _put_cache_bar(conn, INDEX, day, source_licence_id=licence, source=source)
+    result = reader.read(owner, INDEX, _bars_query())
+    assert result["items"] == [] and result["data_status"] == "unavailable"
+
+
+def test_owned_index_filters_foreign_unbound_nonfinal_and_future_rows(index_reader):
+    engine, reader, owner, licence = index_reader
+    visible, foreign, unbound, intraday, future_fetch = DAYS[-5:]
+    with engine.begin() as conn:
+        _, other_licence = seed_owner(conn)
+        _put_cache_bar(conn, INDEX, visible, source_licence_id=licence)
+        _put_cache_bar(conn, INDEX, foreign, source_licence_id=other_licence)
+        _put_cache_bar(conn, INDEX, unbound, source_licence_id=None)
+        _put_cache_bar(
+            conn, INDEX, intraday, source_licence_id=licence,
+            fetched_at=final_at(intraday) - dt.timedelta(seconds=1),
+        )
+        _put_cache_bar(
+            conn, INDEX, future_fetch, source_licence_id=licence,
+            fetched_at=STAMP + dt.timedelta(seconds=1),
+        )
+        _put_cache_bar(conn, INDEX, DAY + dt.timedelta(days=1), source_licence_id=licence)
+    result = reader.read(owner, INDEX, _bars_query("freq=d&adjust=none&limit=1"))
+    assert [row["t"] for row in result["items"]] == [str(visible)]
+    assert result["next_before"] is None
+    no_licence = reader.read(uuid.uuid4(), INDEX, _bars_query())
+    assert no_licence["items"] == []
+    assert no_licence["gaps"][0]["reason"] == "data_licence_unavailable"
+
+
+@pytest.mark.parametrize("query", ["freq=w&adjust=none", "freq=d&adjust=hfq"])
+def test_owned_index_leaves_unsupported_modes_empty(index_reader, query):
+    engine, reader, owner, licence = index_reader
+    with engine.begin() as conn:
+        _put_cache_bar(conn, INDEX, DAY, source_licence_id=licence)
+    result = reader.read(owner, INDEX, _bars_query(query))
+    assert result["items"] == [] and result["adjust_as_of"] is None
+    assert result["data_status"] == "unavailable"
 
 
 def bar(code: str, price: Decimal, day: dt.date = DAY) -> DailyBar:

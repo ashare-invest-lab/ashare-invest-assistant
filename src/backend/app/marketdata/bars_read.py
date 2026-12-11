@@ -8,11 +8,20 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Annotated, Any, Protocol
 
 from fastapi import Depends
-from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    ModelWrapValidatorHandler,
+    StringConstraints,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from sqlalchemy import Engine, select
 from starlette.datastructures import QueryParams
 
@@ -58,6 +67,10 @@ class BarsGap(BaseModel):
             return GapReason.NO_SOURCE
 
 
+class IndexBarsPayload(dict[str, Any]):
+    """Trusted index-reader output with the same public fields as a plain mapping."""
+
+
 class BarsResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -73,17 +86,45 @@ class BarsResponse(BaseModel):
     data_as_of: str | None
     gaps: list[BarsGap]
 
-    @model_validator(mode="after")
-    def require_daily_volume_and_amount(self) -> BarsResponse:
-        if (
-            self.freq != BarFreq.M1
-            and not self.security_code.endswith(".BJ")
-            and any(item.volume is None or item.amount is None for item in self.items)
-        ):
-            raise ValueError(
-                "volume and amount are nullable only for 1m bars or BJ price-only rows"
-            )
-        return self
+    @model_validator(mode="wrap")
+    @classmethod
+    def require_daily_volume_and_amount(
+        cls, data: object, handler: ModelWrapValidatorHandler[BarsResponse], info: ValidationInfo,
+    ) -> BarsResponse:
+        if isinstance(data, IndexBarsPayload):
+            is_index = True
+            data = dict(data)
+        else:
+            context = info.context
+            is_index = isinstance(context, dict) and context.get("is_index") is True
+        result = handler(data)
+        if result.freq == BarFreq.M1 or (not is_index and result.security_code.endswith(".BJ")):
+            return result
+        missing = {
+            f"bars.{item.t}.{field}"
+            for item in result.items
+            for field in ("volume", "amount")
+            if getattr(item, field) is None
+        }
+        if not missing:
+            return result
+        if is_index and result.data_status is DataStatus.PARTIAL:
+            # BarsGap normalizes unknown reasons for older readers. A nullable index
+            # field requires a disclosure explicitly supplied as no_source.
+            declared = set()
+            raw_gaps = data["gaps"] if isinstance(data, Mapping) else result.gaps
+            for gap in raw_gaps:
+                if isinstance(gap, BarsGap) and gap.reason is GapReason.NO_SOURCE:
+                    declared.add(gap.key)
+                elif isinstance(gap, Mapping) and gap.get("reason") == GapReason.NO_SOURCE:
+                    declared.add(gap["key"])
+            if missing <= declared:
+                return result
+        raise ValueError(
+            "volume and amount are nullable only for 1m bars, BJ price-only rows, "
+            "or a partial index response with matching no_source gaps"
+        )
+
 
 def _day(value: str, field: str) -> dt.date:
     try:
