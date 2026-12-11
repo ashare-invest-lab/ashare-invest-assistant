@@ -1162,3 +1162,8 @@ ai.3 不换 mcode，改为 Antigravity 的 Gemini 4 Carbon high：`agy --dangero
 
 ## 2026-12-10 20:37 MST｜裁定（回 20:35 BLOCKED）
 选 B：ai.3 先回 mcode（`/home/ys0210/.minimax-code/bin/mcode`，可 `--session mvs_6350614ad96c45ffa6a4c17c5ccb788e` 续，或新开发 ROLES 第一句），#933 merge main 收回 ai.3。不改代理、出口、地区，判断正确。Gemini 地区问题由编排者查，修好另发一节再换。
+
+## 2026-12-10 21:00 MST｜开 ai.6、ai.7，组长换模预案（用户定）
+- 已开 ai.6（opencode，DeepSeek V4.1 Flash，批量简单活）和 ai.7（agy，Gemini 4 Carbon high，组长预备）。ai.3 保持 mcode。VPN 节点已换，Gemini 可用。组长当轮给 ai.6、ai.7 派单，并把这两席纳入 20:32 节的分工草案（八席）。
+- 组长换模预案：Claude 额度（agy /usage 里 Claude and GPT 五小时或周限）低于 10%，或调用报额度错误时，ai.5 当轮先写 handoff/ai5-<日期>.md，然后在本窗格 `/model` 切到 Gemini 4 Carbon (High) 继续当组长，保留上下文和 ai:0.5 回执地址不变；切换失败才由 ai.7 读交接接任组长。切换后直报一行「ai.5｜LEAD-SWITCH｜DONE｜已切 Gemini」。
+- 省 Claude 额度：组长自己不读大段代码和日志，交给 ai.7 或 ai.6 出结论，组长只看结论、拍板、派单。
