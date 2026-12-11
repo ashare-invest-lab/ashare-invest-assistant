@@ -35,11 +35,29 @@ sha=$(printf '%s\n' "$pr" | jq -esr --argjson n "$1" '
   then .headRefOid else error("invalid PR") end
 ' 2>/dev/null) || error '内部错误：PR 数据无效'
 
+# Read the PR's Issue Events independently of Actions, even when the head never moved.
+read_base_changes() {
+  gh api --paginate --slurp "repos/$R/issues/$1/events?per_page=100" 2>/dev/null |
+  jq -ecs '
+    def positive: type == "number" and . > 0 and floor == .;
+    if length == 1 and (.[0] | type == "array" and length > 0 and all(.[]; type == "array"))
+    then .[0] | add else error("invalid issue event pages") end |
+    if all(.[]; type == "object" and (.event | type == "string" and length > 0))
+    then map(select(.event == "base_ref_changed" or .event == "automatic_base_change_succeeded"))
+    else error("invalid issue event") end |
+    if all(.[]; .id | positive) and length == (map(.id) | unique | length)
+    then map({id, at:(.created_at | fromdateiso8601)})
+    else error("invalid base change identity") end |
+    {count:length, latest:max_by([.at,.id])}
+  ' 2>/dev/null
+}
+base_changes=$(read_base_changes "$1") || deny '未批准：无法确认 PR 换基事件'
+
 # 当前头的首次工作流时间不足以证明 CI。按路径核必要运行和关联，
 # 使用本次尝试的开始时间识别重新运行，禁止旧绿覆盖新取消/失败。
 required() {
   gh api "repos/$R/actions/runs?head_sha=$sha&per_page=100" 2>/dev/null |
-  jq -ecs --arg repo "$R" --arg head "$sha" --argjson n "$1" '
+  jq -ecs --arg repo "$R" --arg head "$sha" --argjson n "$1" --argjson changes "$base_changes" '
     def positive: type == "number" and . > 0 and floor == .;
     def stamp: fromdateiso8601;
     def started: (if .run_attempt > 1 then .run_started_at else .created_at end) | stamp;
@@ -56,12 +74,15 @@ required() {
       and (.created_at | stamp) <= (.run_started_at | stamp)
       and (.run_started_at | stamp) <= (.updated_at | stamp);
     def main: .pull_requests[0].base.ref == "main";
-    def choose($file; $boundary):
+    def choose($file; $other_runs):
       map(select(main and .path == (".github/workflows/" + $file))) |
       max_by([started,.id]) as $r |
-      if $r.conclusion == "success" and ($boundary == null or
-           (($r.created_at | stamp) > $boundary.created and ($r.created_at | stamp) >= $boundary.updated
-            and ($r.run_started_at | stamp) > $boundary.updated))
+      if $r.conclusion == "success"
+         and ($changes.latest == null or ($r.created_at | stamp) > $changes.latest.at)
+         and ($other_runs == null or
+           (($r.created_at | stamp) > $other_runs.created
+            and ($r.created_at | stamp) >= $other_runs.updated
+            and ($r.run_started_at | stamp) > $other_runs.updated))
          and all(.[]; .conclusion == "success" or
          ((started < ($r | started)) and (.updated_at | stamp) <= ($r.updated_at | stamp)))
       then {id:$r.id, attempt:$r.run_attempt, created:($r.created_at | stamp),
@@ -80,9 +101,10 @@ required() {
     if all(.[]; valid) then . else error("incomplete workflow") end |
     (map(select(main | not)) | if length == 0 then null else
        {created:([.[].created_at | stamp] | max), updated:([.[].updated_at | stamp] | max)}
-     end) as $boundary |
-    {arrival:$arrival, moved_after:$boundary,
-     ci:choose("ci.yml"; $boundary), scan:choose("secret-scan.yml"; $boundary)}
+     end) as $other_runs |
+    if $other_runs != null and $changes.latest == null then error("unproved base change") else
+      {arrival:$arrival, ci:choose("ci.yml"; $other_runs), scan:choose("secret-scan.yml"; $other_runs)}
+    end
   ' 2>/dev/null
 }
 evidence=$(required "$1") || deny '未批准：当前 PR 主 CI 或增量扫描不完整或未通过'
@@ -176,4 +198,6 @@ esac
 check_jobs ci && check_jobs scan || deny '未批准：无法确认当前尝试的必要任务'
 again=$(required "$1") && [ "$again" = "$evidence" ] || deny '未批准：工作流状态变化或无法复核'
 current=$(read_pr "$1") && [ "$current" = "$pr" ] || deny '未批准：PR 状态变化或无法复核'
+current_base_changes=$(read_base_changes "$1") && [ "$current_base_changes" = "$base_changes" ] ||
+  deny '未批准：PR 换基事件变化或无法复核'
 printf '%s\n' "$sha"

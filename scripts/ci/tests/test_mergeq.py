@@ -865,6 +865,11 @@ def test_stall_failure_and_inode_warning(tmp_path: Path) -> None:
     "old_scan", "scan_before_move", "move_unlinked", "old_still_running", "ambiguous_move",
     "ci_partial_steps", "ci_failed_job", "ci_unfinished_job", "ci_missing_core",
     "ci_wrong_head", "ci_wrong_attempt", "scan_partial_steps",
+    "base_edit_same_head", "base_edit_round_trip_without_runs",
+    "base_edit_back_missing_new_ci", "base_edit_back_missing_new_scan",
+    "base_edit_fresh_pair", "base_edit_old_retry", "base_edit_same_second",
+    "base_edit_automatic_latest", "base_edit_base_events_changed", "base_edit_base_events_unavailable",
+    "base_edit_base_events_bad_timestamp", "base_edit_base_events_duplicate", "moved_without_base_events",
 ])
 def test_merge_approval_requires_current_pr_workflows(tmp_path: Path, case: str) -> None:
     require_tools()
@@ -874,6 +879,13 @@ def test_merge_approval_requires_current_pr_workflows(tmp_path: Path, case: str)
 
     def stamp(n):
         return f"2026-01-01T00:00:{n:02d}Z"
+
+    def base_change(seq, second, event="base_ref_changed"):
+        return {"id": seq, "event": event, "created_at": stamp(second)}
+
+    base_events = [[]]
+    away_change = base_change(401, 0)
+    back_change = base_change(402, 2)
 
     def workflow(n, file):
         return {"id": n, "event": "pull_request", "path": ".github/workflows/" + file,
@@ -904,7 +916,7 @@ def test_merge_approval_requires_current_pr_workflows(tmp_path: Path, case: str)
         link["number"] = 13
     if case == "unlinked":
         ci["pull_requests"] = []
-    if case == "different_base":
+    if case in {"different_base", "base_edit_same_head"}:
         pr["baseRefName"] = "other"
     if case == "fork":
         pr["isCrossRepository"] = True
@@ -932,6 +944,28 @@ def test_merge_approval_requires_current_pr_workflows(tmp_path: Path, case: str)
             other.update(status="queued", conclusion=None)
         if case == "new_failure":
             other["conclusion"] = "failure"
+
+    if case in {"base_edit_back_missing_new_ci", "base_edit_back_missing_new_scan",
+                "base_edit_fresh_pair", "base_edit_old_retry", "base_edit_same_second"}:
+        # The latest retarget is on the second page and Actions saw no intermediate base.
+        base_events = [[away_change], [back_change]]
+        if case in {"base_edit_back_missing_new_scan", "base_edit_fresh_pair",
+                    "base_edit_old_retry", "base_edit_same_second"}:
+            ci.update(created_at=stamp(3), run_started_at=stamp(3))
+        if case in {"base_edit_back_missing_new_ci", "base_edit_fresh_pair"}:
+            scan.update(created_at=stamp(3), run_started_at=stamp(3))
+        if case == "base_edit_old_retry":
+            scan.update(run_attempt=2, run_started_at=stamp(3))
+        if case == "base_edit_same_second":
+            scan.update(created_at=stamp(2), run_started_at=stamp(3))
+    if case == "base_edit_automatic_latest":
+        base_events = [[away_change, base_change(402, 2, "automatic_base_change_succeeded")]]
+    if case == "base_edit_base_events_changed":
+        base_events = [[away_change]]
+    if case == "base_edit_base_events_bad_timestamp":
+        base_events = [[dict(back_change, created_at=None)]]
+    if case == "base_edit_base_events_duplicate":
+        base_events = [[away_change], [away_change]]
 
     def jobs(r, label):
         return {"total_count": 1, "jobs": [{
@@ -996,7 +1030,10 @@ def test_merge_approval_requires_current_pr_workflows(tmp_path: Path, case: str)
         checks[0]["started_at"] = stamp(6)
     if case == "future_sign":
         comment["createdAt"] = "2099-01-01T00:00:00Z"
-    if case in {"moved", "old_scan", "scan_before_move", "move_unlinked", "old_still_running", "ambiguous_move"}:
+    if case in {"moved", "old_scan", "scan_before_move", "move_unlinked", "old_still_running",
+                "ambiguous_move", "moved_without_base_events"}:
+        if case != "moved_without_base_events":
+            base_events = [[base_change(401, 1)]]
         old_link = dict(link, base={"repo": repo, "ref": "old-base"})
         other = dict(ci, id=105, pull_requests=[old_link], created_at=stamp(0),
                      run_started_at=stamp(0), updated_at=stamp(2))
@@ -1015,13 +1052,23 @@ def test_merge_approval_requires_current_pr_workflows(tmp_path: Path, case: str)
             other.update(status="in_progress", conclusion=None)
     ci_jobs = {"total_count": len(checks), "jobs": checks}
     index = {"workflow_runs": runs, "total_count": len(runs) + (case == "short_index")}
-    for name, data in {"pr": pr, "index": index, "101": ci_jobs, "102": range_jobs}.items():
+    fixtures = {"pr": pr, "index": index, "101": ci_jobs, "102": range_jobs, "base_events": base_events,
+                "base_events-next": [[away_change, base_change(402, 0)]]}
+    for name, data in fixtures.items():
         (tmp_path / name).write_text(json.dumps(data))
     gh = tmp_path / "gh"
     gh.write_text('''#!/bin/bash
 cd "$FIXTURE" || exit 1
 case "$*" in
   "pr view 12 -R test/example --json "*) cat pr ;;
+  "api --paginate --slurp repos/test/example/issues/12/events?per_page=100")
+      if test -f checked-base_events && test "$CASE" = base_edit_base_events_changed; then
+          cat base_events-next
+      else
+          touch checked-base_events
+          cat base_events
+          if test "$CASE" = base_edit_base_events_unavailable; then exit 1; fi
+      fi ;;
   "api repos/test/example/actions/runs?head_sha=$HEAD&per_page=100")
       if test -f checked && test "$CASE" = changed_during_check; then exit 1; fi
       touch checked; cat index ;;
@@ -1034,8 +1081,21 @@ esac
     env = {**os.environ, "R": "test/example", "MERGEQ_APPROVERS": author["login"],
            "HEAD": HEAD_12, "CASE": case, "FIXTURE": str(tmp_path),
            "PATH": str(tmp_path) + ":" + os.environ["PATH"]}
-    result = run(["bash", str(MERGE_APPROVED), "12"], env)
-    if case in {"valid", "old_cancelled", "later_retry", "docs", "moved", "ci_partial_steps"}:
+    command = ["bash", str(MERGE_APPROVED), "12"]
+    if case == "base_edit_round_trip_without_runs":
+        before = run(command, env)
+        assert before.returncode == 0 and before.stdout.strip() == HEAD_12, before.stderr
+        (tmp_path / "pr").write_text(json.dumps({**pr, "baseRefName": "other"}))
+        (tmp_path / "base_events").write_text(json.dumps([[away_change]]))
+        away = run(command, env)
+        assert away.returncode != 0 and not away.stdout
+        (tmp_path / "pr").write_text(json.dumps(pr))
+        (tmp_path / "base_events").write_text(json.dumps([[away_change, back_change]]))
+    result = run(command, env)
+    if case in {"valid", "old_cancelled", "later_retry", "docs", "moved", "ci_partial_steps",
+                "base_edit_fresh_pair"}:
         assert result.returncode == 0 and result.stdout.strip() == HEAD_12, result.stderr
     else:
-        assert result.returncode != 0 and not result.stdout
+        assert result.returncode != 0 and not result.stdout, result
+        if case == "base_edit_base_events_changed":
+            assert "换基事件变化" in result.stderr
