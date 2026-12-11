@@ -534,3 +534,4 @@ DEPLOY-8080-BE-RETRY-ACCEPT-1210｜PASS｜同步 e6babf98 到 ebf7414f；库 005
 2026-12-10 22:41 MST｜ai.4 会话轮换｜DONE｜旧会话连续跑超 4 小时，已写 handoff/ai4-1210.md（7.4K）并 /exit；在主库重起 codex --dangerously-bypass-approvals-and-sandbox，已发 ROLES v2.2 新会话第一句，待回执就位后接 S2-C1 实现。｜handoff/ai4-1210.md
 2026-12-10 22:42 MST｜ai.4 重启路径备忘｜坑与规矩｜nvm 下全局 codex 包装器缺 @openai/codex-linux-x64 会抛错退出，现役二进制在 ~/.codex/packages/app-server-daemon/releases/0.177.0-x86_64-unknown-linux-musl/bin/codex（v0.177.0）；已用该路径带 --dangerously-bypass-approvals-and-sandbox --add-dir /mnt/f/workspace/team 拉起 ai.4 并送达新会话第一句。
 2026-12-10 22:43 MST｜CI-EFF-C3 五题裁定（orch/tmux-direction@6fdd2109，22:45 节）｜已读并转派｜选最小收口 ①B ②A ③C ④B ⑤A，结单条件「换表＋脚本合入、换表后 main 连续 5 轮 P90≤32m」（仍 >32m 再单开拆大文件单）；已派 ai.1 本地改定 C3-PLAN.md（先不推，等席推送）。｜pane/CI-EFF-C3-PLAN-REVISE-1210.md
+2026-12-10 22:44 MST｜ai.4 新会话就位｜DONE｜ai.4（send id=2852699a，tmux-bridge 直发已验）：已读 ROLES v2.2／DIRECTION 近三节／ai4-1210.md／错题摘要；待 ai.7 麦蕊双证源 C1–C3 补篇反证通过后接 S2-C1 主力实现。
