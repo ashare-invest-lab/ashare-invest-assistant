@@ -61,3 +61,39 @@ export function dimensionGap(key: string, message: string, dimension?: string) {
   }
   return { field, detail, adjustment: issue.startsWith('adjust_') };
 }
+
+const PLANNED_UNVERIFIED_PRODUCER = new Set([
+  'capital:f.main_net_20d',
+  'sector_market:f.ind_rs20',
+  'sector_market:f.sw_l1',
+  'news:f.ann_risk_count_10d',
+]);
+
+// 3B / 3D keys without a live producer yet. Any PR wiring a live producer for one
+// of these keys must remove it here (or emit a runtime issue code) in the same PR.
+const PLANNED_NO_PRODUCER = new Set([
+  'sector_market:f.market_regime',
+  'fundamental:f.pe_ttm_pit',
+  'fundamental:f.pb_pit',
+  'fundamental:f.roe_ttm_pit',
+  'fundamental:f.debt_ratio_pit',
+  'fundamental:f.ocf_to_np_ttm_pit',
+]);
+
+export function isPlannedFeatureGap(
+  dimension: string,
+  fieldKey: string,
+  reason: string,
+  message: string,
+): boolean {
+  if (reason !== 'no_source' || dimension.includes(':')) return false;
+  const issue = message.replace(/^六维事实缺口：/, '');
+  const pair = `${dimension}:${fieldKey}`;
+  if (issue === 'unit_identity_or_frozen_producer_unverified') {
+    return PLANNED_UNVERIFIED_PRODUCER.has(pair);
+  }
+  if (issue === 'source_unavailable') {
+    return PLANNED_NO_PRODUCER.has(pair);
+  }
+  return false;
+}
