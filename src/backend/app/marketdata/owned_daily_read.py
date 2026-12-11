@@ -8,14 +8,15 @@ from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import Connection, Engine, func, select
+from sqlalchemy import Connection, Engine, func, select, text
 
 from app.config import get_settings
 from app.config_files import MarketRulesConfig
 from app.db.tables.horizon import horizon_input_versions
 from app.db.tables.licences import user_data_licences
-from app.db.tables.market import daily_bars, trading_calendar
-from app.marketdata.bars_read import BarsQuery, PlaceholderBarsReader
+from app.db.tables.market import daily_bars, securities, trading_calendar
+from app.marketdata import index_bars
+from app.marketdata.bars_read import BarsQuery, IndexBarsPayload, PlaceholderBarsReader
 from app.marketdata.daily_snapshot import FINAL_AFTER, active_licence_id, report_bar_cutoff
 from app.marketdata.owned_minute_read import read_owned_minutes
 from app.reports import adjustment_gaps
@@ -302,6 +303,19 @@ def _read_owned_daily_qfq(
     return content
 
 
+def _is_index(conn: Connection, code: str) -> bool:
+    # Older deployments and the minimal owned-read schema may lack securities.type.
+    has_type = conn.scalar(text(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.columns "
+        "WHERE table_schema = 'market' AND table_name = 'securities' AND column_name = 'type')"
+    ))
+    if has_type is not True:
+        return False
+    return conn.scalar(
+        select(securities.c.type == "index").where(securities.c.code == code)
+    ) is True
+
+
 class OwnedDailyBarsReader(PlaceholderBarsReader):
     def __init__(self, engine: Engine, *, market_rules: MarketRulesConfig | None = None) -> None:
         super().__init__(engine)
@@ -334,16 +348,24 @@ class OwnedDailyBarsReader(PlaceholderBarsReader):
             if minute:
                 rules = self.market_rules or get_settings().business.market_rules
                 return read_owned_minutes(conn, code, lid, query, now, rules, content)
+            is_index = _is_index(conn, code)
             if qfq:
+                if is_index:
+                    return _qfq_fallback(content, "adjust_held")
                 return _read_owned_daily_qfq(conn, owner, lid, code, query, now, content)
             stmt = select(daily_bars).where(
                 daily_bars.c.code == code,
                 daily_bars.c.adj_type == "none",
-                daily_bars.c.source == "mairui",
+                daily_bars.c.source == (index_bars.SOURCE if is_index else "mairui"),
                 daily_bars.c.source_licence_id == lid,
                 daily_bars.c.fetched_at <= now,
                 daily_bars.c.trade_date <= now.astimezone(BEIJING).date(),
             )
+            if is_index:
+                index_final = (daily_bars.c.trade_date + index_bars.FINAL_AFTER).self_group()
+                stmt = stmt.where(
+                    daily_bars.c.fetched_at >= index_final.op("AT TIME ZONE")(BEIJING.key)
+                )
             if query.start is not None:
                 stmt = stmt.where(daily_bars.c.trade_date >= query.start)
             if query.end is not None:
@@ -372,28 +394,16 @@ class OwnedDailyBarsReader(PlaceholderBarsReader):
                     }
                 )
                 continue
-            missing_volume = row.volume is None
-            missing_amount = row.amount is None
-            price_only_bj = (
-                row.code.endswith(".BJ")
-                and all(
-                    getattr(row, field) is not None
-                    for field in ("open", "high", "low", "close")
-                )
-                and (missing_volume or missing_amount)
+            prices = (row.open, row.high, row.low, row.close)
+            complete_prices = all(
+                price is not None and (not is_index or (price.is_finite() and price > 0))
+                for price in prices
             )
-            if price_only_bj:
-                for field, missing in (("volume", missing_volume), ("amount", missing_amount)):
-                    if missing:
-                        gaps.append({
-                            "key": f"bars.{day}.{field}",
-                            "reason": GapReason.NO_SOURCE.value,
-                            "message": f"{field}未核",
-                        })
-            elif any(
-                getattr(row, field) is None
-                for field in ("open", "high", "low", "close", "volume", "amount")
-            ):
+            missing_fields = [
+                field for field in ("volume", "amount") if getattr(row, field) is None
+            ]
+            price_only_allowed = is_index or row.code.endswith(".BJ")
+            if not complete_prices or (missing_fields and not price_only_allowed):
                 gaps.append(
                     {
                         "key": "bars." + day,
@@ -402,6 +412,12 @@ class OwnedDailyBarsReader(PlaceholderBarsReader):
                     }
                 )
                 continue
+            for field in missing_fields:
+                gaps.append({
+                    "key": f"bars.{day}.{field}",
+                    "reason": GapReason.NO_SOURCE.value,
+                    "message": f"{field}未核",
+                })
             stamp = row.fetched_at
             if stamp.tzinfo is None:
                 raise ValueError("daily bar fetched_at must include timezone")
@@ -414,7 +430,9 @@ class OwnedDailyBarsReader(PlaceholderBarsReader):
                     },
                     "pre_close": None if row.pre_close is None else format(row.pre_close, "f"),
                     "avg_price": None,
-                    "is_final": stamp >= dt.datetime.combine(row.trade_date, FINAL_AFTER, BEIJING),
+                    "is_final": is_index or stamp >= dt.datetime.combine(
+                        row.trade_date, FINAL_AFTER, BEIJING,
+                    ),
                 }
             )
             returned_stamps.append(stamp)
@@ -428,4 +446,4 @@ class OwnedDailyBarsReader(PlaceholderBarsReader):
             data_as_of=min(returned_stamps).astimezone(BEIJING).isoformat(),
             data_status="partial" if gaps else ("fresh" if expected == latest else "stale"),
         )
-        return content
+        return IndexBarsPayload(content) if is_index else content
