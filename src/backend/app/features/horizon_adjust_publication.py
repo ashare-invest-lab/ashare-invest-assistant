@@ -270,6 +270,23 @@ def read_selection(
     return []
 
 
+def terminal_batch_clause(owner: UUID, anchor: date, cutoff: datetime) -> ColumnElement[bool]:
+    return and_(
+        runs.kind == "daily_batch",
+        runs.step == BATCH_STEP,
+        runs.run_date == anchor,
+        runs.stats["user_id"].astext == str(owner),
+        runs.status.in_(("ok", "partial", "failed")),
+        runs.finished_at <= cutoff,
+    )
+
+
+def terminal_batch_order() -> tuple[
+    ColumnElement[datetime], ColumnElement[datetime], ColumnElement[UUID],
+]:
+    return runs.finished_at.desc(), runs.started_at.desc(), runs.id.desc()
+
+
 def report_selection(
     conn: Connection,
     owner: UUID,
@@ -283,15 +300,8 @@ def report_selection(
     """Select PIT heads and the batch receipt in one database statement."""
     batch = (
         select(runs.id)
-        .where(
-            runs.kind == "daily_batch",
-            runs.step == BATCH_STEP,
-            runs.run_date == anchor,
-            runs.stats["user_id"].astext == str(owner),
-            runs.status.in_(("ok", "partial", "failed")),
-            runs.finished_at <= cutoff,
-        )
-        .order_by(runs.finished_at.desc(), runs.started_at.desc(), runs.id.desc())
+        .where(terminal_batch_clause(owner, anchor, cutoff))
+        .order_by(*terminal_batch_order())
         .limit(1)
     )
     context = select(batch.scalar_subquery().label("batch_id")).subquery()
