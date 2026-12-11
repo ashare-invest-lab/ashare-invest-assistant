@@ -1,6 +1,7 @@
 """Freeze licensed Horizon evidence for report dimensions only."""
 
 from bisect import bisect_left
+from collections.abc import Collection, Sequence
 from datetime import date, datetime
 from decimal import Decimal
 from logging import getLogger
@@ -10,16 +11,14 @@ from sqlalchemy import Connection, RowMapping, select
 
 from app.db.tables.horizon import horizon_input_versions
 from app.features import horizon_adjust_factors as af
+from app.features.horizon_adjust_identity import MAIRUI
+from app.features.horizon_adjust_identity import version_intact as _intact
+from app.features.horizon_adjust_publication import ReportCandidate, report_selection
+from app.features.horizon_zero_events import zero_events
 from app.marketdata.daily_snapshot import active_licence_id, report_bar_cutoff
 
 c = horizon_input_versions.c
 log = getLogger(__name__)
-
-
-def _intact(row: RowMapping) -> bool:
-    skip = {"id", "recorded_at", "version_hash", "branches"}
-    content = {k: v for k, v in row.items() if k not in skip}
-    return af.horizon_hash_v1(content) == str(row.version_hash)
 
 
 def _retired_events(conn: Connection, row: RowMapping) -> set[tuple[UUID, str]]:
@@ -51,14 +50,20 @@ def _materials_current(
     events = af._check_materials(deps, p)
     rights_deps = [d for d in deps if d.kind == "ex_rights"]
     sources = {d.source for d in rights_deps}
-    if len(events) != len(rights_deps) or len(sources) != 1:
-        return False
-    source, = sources
+    proof = zero_events(p, row.licence_id)
+    if proof is not None:
+        source = proof.source
+    else:
+        if len(events) != len(rights_deps) or len(sources) != 1:
+            return False
+        source, = sources
     ids = set(row.dependency_ids)
     rights = af._heads(
-        conn, af._scope(row.licence_id), c.scope != "synthetic", c.available_at <= cutoff,
+        conn, c.available_at <= cutoff,
         c.data_date.between(af._day(p["coverage_start"]), min(af._day(p["coverage_end"]), anchor)),
         user_id=row.user_id, code=row.code, kind="ex_rights", source=source,
+        licence_id=row.licence_id if source == MAIRUI else None,
+        scope="per_licence" if source == MAIRUI else "public",
     )
     if any(r.branches != 1 for r in rights):
         return False
@@ -67,20 +72,25 @@ def _materials_current(
         (r.id, r.source_key) for r in rights
         if r.id not in ids and r.payload.get("retracted") is not True
     }
-    if extra and not extra <= _retired_events(conn, row):
+    if extra and (proof is not None or not extra <= _retired_events(conn, row)):
         return False
 
     # Only the preceding session of each event is a required reference close.
     days = [af._day(d) for d in p["trade_dates"]]
     positions = {bisect_left(days, day) for day in events}
     preceding = {days[i - 1] for i in positions if i}
+    if proof is not None:
+        preceding.add(proof.anchor)
     references = af._heads(
         conn, c.data_date.in_(preceding), c.available_at <= cutoff,
         user_id=row.user_id, licence_id=row.licence_id, code=row.code,
         kind="daily_bar", source="mairui", scope="per_licence",
     )
-    return all(r.id in ids for r in references
-               if isinstance(r.payload, dict) and r.payload.get("adj_type") == "none")
+    raw_references = [r for r in references
+                      if isinstance(r.payload, dict) and r.payload.get("adj_type") == "none"]
+    if proof is not None:
+        return len(raw_references) == 1 and raw_references[0].id in ids
+    return all(r.id in ids for r in raw_references)
 
 
 def _ended(row: RowMapping, anchor: date, cutoff: datetime) -> bool:
@@ -94,19 +104,23 @@ def _ended(row: RowMapping, anchor: date, cutoff: datetime) -> bool:
 
 def _eligible(
     conn: Connection, owner: UUID, licence: UUID, raw: af.Payload,
-    days: list[date], cutoff: datetime,
+    days: list[date], cutoff: datetime, *,
+    selected: Sequence[ReportCandidate] | None = None, allowed_ids: Collection[UUID] | None = None,
 ) -> RowMapping | None:
     code = raw["security_code"]
+    if selected is None:
+        selected, _ = report_selection(conn, owner, licence, {code}, days[-1], cutoff,
+                                       allowed_ids=allowed_ids)
     heads = [
-        r for r in af._visible(conn, owner, licence, code, cutoff)
-        if r.scope == "per_licence" and not _ended(r, days[-1], cutoff)
-        and af._overlaps(r, str(days[0]), str(days[-1]))
+        candidate for candidate in selected
+        if candidate.row.code == code and not _ended(candidate.row, days[-1], cutoff)
+        and af._overlaps(candidate.row, str(days[0]), str(days[-1]))
     ]
     # Do not splice different cumulative series, even if their coverage is adjacent.
-    if len(heads) != 1:
+    if len(heads) != 1 or heads[0].branches != 1:
         return None
-    row = heads[0]
-    if row.branches != 1 or row.data_date > days[-1] or not _intact(row):
+    row = heads[0].row
+    if row.data_date > days[-1] or not _intact(row):
         return None
     af.validate_payload(row.payload, row.transform_version)
     p = row.payload
@@ -145,15 +159,15 @@ def _eligible(
 
 def _capture(
     conn: Connection, owner: UUID, licence: UUID, raw: af.Payload,
-    days: list[date], cutoff: datetime,
+    days: list[date], cutoff: datetime, *, selected: Sequence[ReportCandidate],
 ) -> None:
-    row = _eligible(conn, owner, licence, raw, days, cutoff)
+    row = _eligible(conn, owner, licence, raw, days, cutoff, selected=selected)
     if row is None:
         return
     bundle = af.read_adjustment_factors(
         conn, user_id=owner, licence_id=licence, code=raw["security_code"], dates=days,
         anchor=days[-1], as_of=cutoff, snapshot_sha256=row.payload["snapshot_sha256"],
-        version_id=row.id,
+        version_id=row.id, allow_zero_events=True,
     )
     if not bundle.factors or bundle.factors[-1]["date"] != str(days[-1]):
         return
@@ -168,22 +182,25 @@ def _capture(
 
 def freeze(
     conn: Connection, owner: UUID, licence: UUID, instruments: list[af.Payload],
-    sessions: list[str], cutoff: datetime,
+    sessions: list[str], cutoff: datetime, *, selected: Sequence[ReportCandidate] | None = None,
 ) -> None:
     if not instruments or not sessions:
         return
-    # One indexed probe for the whole pool. No day-by-day SQL.
-    codes = set(conn.scalars(select(c.code).where(
-        c.user_id == owner, c.licence_id == licence, c.kind == "adjust_factor",
-        c.code.in_([i["security_code"] for i in instruments]), c.available_at <= cutoff,
-    ).distinct()))
     days = [date.fromisoformat(d) for d in sessions]
+    if selected is None:
+        selected, _ = report_selection(
+            conn, owner, licence, {i["security_code"] for i in instruments}, days[-1], cutoff,
+        )
+    by_code: dict[str, list[ReportCandidate]] = {}
+    for candidate in selected:
+        by_code.setdefault(candidate.row.code, []).append(candidate)
     capture_errors = 0
     for raw in instruments:
-        if raw["security_code"] not in codes:
+        candidates = by_code.get(raw["security_code"])
+        if not candidates:
             continue
         try:
-            _capture(conn, owner, licence, raw, days, cutoff)
+            _capture(conn, owner, licence, raw, days, cutoff, selected=candidates)
         except (KeyError, ValueError, TypeError, ArithmeticError):
             # Malformed material must not suppress unadjusted report facts.
             capture_errors += 1
@@ -193,6 +210,7 @@ def freeze(
 
 def frozen_factors(
     conn: Connection, owner: UUID, code: str, day: date, now: datetime, raw: af.Payload,
+    *, allowed_ids: Collection[UUID] | None = None, eval_cutoff: datetime | None = None,
 ) -> list[af.Payload]:
     proof = raw.get("report_adjustment")
     if not proof:
@@ -208,7 +226,10 @@ def frozen_factors(
         days = [date.fromisoformat(f["date"]) for f in factors]
         if not days or days[-1] != day or raw["security_code"] != code:
             return []
-        row = _eligible(conn, owner, licence, raw, days, report_bar_cutoff(day, now))
+        cutoff = report_bar_cutoff(day, now)
+        if eval_cutoff is not None:
+            cutoff = min(cutoff, eval_cutoff)
+        row = _eligible(conn, owner, licence, raw, days, cutoff, allowed_ids=allowed_ids)
         if (row is None or str(row.id) != proof["version_id"]
                 or row.version_hash != proof["version_hash"]
                 or row.payload["snapshot_sha256"] != proof["snapshot_sha256"]

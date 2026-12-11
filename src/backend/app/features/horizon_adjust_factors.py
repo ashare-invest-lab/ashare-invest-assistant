@@ -1,12 +1,11 @@
 """PIT registration and consumption of immutable horizon adjustment factors."""
 
-import hashlib
 import json
 import re
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, time, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from operator import itemgetter
 from typing import Any, TypedDict, cast
@@ -17,6 +16,26 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.sql.elements import ColumnElement
 
 from app.db.tables.horizon import horizon_input_versions as versions
+from app.db.tables.realtime import pipeline_runs
+from app.features.horizon_adjust_identity import (
+    MAIRUI,
+    OBSERVATION_STEP,
+    RULING_STEP,
+    SH_SZ_CODE,
+    TDX,
+    event_key,
+    lock_observation,
+    observation_scope_key,
+    version_intact,
+)
+from app.features.horizon_adjust_identity import horizon_hash_v1 as horizon_hash_v1
+from app.features.horizon_adjust_publication import (
+    PUBLICATION_POLICY,
+    ReportCandidate,
+    decision_cutoff,
+    read_selection,
+)
+from app.features.horizon_zero_events import ZeroProof, hex_digest, marked, stamp, zero_events
 from app.features.pipeline import prepare
 from app.ingest.gbbq import AdjustmentEvent, compute_adjust_factors
 
@@ -36,38 +55,6 @@ def _require(ok: object, error: str) -> None:
 def _aware(value: datetime) -> datetime:
     _require(isinstance(value, datetime) and value.utcoffset() is not None, "timezone_required")
     return value
-
-
-def _canonical(value: object, field: str | None = "") -> object:
-    if isinstance(value, dict):
-        _require(all(isinstance(k, str) for k in value), "invalid_json_key")
-        # Audit objects have no declared UUID or timestamp fields (§3.4).
-        declared = field not in {None, "algo_audit", "integrity_audit"}
-        return {k: _canonical(v, k if declared else None) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_canonical(item, field) for item in value]
-    if isinstance(value, str):
-        if field in {"id", "user_id", "licence_id", "supersedes_id", "dependency_ids",
-                     "source_licence_id", "pipeline_run_id", "bar_version_id", "owner_id",
-                     "run_id", "snapshot_id", "evidence_ids"}:
-            return str(UUID(value))
-        if field in {"computed_at", "available_at", "first_seen_at", "fetched_at", "finished_at",
-                     "recorded_at", "available_from", "registered_at", "created_at"}:
-            value = datetime.fromisoformat(value)
-    if isinstance(value, datetime):
-        utc = _aware(value).astimezone(UTC)
-        return utc.isoformat(timespec="microseconds").replace("+00:00", "Z")
-    if isinstance(value, (UUID, date)):
-        return str(value)
-    if value is None or isinstance(value, (str, int, float)):
-        return value
-    raise ValueError("unsupported_json_type")
-
-
-def horizon_hash_v1(obj: object) -> str:
-    encoded = json.dumps(_canonical(obj), ensure_ascii=False, sort_keys=True,
-                         separators=(",", ":"), allow_nan=False)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def _day(value: object) -> date:
@@ -125,10 +112,14 @@ def _scope(licence_id: UUID | None) -> ColumnElement[bool]:
 
 
 def _legal_source(row: RowMapping) -> bool:
-    legal = {"daily_bar": ("fake", "mairui"), "ex_rights": ("fake", "tdx_gbbq")}
-    return (row.source in legal.get(row.kind, ())
-            and (row.source == "fake") == (row.scope == "synthetic")
-            and (row.source != "mairui" or row.scope == "per_licence"))
+    legal = {"daily_bar": ("fake", "mairui"), "ex_rights": ("fake", TDX, MAIRUI)}
+    if row.source not in legal.get(row.kind, ()):
+        return False
+    if row.source == "fake":
+        return row.scope == "synthetic" and row.licence_id is None
+    if row.source == TDX:
+        return row.scope == "public" and row.licence_id is None
+    return row.scope == "per_licence" and isinstance(row.licence_id, UUID)
 
 
 def _dependencies(conn: Connection, ids: Sequence[UUID], user_id: UUID, licence_id: UUID | None,
@@ -150,7 +141,29 @@ def _dependencies(conn: Connection, ids: Sequence[UUID], user_id: UUID, licence_
         _require(r.kind != "ex_rights" or r.payload.get("retracted") is not True,
                  "retracted_dependency")
         _require(r.available_at is not None, "dependency_visibility_unknown")
+        if r.source == MAIRUI:
+            _require(isinstance(licence_id, UUID) and r.licence_id == licence_id,
+                     "unverified_jnfh_dependency")
+            _check_jnfh_dependency(conn, r, user_id, cast(UUID, licence_id), code)
     return rows
+
+
+def _check_jnfh_dependency(
+    conn: Connection, row: RowMapping, owner: UUID, licence: UUID, code: str,
+) -> None:
+    from app.ingest.adjusted_jnfh_package import verify_jnfh_dependency_proof
+
+    p = row.payload
+    key = event_key(MAIRUI, code, licence)
+    _require(version_intact(row) and row.source_key == p.get("snapshot_sha256") == key
+             and p.get("code") == code and p.get("ex_date") == row.data_date.isoformat()
+             and isinstance(p.get("announced_on"), str)
+             and row.source_version == p.get("package_sha256")
+             and hex_digest(p.get("persisted_receipt"))
+             and verify_jnfh_dependency_proof(
+                 conn, user_id=owner, licence_id=licence, code=code, payload=p,
+                 available_at=row.available_at,
+             ), "unverified_jnfh_dependency")
 
 
 def _snapshot(rows: Sequence[RowMapping]) -> str:
@@ -178,8 +191,145 @@ def _require_complete_calendar(days: Sequence[date], bar_dates: Iterable[date]) 
                  "trade_dates_incomplete")
 
 
+def _anchor_reference(
+    rows: Sequence[RowMapping], proof: ZeroProof, licence: UUID | None,
+) -> RowMapping:
+    _require(len(rows) == 1, "zero_events_dependency")
+    row = rows[0]
+    p = row.payload
+    _require(row.kind == "daily_bar" and row.source == "mairui" and row.scope == "per_licence"
+             and SH_SZ_CODE.fullmatch(str(row.code)) and isinstance(licence, UUID)
+             and row.licence_id == licence and row.data_date == proof.anchor
+             and p.get("trade_date") == proof.anchor.isoformat() and p.get("adj_type") == "none"
+             and p.get("is_final") is True
+             and _decimal(p.get("close")) > 0, "zero_events_dependency")
+    return row
+
+
+def _observation_and_ruling(
+    conn: Connection, source: str, owner: UUID, licence: UUID, code: str, proof: ZeroProof,
+    reference: RowMapping, key: str, computed_at: datetime,
+) -> None:
+    scope_key = observation_scope_key(owner, source, code, licence if source == MAIRUI else None)
+    ledger = pipeline_runs.c
+    stmt = select(pipeline_runs).where(
+        ledger.kind == "daily_batch", ledger.status == "ok",
+        ledger.stats["scope_key"].astext == scope_key,
+    )
+    latest = conn.execute(stmt.where(ledger.step == OBSERVATION_STEP).order_by(
+        ledger.started_at.desc(), ledger.finished_at.desc(), ledger.id.desc(),
+    ).limit(1)).mappings().first()
+    ruling = conn.execute(stmt.where(ledger.step == RULING_STEP, ledger.run_date == proof.anchor)
+                          .order_by(ledger.started_at.desc(), ledger.finished_at.desc(),
+                                    ledger.id.desc()).limit(1)).mappings().first()
+    if latest is None or ruling is None:
+        raise ValueError("zero_event_ruling_missing")
+    same_instant = conn.scalar(select(ledger.id).where(
+        ledger.kind == "daily_batch", ledger.status == "ok", ledger.step == OBSERVATION_STEP,
+        ledger.stats["scope_key"].astext == scope_key, ledger.started_at == latest.started_at,
+        ledger.stats["evidence"].is_distinct_from(latest.stats.get("evidence")),
+    ).limit(1))
+    _require(same_instant is None, "snapshot_out_of_order")
+    origin_at = stamp(proof.evidence["obtained_at"]) if source == TDX else stamp(
+        proof.attestation["jnfh_fetched_at"]
+    )
+    _require(ruling.stats.get("complete_observation_id") == str(latest.id),
+             "zero_event_ruling_stale")
+    observed, ruled = latest.finished_at, ruling.finished_at
+    _require(latest.run_date == proof.anchor and latest.started_at == origin_at
+             and observed is not None and ruled is not None
+             and latest.started_at <= observed <= ruling.started_at <= ruled <= computed_at,
+             "zero_event_observation_receipt_mismatch")
+    _require(latest.stats.get("evidence") == proof.evidence
+             and latest.stats.get("attestation_sha256") == proof.attestation["attestation_sha256"]
+             and latest.stats.get("persisted_receipt") == horizon_hash_v1(proof.evidence),
+             "zero_event_observation_receipt_mismatch")
+    expected = {
+        "user_id": str(owner), "code": code, "licence_id": str(licence), "K": key,
+        "evidence": proof.evidence, "attestation_sha256": proof.attestation["attestation_sha256"],
+        "coverage_start": proof.start.isoformat(), "coverage_end": proof.anchor.isoformat(),
+        "trade_dates_sha256": horizon_hash_v1([d.isoformat() for d in proof.days]),
+        "reference_bar_version_id": str(reference.id),
+    }
+    _require(all(ruling.stats.get(k) == v for k, v in expected.items()),
+             "zero_event_ruling_mismatch")
+    if source == TDX:
+        _require(ruling.stats.get("skipped_checks") == []
+                 and proof.evidence.get("bytes") == 4 + proof.evidence["declared_records"] * 29
+                 and proof.evidence.get("decoder_version") == "gbbq-bare-v1"
+                 and datetime.combine(proof.anchor, time(17, 15), BEIJING) <= computed_at,
+                 "zero_event_ruling_mismatch")
+
+
+def _require_owned_close_scope(
+    conn: Connection, owner: UUID, licence: UUID, code: str, data_date: date, now: datetime,
+) -> None:
+    from app.marketdata.daily_bars import daily_universe
+    from app.marketdata.daily_snapshot import active_licence_id
+
+    _require(SH_SZ_CODE.fullmatch(code) and now.astimezone(BEIJING).date() == data_date,
+             "adjustment_unsupported_identity")
+    _require(active_licence_id(conn, owner, now) == licence
+             and code in daily_universe(conn, owner, data_date), "owned_scope_required")
+
+
+def _check_zero_write(
+    conn: Connection, owner: UUID, licence: UUID, code: str, data_date: date,
+    source_key: str, source_version: str, payload: Payload, rows: Sequence[RowMapping],
+    proof: ZeroProof, now: datetime,
+) -> None:
+    _require(data_date == proof.anchor, "adjustment_unsupported_identity")
+    source = proof.source
+    key = event_key(source, code, licence if source == MAIRUI else None)
+    source_receipt = payload["integrity_audit"].get("source_receipt")
+    _require(source_key == "cumulative" and source_version == payload["snapshot_sha256"] == key
+             and source_receipt == horizon_hash_v1(proof.evidence),
+             "zero_event_ruling_mismatch")
+    reference = _anchor_reference(rows, proof, licence)
+    reference_heads = _heads(
+        conn, user_id=owner, licence_id=licence, kind="daily_bar", source="mairui",
+        code=code, data_date=data_date, source_key="none", scope="per_licence",
+    )
+    _require(len(reference_heads) == 1 and reference_heads[0].branches == 1
+             and reference_heads[0].id == reference.id
+             and reference_heads[0].version_hash == reference.version_hash,
+             "reference_head_conflict")
+    _require(version_intact(reference)
+             and datetime.combine(data_date, time(17, 10), BEIJING)
+             <= stamp(reference.payload.get("fetched_at")) <= now,
+             "zero_event_ruling_mismatch")
+    _observation_and_ruling(conn, source, owner, licence, code, proof, reference, key, now)
+    scope = "per_licence" if source == MAIRUI else "public"
+    source_licence = licence if source == MAIRUI else None
+    right_heads = _heads(
+        conn, c.data_date.between(proof.start, data_date), user_id=owner, kind="ex_rights",
+        scope=scope, licence_id=source_licence, source=source, code=code,
+    )
+    _require(all(item.branches == 1 and version_intact(item)
+                 and item.payload.get("retracted") is True for item in right_heads),
+             "zero_event_active_head")
+    retracted = conn.scalar(select(c.id).where(
+        c.user_id == owner, c.kind == "ex_rights", c.source == source, c.code == code,
+        c.scope == scope, c.licence_id == source_licence,
+        c.payload["retracted"].as_boolean().is_(True),
+        c.available_at >= datetime.combine(data_date, time.min, BEIJING),
+        c.available_at < datetime.combine(data_date + timedelta(days=1), time.min, BEIJING),
+    ).limit(1))
+    _require(retracted is None, "zero_event_after_retraction")
+    if source == MAIRUI:
+        from app.ingest.horizon_adjust_evidence import check_vendor_evidence
+
+        check_vendor_evidence(conn, owner, licence, code, proof, reference, now)
+
+
 def _check_materials(rows: Sequence[RowMapping], payload: Payload) -> dict[date, datetime]:
     """First instant at which each event and its own preceding close are both visible."""
+    if marked(payload):
+        proof = zero_events(payload, rows[0].licence_id)
+        _require(proof is not None, "zero_events_dependency")
+        proof = cast(ZeroProof, proof)
+        _anchor_reference(rows, proof, rows[0].licence_id)
+        return {}
     _require(_snapshot(rows) == payload["snapshot_sha256"], "snapshot_sha256")
     closes = _raw_closes(rows)
     _require(closes, "reference_bar_required")
@@ -234,13 +384,45 @@ def _store(conn: Connection, user_id: UUID, licence_id: UUID | None, code: str, 
     ids = sorted(r.id for r in rows)
     if "dependency_ids" in payload:
         _require(payload["dependency_ids"] == [str(i) for i in ids], "invalid_dependencies")
-    # Serialize inspection and append even when two producers both see an empty series.
+    has_markers = marked(payload)
+    _require(not has_markers or produced, "zero_events_registrable_only_by_producer")
+    proof = zero_events(payload, licence_id) if has_markers else None
+    sources = {r.source for r in rows if r.kind == "ex_rights"}
+    if proof is not None:
+        _require(not sources and scope == "per_licence" and isinstance(licence_id, UUID),
+                 "zero_events_dependency")
+    obs_source = proof.source if proof else next(iter(sources)) if len(sources) == 1 else None
+    mairui = (proof is not None and proof.source == MAIRUI) or MAIRUI in sources
+    policy = payload["integrity_audit"].get("publication_policy")
+    _require(policy is None or (mairui and produced and policy == PUBLICATION_POLICY),
+             "invalid_publication_policy")
+    if mairui:
+        _require(produced and policy == PUBLICATION_POLICY and obs_source == MAIRUI
+                 and isinstance(licence_id, UUID), "invalid_publication_policy")
+    if produced and obs_source in (TDX, MAIRUI):
+        obs_licence = licence_id if obs_source == MAIRUI else None
+        lock_observation(conn, user_id, obs_source, code, obs_licence)
+    # All writers that need both locks take the observation lock first.
     lock_key = func.hashtextextended(horizon_hash_v1(logical), 0)
     conn.execute(select(func.pg_advisory_xact_lock(lock_key)))
     computed_at = _persisted_at(conn)
+    bounded = mairui or proof is not None
+    if bounded:
+        _require(computed_at < decision_cutoff(data_date), "derivation_outside_cutoff")
+        _require_owned_close_scope(conn, user_id, cast(UUID, licence_id), code, data_date,
+                                   computed_at)
+    if proof is not None:
+        _check_zero_write(conn, user_id, cast(UUID, licence_id), code, data_date, source_key,
+                          source_version, payload, rows, proof, computed_at)
+    elif mairui:
+        # Even an internal writer must revalidate the licensed package under both locks.
+        rows = _dependencies(conn, ids, user_id, licence_id, code)
+        _require(source_key == "cumulative" and source_version == payload["snapshot_sha256"],
+                 "unverified_jnfh_dependency")
     today = computed_at.astimezone(BEIJING).date()
     _require(max(payload["trade_dates"], default="") <= today.isoformat(), "future_trade_date")
-    _require(max(_check_materials(rows, payload)) <= today, "event_not_effective")
+    _require(max(_check_materials(rows, payload), default=data_date) <= today,
+             "event_not_effective")
     latest = max(r.available_at for r in rows)
     if produced:
         _require(latest <= computed_at, "dependency_not_visible")
@@ -257,6 +439,9 @@ def _store(conn: Connection, user_id: UUID, licence_id: UUID | None, code: str, 
                     and head.dependency_ids == ids
                     and head.source_version == source_version
                     and head.transform_version == transform_version):
+                if bounded:
+                    _require(_persisted_at(conn) < decision_cutoff(data_date),
+                             "derivation_outside_cutoff")
                 return cast(UUID, head.id)
             supersedes_id = head.id
         payload = with_receipt(computed_at)
@@ -276,7 +461,13 @@ def _store(conn: Connection, user_id: UUID, licence_id: UUID | None, code: str, 
     values["version_hash"] = horizon_hash_v1(values)
     stmt = insert(versions).values(**values, id=uuid4()).on_conflict_do_nothing(
         index_elements=list(VERSION_KEY))
-    inserted = conn.scalar(stmt.returning(c.id))
+    if bounded:
+        # A caller catching the cutoff error must not accidentally commit the inserted row.
+        with conn.begin_nested():
+            inserted = conn.scalar(stmt.returning(c.id))
+            _require(_persisted_at(conn) < decision_cutoff(data_date), "derivation_outside_cutoff")
+    else:
+        inserted = conn.scalar(stmt.returning(c.id))
     if inserted is not None:
         return cast(UUID, inserted)
     existing = conn.execute(select(versions).filter_by(**{k: values[k] for k in VERSION_KEY})).one()
@@ -294,6 +485,7 @@ def produce_adjust_factors(conn: Connection, *, user_id: UUID, licence_id: UUID 
     days = [d.isoformat() for d in trade_dates]
     ids = [*ex_rights_version_ids, *daily_bar_version_ids]
     rows = _dependencies(conn, ids, user_id, licence_id, code)
+    _require(all(r.source != MAIRUI for r in rows), "mairui_event_requires_edge_producer")
     sha = _snapshot(rows)
     events: list[AdjustmentEvent] = []
     for r in rows:
@@ -363,23 +555,16 @@ def _heads(conn: Connection, *criteria: ColumnElement[bool], **logical: object) 
     return list(conn.execute(select(visible, branches).where(~revised)).mappings())
 
 
-def _visible(conn: Connection, user_id: UUID, licence_id: UUID | None, code: str,
-             as_of: datetime, version_id: UUID | None = None) -> list[RowMapping]:
-    criteria = (_scope(licence_id), c.available_at <= _aware(as_of))
-    logical = {"user_id": user_id, "kind": "adjust_factor", "source": "derived", "code": code}
-    if version_id is None:
-        return _heads(conn, *criteria, **logical)
-    stmt = select(versions).filter_by(**logical).where(*criteria, c.id == version_id)
-    return list(conn.execute(stmt).mappings())
-
-
 def _event_visibility(conn: Connection, row: RowMapping) -> dict[date, datetime] | None:
     try:
         validate_payload(row.payload, row.transform_version)
-        _require(row.get("branches", 1) == 1, "version_conflict")
         deps = _dependencies(conn, row.dependency_ids, row.user_id, row.licence_id, row.code)
         _require(_dependency_scope(deps) == row.scope and all(r.available_at <= row.available_at
                  for r in deps), "invalid_dependencies")
+        proof = zero_events(row.payload, row.licence_id)
+        if any(d.source == MAIRUI for d in deps) or (proof is not None and proof.source == MAIRUI):
+            _require(row.payload["integrity_audit"].get("publication_policy") == PUBLICATION_POLICY,
+                     "invalid_publication_policy")
         return _check_materials(deps, row.payload)
     except ValueError:
         return None
@@ -406,9 +591,11 @@ def _overlaps(row: RowMapping, start: str, end: str) -> bool:
 def read_adjustment_factors(conn: Connection, *, user_id: UUID, licence_id: UUID | None, code: str,
                             dates: Sequence[date], as_of: datetime, snapshot_sha256: str,
                             version_id: UUID | None = None, anchor: date | None = None,
+                            allow_zero_events: bool = False,
                             ) -> FactorBundle:
-    heads = _visible(conn, user_id, licence_id, code, as_of, version_id)
-    return _read(conn, heads, dates, as_of, snapshot_sha256, anchor=anchor)
+    heads = read_selection(conn, user_id, code, _scope(licence_id), _aware(as_of), version_id)
+    return _read(conn, heads, dates, as_of, snapshot_sha256, anchor=anchor,
+                 allow_zero_events=allow_zero_events)
 
 
 def _observed_factor(row: RowMapping, day: date, events: dict[date, datetime],
@@ -432,32 +619,38 @@ def _observed_factor(row: RowMapping, day: date, events: dict[date, datetime],
             "version_id": row.id}
 
 
-def _read(conn: Connection, heads: list[RowMapping], dates: Sequence[date], as_of: datetime,
+def _read(conn: Connection, heads: list[ReportCandidate], dates: Sequence[date], as_of: datetime,
           snapshot_sha256: str, *, anchor: date | None,
-          cutoffs: dict[date, datetime] | None = None) -> FactorBundle:
+          cutoffs: dict[date, datetime] | None = None,
+          allow_zero_events: bool = False) -> FactorBundle:
     factors: list[Factor] = []
     gaps = []
     used: dict[UUID, RowMapping] = {}
     run_day = as_of.astimezone(BEIJING).date()
     last_day = min(anchor, run_day) if anchor is not None else run_day
     requested = sorted(set(dates))
-    heads = [r for r in heads if requested and isinstance(r.payload, dict)
-             and r.payload.get("snapshot_sha256") == snapshot_sha256
-             and _overlaps(r, requested[0].isoformat(), requested[-1].isoformat())]
-    evidence = {
-        r.id: (events, _issue_dates(r.payload))
-        for r in heads if (events := _event_visibility(conn, r)) is not None
-    }
+    heads = [head for head in heads if requested and isinstance(head.row.payload, dict)
+             and head.row.payload.get("snapshot_sha256") == snapshot_sha256
+             and _overlaps(head.row, requested[0].isoformat(), requested[-1].isoformat())]
+    evidence = {}
+    for head in heads:
+        row = head.row
+        if head.branches != 1 or (marked(row.payload) and not allow_zero_events):
+            continue
+        events = _event_visibility(conn, row)
+        if events is None:
+            continue
+        evidence[row.id] = events, _issue_dates(row.payload)
     for day in requested:
         d = day.isoformat()
-        candidates = [r for r in heads if _overlaps(r, d, d)]
+        candidates = [head.row for head in heads if _overlaps(head.row, d, d)]
         if len(candidates) == 1 and candidates[0].id in evidence and day <= last_day:
             r = candidates[0]
             events, gap_dates = evidence[r.id]
             # An explicit historical anchor covers earlier sessions. A later event cannot
             # invalidate an observation already supported by effective evidence at the anchor.
             evaluation_day = last_day if anchor is not None else day
-            if min(events) <= evaluation_day:
+            if (events and min(events) <= evaluation_day) or (allow_zero_events and not events):
                 used[r.id] = r
                 cutoff = cutoffs[day] if cutoffs is not None else None
                 factor = _observed_factor(r, day, events, gap_dates, cutoff)
@@ -532,16 +725,17 @@ def _prepare_bar(rows: Sequence[RowMapping], cutoff: datetime) -> Payload | None
                   "is_final": bool(row.payload.get("persisted_receipt"))}
 
 
-def _window_gaps(conn: Connection, row: RowMapping, licence_id: UUID | None, first: date,
+def _window_gaps(conn: Connection, head: ReportCandidate, licence_id: UUID | None, first: date,
                  end: date, as_of: datetime, sha: str,
                  cutoff: Callable[[date], datetime]) -> set[str]:
+    row = head.row
     validate_payload(row.payload, row.transform_version)
     bars = _window_bars(conn, row, licence_id, first, end, as_of)
     declared = {_day(d) for d in row.payload["trade_dates"]}
     days = sorted({end, *(d for d in declared if first <= d <= end), *bars})
     cutoffs = {d: _aware(cutoff(d)) for d in days}
     # row is the immutable version selected at launch, shared by every session and the anchor.
-    bundle = _read(conn, [row], days, as_of, sha, anchor=end, cutoffs=cutoffs)
+    bundle = _read(conn, [head], days, as_of, sha, anchor=end, cutoffs=cutoffs)
     missing = {g.removeprefix(MISSING + ":") for g in bundle.gaps}
     first_day = first.isoformat()
     if row.payload["coverage_start"] > first_day:
@@ -570,15 +764,15 @@ def formal_rerun_gate(conn: Connection, *, user_id: UUID, licence_id: UUID | Non
     result: dict[str, GateResult] = {}
     first, end = window_first_day.isoformat(), T.isoformat()
     for code in codes:
-        heads = _visible(conn, user_id, licence_id, code, as_of)
-        window = [r for r in heads if _overlaps(r, first, end)]
-        row = window[0] if len(window) == 1 else None
+        heads = read_selection(conn, user_id, code, _scope(licence_id), as_of, None)
+        window = [head for head in heads if _overlaps(head.row, first, end)]
+        row = window[0].row if len(window) == 1 else None
         missing = set()
         if row is None or row.scope == "synthetic" or not window_first_day <= T <= run_day:
             missing.add(first)
         else:
             try:
-                missing = _window_gaps(conn, row, licence_id, window_first_day, T, as_of,
+                missing = _window_gaps(conn, window[0], licence_id, window_first_day, T, as_of,
                                        snapshot_sha256, cutoff)
             except ValueError:
                 missing.add(first)

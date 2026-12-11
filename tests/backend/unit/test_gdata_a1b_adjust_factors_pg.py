@@ -194,10 +194,12 @@ def test_owned_report_freezes_only_compatible_factors(
         with conn.begin_nested() as scenario:
             monkeypatch.setattr(af, "_persisted_at", lambda _: stamp)
             assert produce_window(days[:-3]) != version
-            assert owned.build_owned_snapshot(conn, OWNER, T, now=stamp)[0] == empty_id
-            replay = dimensions.load_inputs(conn, OWNER, code, T, now, {})
-            assert replay["sources"][0]["id"] == str(ident)
-            assert replay["raw"]["report_adjustment"] == evidence
+            blocked_id, _ = owned.build_owned_snapshot(conn, OWNER, T, now=stamp)
+            assert blocked_id not in {empty_id, ident}
+            replay_at = max(now, datetime.now(af.BEIJING))
+            replay = dimensions.load_inputs(conn, OWNER, code, T, replay_at, {})
+            assert replay["sources"][0]["id"] == str(blocked_id)
+            assert "report_adjustment" not in replay["raw"]
             assert not replay["frame_error"]
             assert replay["frame"]["features"]["f.rsi14"] is None
             assert replay["frame"]["features"]["f.close_qfq"] is None

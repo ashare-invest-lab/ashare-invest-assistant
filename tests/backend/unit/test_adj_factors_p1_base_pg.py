@@ -1,4 +1,4 @@
-"""S2-1 HFQ writer (upsert_mairui_hfq_bar) and Horizon mairui_jnfh disabled boundary on isolated PG."""
+"""S2-1 HFQ writer (upsert_mairui_hfq_bar) and Horizon source-scope boundary on isolated PG."""
 
 import ast
 import datetime as dt
@@ -219,8 +219,8 @@ def test_upsert_mairui_hfq_bar_same_licence_stale_future_and_cross_licence(
                 upsert_daily_bars(conn, **bad_kwargs)
 
 
-def test_sole_daily_bars_writer_boundary_and_horizon_disabled() -> None:
-    """1614/1433: all daily_bars DML lives inside upsert_daily_bars; Horizon keeps mairui_jnfh disabled."""
+def test_sole_daily_bars_writer_and_horizon_source_scope() -> None:
+    """1614/1433: daily_bars DML uses upsert_daily_bars; Horizon restricts JNFH to its licence."""
     module = ast.parse(Path(writer.__file__).read_text(encoding="utf-8"))
     fns = {n.name: n for n in module.body if isinstance(n, ast.FunctionDef)}
     assert any(
@@ -239,12 +239,14 @@ def test_sole_daily_bars_writer_boundary_and_horizon_disabled() -> None:
     assert write_fns == {"upsert_daily_bars"}
 
     class _Row:
-        def __init__(self, kind: str, source: str, scope: str) -> None:
+        def __init__(self, kind: str, source: str, scope: str, licence: uuid.UUID | None = None) -> None:
             self.kind, self.source, self.scope = kind, source, scope
+            self.licence_id = licence
 
     assert af._legal_source(_Row("ex_rights", "tdx_gbbq", "public")) is True
     assert af._legal_source(_Row("ex_rights", "fake", "synthetic")) is True
     assert af._legal_source(_Row("ex_rights", "tdx_gbbq", "synthetic")) is False
+    assert af._legal_source(_Row("ex_rights", "mairui_jnfh", "per_licence", LIC_A)) is True
     assert af._legal_source(_Row("ex_rights", "mairui_jnfh", "per_licence")) is False
     assert af._legal_source(_Row("ex_rights", "mairui_jnfh", "public")) is False
     assert not hasattr(af, "_register_version_at")

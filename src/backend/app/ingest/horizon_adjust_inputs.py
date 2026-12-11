@@ -5,21 +5,27 @@ from logging import getLogger
 from typing import cast
 from uuid import UUID, uuid4
 
-from sqlalchemy import Connection, RowMapping, func, select
+from sqlalchemy import Connection, RowMapping, select
 from sqlalchemy.dialects.postgresql import insert
 
 from app.db.tables.horizon import horizon_input_versions as versions
 from app.db.tables.market import ex_rights_events
 from app.db.tables.realtime import pipeline_runs
 from app.features import horizon_adjust_factors as af
-from app.ingest.gbbq import BareGbbqSnapshot, GbbqEvent
+from app.features.horizon_adjust_identity import (
+    OBSERVATION_STEP,
+    TDX,
+    event_key,
+    lock_observation,
+    observation_scope_key,
+    version_intact,
+)
+from app.ingest.gbbq import BareGbbqSnapshot, GbbqEvent, check_observation_frames
 from app.marketdata.daily_finality import FINAL_AFTER
-from app.reports.adjustments import _intact
 
-SOURCE = "tdx_gbbq"
+SOURCE = TDX
 DECODER = "gbbq-bare-v1"
 EVENT_FIELDS = ("cash_per_share", "rights_price", "bonus_ratio", "rights_ratio")
-OBSERVATION_STEP = "daily_adjustment.complete_observation"
 log = getLogger(__name__)
 
 
@@ -48,16 +54,15 @@ def source_evidence(snapshot: BareGbbqSnapshot) -> af.Payload:
 
 
 def _event_key(code: str) -> str:
-    return af.horizon_hash_v1({"kind": "ex_rights_set", "source": SOURCE, "code": code})
+    return event_key(SOURCE, code, None)
 
 
 def _scope_key(owner: UUID, code: str) -> str:
-    return af.horizon_hash_v1({"user_id": owner, "source": SOURCE, "source_key": _event_key(code)})
+    return observation_scope_key(owner, SOURCE, code, None)
 
 
 def lock_rights(conn: Connection, owner: UUID, code: str) -> None:
-    key = _scope_key(owner, code)
-    conn.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(key, 0))))
+    lock_observation(conn, owner, SOURCE, code, None)
 
 
 def latest_complete_observation(conn: Connection, owner: UUID, code: str) -> RowMapping | None:
@@ -72,7 +77,7 @@ def latest_complete_observation(conn: Connection, owner: UUID, code: str) -> Row
 def rights_heads(conn: Connection, owner: UUID, code: str) -> dict[date, RowMapping]:
     rows = af._heads(conn, user_id=owner, licence_id=None, kind="ex_rights", scope="public",
                     source=SOURCE, code=code, source_key=_event_key(code))
-    af._require(all(r.branches == 1 and _intact(r) for r in rows), "event_head_conflict")
+    af._require(all(r.branches == 1 and version_intact(r) for r in rows), "event_head_conflict")
     return {r.data_date: r for r in rows}
 
 
@@ -143,6 +148,8 @@ def register_rights(
     """
     if complete_sha256 is not None:
         af._require(complete_sha256 == snapshot.sha256, "complete_snapshot_hash_mismatch")
+        if snapshot.observation_only:
+            check_observation_frames(snapshot, code)
     evidence = source_evidence(snapshot)
     lock_rights(conn, owner, code)
     now = af._persisted_at(conn)
@@ -202,7 +209,7 @@ def register_reference_close(
                 "reference_bar_required")
     rows = af._heads(conn, user_id=owner, licence_id=licence, kind="daily_bar",
                     source="mairui", code=code, data_date=day, source_key="none")
-    af._require(len(rows) <= 1 and all(r.branches == 1 and _intact(r) for r in rows),
+    af._require(len(rows) <= 1 and all(r.branches == 1 and version_intact(r) for r in rows),
                 "reference_head_conflict")
     prior = rows[0] if rows else None
     fact = {"code": code, "trade_date": day.isoformat(), "adj_type": "none", "is_final": True,

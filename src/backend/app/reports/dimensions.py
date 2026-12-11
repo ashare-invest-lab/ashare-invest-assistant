@@ -156,7 +156,12 @@ def load_inputs(
     cutoff = min(now, dt.datetime.combine(day, dt.time.max, BEIJING))
     if registry is None:
         registry = catalog(conn)
-    from app.marketdata.daily_snapshot import FINAL_AFTER, OWNED_VERSION, report_bar_cutoff
+    from app.marketdata.daily_snapshot import (
+        FINAL_AFTER,
+        OWNED_VERSION,
+        adjustment_context,
+        report_bar_cutoff,
+    )
 
     sources = []
     suspended_today = False
@@ -195,7 +200,14 @@ def load_inputs(
             if schema == OWNED_VERSION:
                 from app.reports.adjustments import frozen_factors
 
-                factors = frozen_factors(conn, owner, code, day, now, raw)
+                try:
+                    context = adjustment_context(row._mapping, owner, day)
+                except (KeyError, TypeError, ValueError):
+                    factors = []
+                else:
+                    candidates, build_cutoff = context if context is not None else (None, None)
+                    factors = frozen_factors(conn, owner, code, day, now, raw,
+                                             allowed_ids=candidates, eval_cutoff=build_cutoff)
             sources.append({"kind": schema, "id": str(row.id), "hash": row.hash})
             break
     no_owned_source = raw is None
