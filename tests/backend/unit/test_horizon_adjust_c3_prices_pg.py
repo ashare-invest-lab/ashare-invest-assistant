@@ -426,6 +426,18 @@ def test_owned_daily_qfq_rejects_publication_materials_finality_bj_and_other_mod
         )
         conn.execute(insert(horizon_input_versions).values(**existing_event))
     _assert_qfq_fallback(_qfq_read(world, CODE), "adjust_reader_refused")
+    # 4d) Expired/other licence unpublished factor must not mask active licence adjust_reader_refused.
+    with world.begin() as conn:
+        active_factor = dict(_versions(conn, "adjust_factor")[0])
+        active_factor.update(
+            id=uuid4(),
+            licence_id=SECOND,
+            source_key="old-unpublished",
+            supersedes_id=None,
+            version_hash="7" * 64,
+        )
+        conn.execute(insert(horizon_input_versions).values(**active_factor))
+    _assert_qfq_fallback(_qfq_read(world, CODE), "adjust_reader_refused")
 
     # 5a/5b/5c) Non-final bar (< 17:10), incomplete bar (amount=None), and suspended anchor -> adjust_no_bars.
     with world.begin() as conn:
@@ -465,3 +477,69 @@ def test_owned_daily_qfq_rejects_publication_materials_finality_bj_and_other_mod
         res = _qfq_read(world, CODE, params)
         assert res == empty_bars(CODE, "Fictional", q)
         assert res["items"] == [] and res["adjust_as_of"] is None
+
+
+def test_owned_daily_qfq_exact_cross_page_scaling_after_dividend_and_bonus(
+    world: Engine, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B1 regression: dividend + bonus published chain yields exact cross-page equality without tail drift."""
+    monkeypatch.setattr(owned_daily_read, "_now", lambda: stamp(D2, 35))
+    # Pure unit check: factor/base == 1/2 with repeating Decimal representation must not drift.
+    f_prev = Decimal("1.111111111111111111111111111")
+    f_base = Decimal("2.222222222222222222222222222")
+    assert Decimal(owned_daily_read._scale_price(Decimal("9.0000"), f_prev, f_base)) == Decimal("4.5000")
+    assert owned_daily_read._scale_price(Decimal("4.5000"), f_base, f_base) == "4.5000"
+
+    # Real PG published chain: cash dividend on D1 (10.00 -> 9.00) + 10-for-10 bonus on D2 (9.00 -> 4.50).
+    # HFQ close stays 10.00 across [PREV, D1, D2], giving factor(D1)=10/9 and factor(D2)=20/9 (ratio = 1/2).
+    _clock(monkeypatch)
+    with world.begin() as conn:
+        _watched(conn, EMPTY)
+        conn.execute(update(securities).where(securities.c.code == EMPTY).values(list_date=START))
+        series = [
+            (day, Decimal("4.5000") if day == D2 else Decimal("9.0000") if day == D1 else Decimal("10.0000"))
+            for day in OPEN_DAYS
+        ]
+        conn.execute(insert(daily_bars), [
+            {
+                "code": EMPTY, "trade_date": day, "open": price,
+                "high": price, "low": price, "close": price, "pre_close": price,
+                "volume": Decimal(100), "amount": price * Decimal(100),
+                "fetched_at": stamp(day, 15), "source": "mairui",
+                "source_licence_id": LICENCE, "is_suspended": False,
+            }
+            for day, price in series
+        ])
+        package = persist_jnfh(
+            conn,
+            OWNER,
+            LICENCE,
+            EMPTY,
+            D2,
+            _json([
+                _event(D1, give=0, change=0, send=10),
+                _event(D2, give=10, change=0, send=0),
+            ]),
+            FETCHED,
+        )
+        assert persist_hfq(
+            conn, OWNER, LICENCE, EMPTY, D2, START,
+            _json([_bar(day, "10.0000", EMPTY) for day, _ in series]), FETCHED,
+        )
+    daily.produce_vendor_close(
+        world, owner=OWNER, licence=LICENCE, code=EMPTY, start=START, anchor=D2, package=package,
+    )
+
+    anchor_page = _qfq_read(world, EMPTY, "freq=d&adjust=qfq&limit=1")
+    assert anchor_page["adjust"] == "qfq"
+    assert anchor_page["adjust_as_of"] == D2.isoformat()
+    assert anchor_page["items"][0]["t"] == D2.isoformat()
+    assert anchor_page["items"][0]["pre_close"] == "4.5000"
+    assert anchor_page["next_before"] == D2.isoformat()
+
+    prev_page = _qfq_read(world, EMPTY, f"freq=d&adjust=qfq&limit=1&before={anchor_page['next_before']}")
+    assert prev_page["adjust"] == "qfq"
+    assert prev_page["adjust_as_of"] == D2.isoformat()
+    assert prev_page["items"][0]["t"] == D1.isoformat()
+    assert Decimal(prev_page["items"][0]["close"]) == Decimal(anchor_page["items"][0]["pre_close"])
+    assert prev_page["items"][0]["close"] == "4.5"

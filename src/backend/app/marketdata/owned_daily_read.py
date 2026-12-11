@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import uuid
 from decimal import Decimal
+from fractions import Fraction
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -157,7 +158,23 @@ def _classify_qfq_gap(
 
 
 def _scale_price(value: Decimal, factor: Decimal, base: Decimal) -> str:
-    return format(value if factor == base else value * factor / base, "f")
+    if factor == base:
+        return format(value, "f")
+    exact = Fraction(value) * Fraction(factor) / Fraction(base)
+    den = exact.denominator
+    twos = 0
+    while den % 2 == 0:
+        den //= 2
+        twos += 1
+    fives = 0
+    while den % 5 == 0:
+        den //= 5
+        fives += 1
+    if den == 1:
+        places = max(twos, fives)
+        scaled = exact.numerator * (5 ** (places - fives)) * (2 ** (places - twos))
+        return format(Decimal(scaled).scaleb(-places), "f")
+    return format(Decimal(exact.numerator) / Decimal(exact.denominator), "f")
 
 
 def _read_owned_daily_qfq(
@@ -249,9 +266,12 @@ def _read_owned_daily_qfq(
         cutoff=cutoff,
     )
     if factors is None:
-        if _has_other_owned_licence_factor(conn, owner, lid, code, anchor, cutoff):
+        reason = _classify_qfq_gap(conn, owner, code, anchor, now)
+        if reason == "adjust_not_run" and _has_other_owned_licence_factor(
+            conn, owner, lid, code, anchor, cutoff
+        ):
             return _qfq_fallback(content, "adjust_licence_unbound")
-        return _qfq_fallback(content, _classify_qfq_gap(conn, owner, code, anchor, now))
+        return _qfq_fallback(content, reason)
     base = factors[anchor]
     expected = _expected_day(conn, now)
     items: list[dict[str, Any]] = []
