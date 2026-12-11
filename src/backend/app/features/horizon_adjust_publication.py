@@ -2,6 +2,7 @@
 
 from collections import defaultdict
 from collections.abc import Collection
+from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from typing import cast as typed_cast
 from uuid import UUID, uuid5
@@ -199,32 +200,42 @@ def _receipt_join() -> ColumnElement[bool]:
     )
 
 
-def _chain_heads(rows: dict[UUID, RowMapping], eligible: set[UUID]) -> list[RowMapping]:
-    if not eligible:
-        return []
-    if not any(row.mairui or _has_policy(row) for row in rows.values()):
-        revised = {rows[i].supersedes_id for i in eligible}
-        return [row for i, row in rows.items() if i in eligible and i not in revised]
-    revised = set()
-    visited = set()
+@dataclass(frozen=True)
+class ReportCandidate:
+    row: RowMapping
+    branches: int
+
+    @property
+    def id(self) -> UUID:
+        return typed_cast(UUID, self.row.id)
+
+
+def _chain_heads(
+    rows: dict[UUID, RowMapping], eligible: set[UUID],
+) -> list[ReportCandidate]:
+    revised: set[UUID] = set()
+    visited: set[UUID] = set()
     for head in eligible:
-        path = set()
-        current = head
+        path: set[UUID] = set()
+        current: UUID | None = head
         newer = rows[head].available_at
         while current is not None:
             node = rows.get(current)
-            if node is None or current in path or node.available_at > newer:
-                return []
+            if (node is None or current in path or node.available_at > newer
+                    or (current not in visited and not version_intact(node))):
+                # Preserve published candidates for the report's reader-refused classification.
+                branches = max(2, len(eligible))
+                return [ReportCandidate(rows[i], branches) for i in eligible]
             if current in visited:
                 break
-            if not version_intact(node):
-                return []
             path.add(current)
             newer = node.available_at
             current = node.supersedes_id
-            revised.add(current)
+            if current is not None:
+                revised.add(current)
         visited.update(path)
-    return [row for i, row in rows.items() if i in eligible and i not in revised]
+    heads = eligible - revised
+    return [ReportCandidate(rows[i], len(heads)) for i in heads]
 
 
 def report_selection(
@@ -236,7 +247,7 @@ def report_selection(
     cutoff: datetime,
     *,
     allowed_ids: Collection[UUID] | None = None,
-) -> tuple[list[RowMapping], UUID | None]:
+) -> tuple[list[ReportCandidate], UUID | None]:
     """Select PIT heads and the batch receipt in one database statement."""
     batch = (
         select(runs.id)

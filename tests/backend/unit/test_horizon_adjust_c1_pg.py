@@ -25,7 +25,7 @@ from app.features.horizon_adjust_identity import (
     event_key,
     observation_scope_key,
 )
-from app.features.horizon_zero_events import attestation_digest, zero_events
+from app.features.horizon_zero_events import ZeroProof, attestation_digest, zero_events
 from app.ingest import gbbq
 from app.ingest import horizon_adjust_inputs as inputs
 from app.ingest.adjusted_jnfh_package import (
@@ -281,16 +281,14 @@ def _mairui_payload(conn: Connection, *, scenario: str = "valid") -> af.Payload:
         "bars_final_fetched_at": _iso(db_at),
         "attestation_sha256": "b" * 64,
     }
-    payload = _source_payload(MAIRUI, evidence, attestation)
-    proof = zero_events(payload, LICENCE)
-    assert proof is not None
+    proof = ZeroProof(MAIRUI, evidence, attestation, D1, D2, DAYS)
     attestation["attestation_sha256"] = attestation_digest(proof)
-    return payload
+    return _source_payload(MAIRUI, evidence, attestation)
 
 
-def _reference(conn: Connection) -> RowMapping:
+def _reference(conn: Connection, day: date = D2, now: datetime = CLOCK) -> RowMapping:
     bar = (
-        conn.execute(select(daily_bars).filter_by(code=CODE, trade_date=D2, adj_type="none"))
+        conn.execute(select(daily_bars).filter_by(code=CODE, trade_date=day, adj_type="none"))
         .mappings()
         .one()
     )
@@ -300,7 +298,7 @@ def _reference(conn: Connection) -> RowMapping:
         licence=LICENCE,
         code=CODE,
         bar=bar,
-        now=CLOCK,
+        now=now,
     )
     return conn.execute(select(af.versions).where(c.id == ref_id)).mappings().one()
 
@@ -943,3 +941,418 @@ def test_owned_snapshot_binds_published_candidates_and_batch(
         assert rows[changed].known_events["batch_receipt_id"] == str(batch)
         assert owned.adjustment_context(rows[orig], OWNER, D2) == (frozenset(), cutoff)
         assert owned.adjustment_context(rows[changed], OWNER, D2) == (frozenset({version}), cutoff)
+
+
+def _inline_mairui() -> af.Payload:
+    jnfh_id, db_id = UUID(int=101), UUID(int=102)
+    evidence = {
+        "package_sha256": "a" * 64,
+        "jnfh_raw_payload_id": str(jnfh_id),
+        "hfq_span_sha256": "b" * 64,
+        "reconciled_days": len(DAYS),
+        "coverage_start": str(D1),
+        "coverage_end": str(D2),
+        "db_raw_payload_ids": [str(db_id)],
+        "db_receipts": [{"id": str(db_id), "st": str(PREV), "et": str(D2)}],
+    }
+    attestation = {
+        "basis": "licensed_vendor_dual_proof",
+        "trade_date": str(D2),
+        "licence_id": str(LICENCE),
+        "jnfh_fetched_at": _iso(_at(D2, 4)),
+        "bars_final_fetched_at": _iso(stamp(D2, 16)),
+    }
+    proof = ZeroProof(MAIRUI, evidence, attestation, D1, D2, DAYS)
+    attestation["attestation_sha256"] = attestation_digest(proof)
+    return _source_payload(MAIRUI, evidence, attestation)
+
+
+@pytest.mark.parametrize(
+    ("section", "field", "value", "reason"),
+    [
+        ("source", "package_sha256", "e" * 64, "zero_events_inconsistent"),
+        ("source", "jnfh_raw_payload_id", str(UUID(int=103)), "zero_events_inconsistent"),
+        ("source", "hfq_span_sha256", "e" * 64, "zero_events_inconsistent"),
+        ("evidence", "reconciled_days", 1, "zero_events_inconsistent"),
+        ("evidence", "db_raw_payload_ids", [], "zero_events_source"),
+        ("evidence", "db_receipts", [], "zero_events_source"),
+        ("attestation", "licence_id", str(UUID(int=103)), "zero_events_attestation"),
+        ("attestation", "jnfh_fetched_at", _iso(_at(D2, 3, 29)), "zero_events_attestation"),
+        ("attestation", "jnfh_fetched_at", _iso(stamp(D2, 30)), "zero_events_attestation"),
+        ("attestation", "bars_final_fetched_at", _iso(stamp(D2, 9)), "zero_events_attestation"),
+        ("attestation", "bars_final_fetched_at", _iso(stamp(D2, 30)), "zero_events_attestation"),
+        ("attestation", "attestation_sha256", "e" * 64, "zero_events_attestation"),
+        ("audit", "source_receipt", "e" * 64, "zero_events_inconsistent"),
+        ("attestation", "client_corroboration", {}, "zero_events_attestation"),
+    ],
+)
+def test_inline_mairui_truth_table(section: str, field: str, value: Any, reason: str) -> None:
+    payload = _inline_mairui()
+    audit = payload["integrity_audit"]
+    attestation = audit["source_attestation"]
+    assert zero_events(payload, LICENCE) is not None
+    attestation["client_corroboration"] = {"size": 4}
+    assert zero_events(payload, LICENCE) is not None
+    parts = {
+        "source": payload["zero_events_source"],
+        "evidence": audit["evidence"],
+        "attestation": attestation,
+        "audit": audit,
+    }
+    parts[section][field] = value
+    if section == "evidence":
+        audit["source_receipt"] = af.horizon_hash_v1(audit["evidence"])
+    with pytest.raises(ValueError, match=reason):
+        zero_events(payload, LICENCE)
+
+
+@pytest.mark.parametrize("case", ["unsorted", "duplicate", "reversed_window", "attestation_only"])
+def test_inline_mairui_refuses_partial_or_invalid_receipts(case: str) -> None:
+    payload = _inline_mairui()
+    audit = payload["integrity_audit"]
+    evidence = audit["evidence"]
+    descriptor = evidence["db_receipts"][0]
+    if case == "unsorted":
+        second = descriptor | {"id": str(UUID(int=99))}
+        evidence["db_raw_payload_ids"].append(second["id"])
+        evidence["db_receipts"].append(second)
+    elif case == "duplicate":
+        evidence["db_raw_payload_ids"].append(descriptor["id"])
+        evidence["db_receipts"].append(descriptor)
+    elif case == "reversed_window":
+        descriptor["st"] = str(D2 + timedelta(days=1))
+    else:
+        for marker in ("zero_events", "basis", "zero_events_source"):
+            payload.pop(marker)
+    audit["source_receipt"] = af.horizon_hash_v1(evidence)
+    with pytest.raises(ValueError, match="zero_events_source|zero_events_flag"):
+        zero_events(payload, LICENCE)
+
+
+def _row(conn: Connection, ident: UUID) -> RowMapping:
+    return conn.execute(select(af.versions).where(c.id == ident)).mappings().one()
+
+
+def _append_factor_fixture(
+    conn: Connection, base: UUID, *, version_hash: str | None = None, **edits: Any,
+) -> UUID:
+    # Construct an otherwise hashed stored row to exercise fail-closed readers.
+    excluded = {"id", "recorded_at", "version_hash"}
+    fields = {key: value for key, value in _row(conn, base).items() if key not in excluded}
+    fields.update(edits)
+    digest = version_hash if version_hash is not None else af.horizon_hash_v1(fields)
+    return conn.execute(
+        insert(af.versions)
+        .values(
+            **fields,
+            id=uuid4(),
+            version_hash=digest,
+        )
+        .returning(c.id)
+    ).scalar_one()
+
+
+def _selected(conn: Connection) -> list[publication.ReportCandidate]:
+    selected, _ = publication.report_selection(conn, OWNER, LICENCE, {CODE}, D2, stamp(D2, 30))
+    return selected
+
+
+def _first_zero(conn: Connection, source: str) -> UUID:
+    ref = _reference(conn)
+    payload = _mairui_payload(conn) if source == MAIRUI else _tdx_payload()
+    _receipt(conn, payload, ref)
+    ident = _write(conn, payload, ref)
+    if source == MAIRUI:
+        _witness(conn, ident, stamp(D2, 21))
+    return ident
+
+
+def _snapshot_candidates(
+    conn: Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[set[str], list[dict[str, Any]]]:
+    monkeypatch.setattr(owned, "covered", lambda *_: True)
+    snapshot_id, _ = owned.build_owned_snapshot(conn, OWNER, D2, now=stamp(D2, 30))
+    assert snapshot_id is not None
+    snapshot_row = (
+        conn.execute(
+            select(data_snapshots).where(
+                data_snapshots.c.id == snapshot_id,
+            )
+        )
+        .mappings()
+        .one()
+    )
+    return set(snapshot_row.known_events["eligible_version_ids"]), snapshot_row["items"][
+        "instruments"
+    ]
+
+
+@pytest.mark.parametrize("source", [TDX, MAIRUI])
+def test_nonoverlapping_same_key_fork_still_blocks_freeze(
+    world: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+) -> None:
+    monkeypatch.setattr(af, "_persisted_at", lambda _: CLOCK)
+    cutoff = stamp(D2, 30)
+    with world.begin() as conn:
+        root = _first_zero(conn, source)
+        head = _append_factor_fixture(conn, root, supersedes_id=root)
+        outside = deepcopy(_row(conn, root).payload)
+        outside.update(
+            coverage_start=str(PREV),
+            coverage_end=str(PREV),
+            trade_dates=[str(PREV)],
+            factors=[{"date": str(PREV), "value": "1"}],
+        )
+        sibling = _append_factor_fixture(conn, root, supersedes_id=root, payload=outside)
+        if source == MAIRUI:
+            _witness(conn, head, stamp(D2, 22))
+            _witness(conn, sibling, stamp(D2, 23))
+        assert {row.id: row.branches for row in _selected(conn)} == {head: 2, sibling: 2}
+        assert "report_adjustment" not in _freeze(conn, cutoff)
+        ids, instruments = _snapshot_candidates(conn, monkeypatch)
+        assert ids == {str(head), str(sibling)}
+        assert instruments and all("report_adjustment" not in item for item in instruments)
+
+
+@pytest.mark.parametrize(
+    "source, link",
+    [
+        (TDX, "cross_key"),
+        (TDX, "after_cutoff"),
+        (MAIRUI, "cross_key"),
+        (MAIRUI, "after_cutoff"),
+        (MAIRUI, "tampered_middle"),
+        (MAIRUI, "reversed_time"),
+    ],
+)
+def test_invalid_lineage_keeps_candidates_but_refuses_day_freeze(
+    world: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    source: str,
+    link: str,
+) -> None:
+    monkeypatch.setattr(af, "_persisted_at", lambda _: CLOCK)
+    cutoff = stamp(D2, 30)
+    with world.begin() as conn:
+        root = _first_zero(conn, source)
+        frozen = _freeze(conn, cutoff)
+        assert frozen["report_adjustment"]["version_id"] == str(root)
+        if link == "cross_key":
+            outside = deepcopy(_row(conn, root).payload)
+            outside["coverage_end"] = str(PREV)
+            parent = _append_factor_fixture(conn, root, source_key="different-key", payload=outside)
+        elif link in {"after_cutoff", "reversed_time"}:
+            parent = _append_factor_fixture(
+                conn,
+                root,
+                supersedes_id=root,
+                available_at=stamp(D2, 31 if link == "after_cutoff" else 22),
+            )
+        else:
+            parent = _append_factor_fixture(
+                conn, root, supersedes_id=root, version_hash="e" * 64,
+            )
+        head = _append_factor_fixture(conn, root, supersedes_id=parent)
+        if source == MAIRUI:
+            _witness(conn, head, stamp(D2, 23))
+        assert {x.id: x.branches for x in _selected(conn)}[head] == 2
+        assert "report_adjustment" not in _freeze(conn, cutoff)
+        assert adjustments.frozen_factors(conn, OWNER, CODE, D2, cutoff, frozen) == []
+        ids, instruments = _snapshot_candidates(conn, monkeypatch)
+        assert str(head) in ids
+        assert instruments and all("report_adjustment" not in item for item in instruments)
+
+
+def _event_factors() -> af.Payload:
+    return {
+        "coverage_start": str(D1),
+        "coverage_end": str(D2),
+        "trade_dates": list(map(str, DAYS)),
+        "factors": [{"date": str(D1), "value": "1"}, {"date": str(D2), "value": "1.25"}],
+        "issues": [],
+        "snapshot_sha256": event_key(MAIRUI, CODE, LICENCE),
+        "transform_version": TYPE,
+        "persisted_receipt": "c" * 64,
+        "algo_audit": {"fixture": True},
+        "integrity_audit": {"publication_policy": publication.PUBLICATION_POLICY},
+    }
+
+
+def test_licensed_event_pipeline_validates_package_at_each_entry(
+    world: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(af, "_persisted_at", lambda _: CLOCK)
+    cutoff = stamp(D2, 30)
+    with world.begin() as conn:
+        event = _licensed_event(conn)
+        ref = _reference(conn, D1)
+        payload = _event_factors()
+        key = payload["snapshot_sha256"]
+        args = {
+            "user_id": OWNER,
+            "code": CODE,
+            "data_date": D2,
+            "source_key": "cumulative",
+            "source_version": key,
+            "transform_version": TYPE,
+            "payload": payload,
+            "dependency_ids": [event, ref.id],
+        }
+        assert zero_events(payload, LICENCE) is None
+        with pytest.raises(ValueError, match="invalid_publication_policy"):
+            af.register_version(conn, licence_id=LICENCE, **args)
+        ident = af._store(
+            conn,
+            OWNER,
+            LICENCE,
+            CODE,
+            D2,
+            "cumulative",
+            key,
+            TYPE,
+            payload,
+            [_row(conn, event), ref],
+            None,
+            produced=True,
+        )
+
+        def direct(licence: UUID) -> list[af.Factor]:
+            return af.read_adjustment_factors(
+                conn,
+                user_id=OWNER,
+                licence_id=licence,
+                code=CODE,
+                dates=DAYS,
+                anchor=D2,
+                as_of=cutoff,
+                snapshot_sha256=key,
+                version_id=ident,
+            ).factors
+
+        assert direct(LICENCE) == []
+        _witness(conn, ident, stamp(D2, 22))
+        assert [factor["value"] for factor in direct(LICENCE)] == ["1", "1.25"]
+        frozen = _freeze(conn, cutoff)
+        assert frozen["report_adjustment"]["version_id"] == str(ident)
+        assert adjustments.frozen_factors(conn, OWNER, CODE, D2, cutoff, frozen)
+        other = uuid4()
+        with pytest.raises(ValueError, match="invalid_dependencies"):
+            af.register_version(conn, licence_id=other, **args)
+        assert direct(other) == []
+        different = {"security_code": CODE, "bars": frozen["bars"]}
+        adjustments.freeze(conn, OWNER, other, [different], list(map(str, DAYS)), cutoff)
+        assert "report_adjustment" not in different
+        original_active = adjustments.active_licence_id
+        monkeypatch.setattr(adjustments, "active_licence_id", lambda *_: other)
+        assert adjustments.frozen_factors(conn, OWNER, CODE, D2, cutoff, frozen) == []
+        monkeypatch.setattr(adjustments, "active_licence_id", original_active)
+
+        receipt_id = _row(conn, event).payload["package_receipt_id"]
+        conn.execute(
+            update(raw_payloads)
+            .where(
+                raw_payloads.c.id == UUID(receipt_id),
+            )
+            .values(body_hash="0" * 64)
+        )
+        with pytest.raises(ValueError, match="unverified_jnfh_dependency"):
+            af.register_version(conn, licence_id=LICENCE, **args)
+        with pytest.raises(ValueError, match="unverified_jnfh_dependency"):
+            af.produce_adjust_factors(
+                conn, user_id=OWNER, licence_id=LICENCE, code=CODE, trade_dates=DAYS,
+                ex_rights_version_ids=[event], daily_bar_version_ids=[ref.id],
+                transform_version=TYPE, algo_audit={"fixture": True}, integrity_audit={"fixture": True},
+            )
+        assert direct(LICENCE) == []
+        assert "report_adjustment" not in _freeze(conn, cutoff)
+        assert adjustments.frozen_factors(conn, OWNER, CODE, D2, cutoff, frozen) == []
+
+
+@pytest.mark.parametrize(
+    "scenario", ["event_dependency", "extra_bar", "factor", "attestation", "source_receipt"]
+)
+def test_mairui_zero_candidate_with_invalid_material_is_refused(
+    world: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    monkeypatch.setattr(af, "_persisted_at", lambda _: CLOCK)
+    cutoff = stamp(D2, 30)
+    with world.begin() as conn:
+        root = _first_zero(conn, MAIRUI)
+        before = _freeze(conn, cutoff)
+        assert before["report_adjustment"]["version_id"] == str(root)
+        row = _row(conn, root)
+        payload, deps = deepcopy(row.payload), list(row.dependency_ids)
+        if scenario == "event_dependency":
+            deps.append(_licensed_event(conn))
+        elif scenario == "extra_bar":
+            deps.append(_reference(conn, D1).id)
+        elif scenario == "factor":
+            payload["factors"][0]["value"] = "1.25"
+        elif scenario == "attestation":
+            payload["integrity_audit"]["source_attestation"]["attestation_sha256"] = "d" * 64
+        else:
+            payload["integrity_audit"]["source_receipt"] = "d" * 64
+        ident = _append_factor_fixture(
+            conn, root, supersedes_id=root, payload=payload, dependency_ids=deps
+        )
+        _witness(conn, ident, stamp(D2, 23))
+        assert "report_adjustment" not in _freeze(conn, cutoff)
+        before["report_adjustment"].update(
+            version_id=str(ident),
+            version_hash=_row(conn, ident).version_hash,
+            dependency_ids=sorted(map(str, deps)),
+        )
+        assert adjustments.frozen_factors(conn, OWNER, CODE, D2, cutoff, before) == []
+
+
+@pytest.mark.parametrize("scenario", ["rights_fork", "reference_revision"])
+def test_active_same_source_material_revision_refuses_freeze(
+    world: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+) -> None:
+    monkeypatch.setattr(af, "_persisted_at", lambda _: CLOCK)
+    cutoff = stamp(D2, 30)
+    with world.begin() as conn:
+        event = _licensed_event(conn)
+        ref = _reference(conn, D1)
+        payload = _event_factors()
+        ident = af._store(
+            conn,
+            OWNER,
+            LICENCE,
+            CODE,
+            D2,
+            "cumulative",
+            payload["snapshot_sha256"],
+            TYPE,
+            payload,
+            [_row(conn, event), ref],
+            None,
+            produced=True,
+        )
+        _witness(conn, ident, stamp(D2, 22))
+        frozen = _freeze(conn, cutoff)
+        assert frozen["report_adjustment"]["version_id"] == str(ident)
+        if scenario == "rights_fork":
+            sibling = _append_factor_fixture(conn, event, transform_version="alternative fixture")
+            assert sibling != event
+        else:
+            conn.execute(
+                update(daily_bars)
+                .where(
+                    daily_bars.c.code == CODE,
+                    daily_bars.c.trade_date == D1,
+                    daily_bars.c.adj_type == "none",
+                )
+                .values(fetched_at=stamp(D1, 16))
+            )
+            assert _reference(conn, D1, now=stamp(D2, 23)).supersedes_id == ref.id
+        assert "report_adjustment" not in _freeze(conn, cutoff)
+        assert adjustments.frozen_factors(conn, OWNER, CODE, D2, cutoff, frozen) == []
