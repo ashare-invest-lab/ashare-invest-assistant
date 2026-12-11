@@ -1,7 +1,9 @@
 /** T-F22：策略库最小查询（契约 §7.5）。 */
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiGet, apiPost } from './client';
-import type { Paged } from './types';
+import { qk, useMe } from './queries';
+import type { DailyReport, Paged } from './types';
+import { IS_MOCK } from '../lib/env';
 import type { StrategyInstance, StrategyInstanceCreate, StrategyInstanceCreated, StrategyTemplate, StrategyTracking, StrategyVersionDetail } from './strategyTypes';
 
 export const sk = { templates: ['strategies'] as const, instances: ['strategy-instances'] as const };
@@ -42,8 +44,21 @@ export const useStrategyDetailTracking = (strategyId: string, versionId: string,
     queryFn: ({ signal }) => apiGet<StrategyTracking>(`/strategies/${encodeURIComponent(strategyId)}/versions/${encodeURIComponent(versionId)}/tracking`, { scope }, signal),
     enabled: !!strategyId && !!versionId,
   });
-export const useStrategyInstances = () =>
-  useQuery({ queryKey: sk.instances, queryFn: ({ signal }) => fetchAllPages<StrategyInstance>('/strategy-instances', signal) });
+export const useStrategyInstances = (enabled = true) =>
+  useQuery({ queryKey: sk.instances, queryFn: ({ signal }) => fetchAllPages<StrategyInstance>('/strategy-instances', signal), enabled });
+
+/** Mount only when an empty signal view has confirmed an active instance. */
+export function useSignalGapReport(date: string | undefined) {
+  const me = useMe();
+  const owner = me.isSuccess && me.data.status === 'approved' && me.data.id.trim() ? me.data.id : undefined;
+  const report = useQuery({
+    queryKey: [...qk.dailyReport(date ?? ''), owner ?? (IS_MOCK ? 'mock' : undefined)],
+    queryFn: ({ signal }) => apiGet<DailyReport>(`/daily-reports/${encodeURIComponent(date!)}`, undefined, signal),
+    enabled: !!date && (!!owner || IS_MOCK),
+    retry: false,
+  });
+  return report.isSuccess && date && (owner || IS_MOCK) ? report.data : undefined;
+}
 
 export function useCreateStrategyInstance() {
   const qc = useQueryClient();

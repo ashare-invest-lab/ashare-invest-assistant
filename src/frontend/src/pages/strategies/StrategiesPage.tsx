@@ -4,6 +4,7 @@ import { Link } from 'react-router';
 import { Alert, Table, Tag } from 'antd';
 import type { Lifecycle } from '../../api/enums';
 import { useAccounts } from '../../api/accountQueries';
+import { useStrategyCards } from '../../api/strategyCardQueries';
 import { useCreateStrategyInstance, useInstanceTransition, useStrategyInstances, useStrategyTemplates } from '../../api/strategyQueries';
 import type { StrategyInstance, StrategyTemplate } from '../../api/strategyTypes';
 import { ErrorBox, Loading } from '../../components/common';
@@ -22,6 +23,7 @@ const RUNNABLE: readonly Lifecycle[] = ['published', 'observing'];
 export function StrategiesPage() {
   const tq = useStrategyTemplates();
   const iq = useStrategyInstances();
+  const cards = useStrategyCards(tq.isSuccess && tq.data.items.length === 0);
   const accounts = useAccounts();
   const create = useCreateStrategyInstance();
   const transition = useInstanceTransition();
@@ -65,7 +67,10 @@ export function StrategiesPage() {
     <div className="page-scroll" data-testid="strategies-page">
       <div className="page">
         <h2 className="page-title">策略库</h2>
-        <p className="muted">每个模板在主账户上启用后，每日按规则生成候选信号；模拟中的版本仅作模拟跟踪。</p>
+        <p className="muted">
+          每个模板在主账户上启用后，每日按规则生成候选信号；模拟中的版本仅作模拟跟踪。
+          {' '}<Link to="/strategy-cards" data-testid="strategies-cards-entry">阅读策略知识卡 ›</Link>
+        </p>
         {warnings.length ? <Alert type="warning" showIcon title={warnings.join('；')} style={{ margin: '8px 0' }} data-testid="instance-warnings" /> : null}
         {mutErr ? <ErrorBox error={mutErr} prefix="操作失败" /> : null}
         {/* 评审 m7：账户加载失败或还没有账户时说明开关为何不可用 */}
@@ -79,6 +84,16 @@ export function StrategiesPage() {
         ) : null}
         <Table<StrategyTemplate>
           size="small" rowKey="id" pagination={false} dataSource={tq.data.items}
+          locale={{ emptyText: (
+            <div data-testid="strategies-empty">
+              <p>当前暂无可启用的正式/观察期策略模板</p>
+              {cards.isPending ? <p>正在读取策略知识卡…</p> : null}
+              {cards.items.length > 0 ? (
+                <p>策略知识卡中已有 {cards.items.length}{cards.hasNextPage ? '+' : ''} 张研究卡（草稿或待晋级，通过晋级门禁前不可启用）</p>
+              ) : null}
+              <Link to="/strategy-cards" data-testid="strategies-to-cards">去阅读策略知识卡 ›</Link>
+            </div>
+          ) }}
           columns={[
             {
               title: '模板', key: 'name',
