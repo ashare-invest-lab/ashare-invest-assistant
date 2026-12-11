@@ -22,6 +22,7 @@ from app.features.horizon_adjust_publication import BATCH_STEP, BEIJING, decisio
 from app.ingest import adjustment_sources, egress
 from app.ingest.core import IngestCore
 from app.ingest.daily_bars_consumer import _halted
+from app.ingest.daily_bars_routine import routine_close_pending
 from app.ingest.daily_lists import DailyHaltError
 from app.ingest.horizon_vendor_daily import material_window, produce_vendor_close
 from app.ingest.horizon_vendor_inputs import (
@@ -35,6 +36,7 @@ from app.ingest.horizon_vendor_inputs import (
     require,
     require_unadjusted,
 )
+from app.ingest.state import Priority
 from app.ingest.upstream import Signal
 from app.marketdata.daily_bars import daily_universe
 from app.marketdata.daily_snapshot import active_licence_id, daily_bars_ready
@@ -156,7 +158,10 @@ class RequestAttempt:
 def _egress_refusal(code: str, now: datetime, deadline: datetime) -> str:
     if now >= deadline:
         return "derivation_outside_cutoff"
-    if code == "single_egress_not_held":
+    if code in {
+        "single_egress_not_held", "higher_priority_pending", "core_denied", "core_unavailable",
+        "wire_authorization_denied",
+    }:
         return "mairui_egress_busy"
     if code == "halt_present":
         return code
@@ -183,7 +188,15 @@ class PhaseContext:
     budget: RequestBudget
     stopped: str | None = None
 
-    def _authorize(self, code: str, *, wire: bool) -> None:
+    def _close_wire_ready(self, conn: Connection, now: datetime) -> bool:
+        return (
+            self.phase == "close"
+            and _at(self.anchor, 17, 20) <= now < self.deadline
+            and daily_bars_ready(conn, self.owner, self.anchor)[0]
+            and not routine_close_pending(conn, now)
+        )
+
+    def _authorize(self, code: str, *, wire: bool, priority: Priority = Priority.P2) -> None:
         require(self.enabled(), "adjustment_disabled")
         now = self.clock()
         limit = self.deadline if wire else decision_cutoff(self.anchor)
@@ -192,7 +205,15 @@ class PhaseContext:
         with self.engine.connect() as conn:
             if _halted(conn, is_routine=True) or _halted(conn, is_routine=False):
                 raise egress.EgressDenied("halt_present")
-            require(active_licence_id(conn, self.owner, now) == self.licence, "licence_unavailable")
+            if wire:
+                adjustment_sources.require_wire_licence(conn, self.owner, self.licence, now)
+                if priority == Priority.P1 and not self._close_wire_ready(conn, now):
+                    raise egress.EgressDenied("higher_priority_pending")
+            else:
+                require(
+                    active_licence_id(conn, self.owner, now, include_paused=True) == self.licence,
+                    "licence_unavailable",
+                )
             require(code in daily_universe(conn, self.owner, self.anchor), "owned_scope_required")
 
     def _fetch(self, code: str, start: date | None) -> tuple[bytes, datetime]:
@@ -200,8 +221,11 @@ class PhaseContext:
             raise VendorRefusedError(self.stopped)
         self.budget.check()
 
+        with self.engine.connect() as conn:
+            priority = Priority.P1 if self._close_wire_ready(conn, self.clock()) else Priority.P2
+
         def authorize() -> None:
-            self._authorize(code, wire=True)
+            self._authorize(code, wire=True, priority=priority)
 
         attempt = RequestAttempt(self.budget, self.clock, self.pause, authorize)
         source = self.source_factory(
@@ -214,6 +238,7 @@ class PhaseContext:
             attempt.begin,
             attempt.receive,
             self.deadline,
+            priority=priority,
         )
         timeout = "mairui_upstream_timeout_jnfh" if start is None else "mairui_upstream_timeout_db"
         malformed = "mairui_jnfh_malformed" if start is None else "mairui_hfq_malformed"
@@ -234,7 +259,13 @@ class PhaseContext:
                 ):
                     self.pause(_MIN_REQUEST_GAP.total_seconds())
                     continue
-                reason = _egress_refusal(exc.code, self.clock(), self.deadline)
+                cause = exc.code
+                if cause == "wire_authorization_denied" and self.clock() < self.deadline:
+                    try:
+                        authorize()
+                    except egress.EgressDenied as denied:
+                        cause = denied.code
+                reason = _egress_refusal(cause, self.clock(), self.deadline)
                 raise VendorRefusedError(reason) from None
             except (DailyHaltError, OSError):
                 reason = (
@@ -432,14 +463,13 @@ def run_vendor_adjustment_batch(
     deadline = _at(anchor, 17, 0) if phase == "prefetch" else _at(anchor, 17, 28, 30)
     limit = deadline if phase == "prefetch" else decision_cutoff(anchor)
     with engine.connect() as conn:
-        licence = active_licence_id(conn, owner, started)
+        licence = active_licence_id(conn, owner, started, include_paused=True)
         universe = _ordered_universe(conn, owner, anchor)
         trading = conn.scalar(
             select(trading_calendar.c.is_open).where(
                 trading_calendar.c.date == anchor,
             )
         )
-        ready = phase == "prefetch" or daily_bars_ready(conn, owner, anchor)[0]
     blocked = None
     if trading is not True:
         blocked = "window_calendar_incomplete"
@@ -447,8 +477,6 @@ def run_vendor_adjustment_batch(
         blocked = "derivation_outside_cutoff"
     elif licence is None:
         blocked = "licence_unavailable"
-    elif not ready:
-        blocked = "reference_bar_required"
     outcomes: dict[str, str] = {}
     if blocked is not None or licence is None:
         return _terminal(

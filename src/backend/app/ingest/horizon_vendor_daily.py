@@ -405,7 +405,9 @@ def produce_vendor_close(
         lock_observation(conn, owner, MAIRUI, code, licence)
         seen = af._persisted_at(conn)
         require(seen < cutoff, "derivation_outside_cutoff")
-        af._require_owned_close_scope(conn, owner, licence, code, anchor, seen)
+        af._require_owned_close_scope(
+            conn, owner, licence, code, anchor, seen, local_vendor_derivation=True,
+        )
         _same_package(conn, code, licence, anchor, package, seen)
         heads = register_package_observation(
             conn, owner, licence, code, anchor, package, floor, seen
@@ -430,7 +432,9 @@ def produce_vendor_close(
         lock_observation(conn, owner, MAIRUI, code, licence)
         seen = af._persisted_at(conn)
         require(seen < cutoff, "derivation_outside_cutoff")
-        af._require_owned_close_scope(conn, owner, licence, code, anchor, seen)
+        af._require_owned_close_scope(
+            conn, owner, licence, code, anchor, seen, local_vendor_derivation=True,
+        )
         _same_package(conn, code, licence, anchor, package, seen)
         materials = vendor_bar_evidence(
             conn,

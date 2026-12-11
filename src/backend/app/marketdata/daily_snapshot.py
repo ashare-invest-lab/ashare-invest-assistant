@@ -267,10 +267,12 @@ def adjustment_context(
             stamp(context["eval_cutoff"]))
 
 
-def active_licence_id(conn: Connection, owner: uuid.UUID, now: dt.datetime) -> uuid.UUID | None:
+def active_licence_id(
+    conn: Connection, owner: uuid.UUID, now: dt.datetime, *, include_paused: bool = False,
+) -> uuid.UUID | None:
     """``owner``'s currently usable active licence (also used by owned daily reads)."""
     v = licence_status.c
-    return conn.execute(
+    stmt = (
         select(v.id)
         .select_from(licence_status.outerjoin(licence_holds, licence_holds.c.user_id == v.user_id))
         .where(
@@ -278,10 +280,12 @@ def active_licence_id(conn: Connection, owner: uuid.UUID, now: dt.datetime) -> u
             v.deleted_at.is_(None),
             v.status == "active",
             licence_holds.c.user_id.is_(None),
-            or_(v.paused_until.is_(None), v.paused_until <= now),
             or_(v.expires_on.is_(None), v.expires_on >= now.astimezone(BEIJING).date()),
         )
-    ).scalar_one_or_none()
+    )
+    if not include_paused:
+        stmt = stmt.where(or_(v.paused_until.is_(None), v.paused_until <= now))
+    return conn.execute(stmt).scalar_one_or_none()
 
 
 def _mairui_unbound(row: object, active: uuid.UUID | None) -> bool:

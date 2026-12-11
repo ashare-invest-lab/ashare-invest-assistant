@@ -305,6 +305,8 @@ tests:
   - {"file": "tests/backend/unit/test_g20_t003_mairui_fq_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "isolated PostgreSQL via isolated_pg", "Alembic upgrade head", "fictional 999991-999995", "fake transport; egress guard"], "unverified": false}
   - {"file": "tests/backend/unit/test_gdata_a1b_adjust_factors.py", "group": "parallel", "keywords": ["synthetic payloads", "metadata and OpenAPI only"], "unverified": false}
   - {"file": "tests/backend/unit/test_horizon_vendor_c2_pg.py", "group": "serial_pg", "keywords": ["isolated PG", "fictional licensed adjustments and fake wire"], "unverified": false}
+  - {"file": "tests/backend/unit/test_horizon_vendor_cutoff_pg.py", "group": "serial_pg", "keywords": ["isolated PG", "physical advisory locks and deferred commit", "fictional adjustments"], "unverified": false}
+  - {"file": "tests/backend/unit/test_horizon_vendor_egress_pg.py", "group": "serial_pg", "keywords": ["isolated PG", "real lease and limiter", "fake HTTPS"], "unverified": false}
   - {"file": "tests/backend/unit/test_horizon_adjust_c1_pg.py", "group": "serial_pg", "keywords": ["isolated PG", "fictional Horizon proofs"], "unverified": false}
   - {"file": "tests/backend/unit/test_adjustment_evidence.py", "group": "parallel", "keywords": ["fictional codes", "fake egress", "local private files"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_adjustment_s1_pg.py", "group": "serial_pg", "keywords": ["isolated PG", "synthetic GBBQ", "two-session atomic replacement"], "unverified": false}

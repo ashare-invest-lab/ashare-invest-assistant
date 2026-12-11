@@ -72,7 +72,7 @@
 
 ### 3.1 `#939` 生产回调、回执升级、换证占键与 `d/b` 准入判据
 
-1. **取数计数与回调**（`MairuiAdjustmentSource`，`#939@18718422`）：标的上限 `cap` 与原始请求预算分开。每批每阶段（预取、收盘）请求预算 `request_cap=200`，测试可向下取值；重锚、分段均消耗新请求配额。一次请求对象持有自己的领取状态，租约失败可按 §3.3 重试，仍未领取。`authorize` 只复核开关、时窗、本人宇宙/证照、暂停等凭据条件，**不以全批已领数拒掉已领取请求**；`begin_attempt` 在获 lease 后、入统一出口前原子领取一次并记尝试，未领取且计数已满才拒（第 N 次可发、第 N+1 次拒）。`receive` 暂存原始字节并在实际收到时采 `clock()`，由 `EgressResult` 决定能否受理；构造函数的 `clock` 与阶段 `deadline` 同用带时区时钟。耗尽后只对仍需外呼的标的记未完成，按码记 `cap_overflow_deferred`，批次 partial。
+1. **取数计数与回调**（`MairuiAdjustmentSource`，`#939@18718422`）：标的上限 `cap` 与原始请求预算分开。每批每阶段（预取、收盘）请求预算 `request_cap=200`，测试可向下取值；重锚、分段均消耗新请求配额。一次请求对象持有自己的领取状态，租约失败可按 §3.3 重试，仍未领取。`authorize` 只复核开关、时窗、本人宇宙/证照、暂停等凭据条件，**不以全批已领数拒掉已领取请求**；`begin_attempt` 在获 lease 后、入统一出口前原子领取一次并记尝试，未领取且计数已满才拒（第 N 次可发、第 N+1 次拒）。`receive` 暂存原始字节并在实际收到时采 `clock()`，由 `EgressResult` 决定能否受理；构造函数的 `clock` 与阶段 `deadline` 同用带时区时钟。耗尽后只对仍需外呼的标的记未完成，按码记 `cap_overflow_deferred`，批次 partial。 采证 CLI 与预取默认 `Priority.P2`。收盘取数仅在当日日线就绪且无可执行例行在途时用 `P1`，并在发前复核。
    - **统一正文与收口**：只处理 HTTP 200 且 `Signal.OK`；严核 JSON（拒重复键、非有限数），用无浮点损失的 Decimal 解析。在同一事务先插入 `raw_payloads(status="200:pending")`（JNFH 用端点模板 `JNFH` 和 `jnfh_params_hash(licence,code)`），以 `RETURNING body::text` 从 **实际 JSONB** 回读，再用 Decimal 复解和 `encode_json` 生成正文摘要、规范包及事件集。写验均消费这份规范形态，涵盖指数值入库被改写（如 `1e2→100`）。保留真实接收时刻，回包不能出日志。
    - **即时外键次序**：取得 pending 原始行 UUID 后，才写绑定该行的规范权息（或经唯一 d/b 写口落行情），最后更新对应行 `body_hash` 与 `status="200:processed"`，一次提交；解析/校验失败只记非 processed 结果，写入阶段异常回滚，不留半套权息或可消费回执。供验证器查历史的已处理行读法兼容旧哈希；保留事件首次原件。
 2. **`daily_bars` 换证占键与 `d/b` 行准入（闭合 `market.py:383` 主键约束）**：
@@ -108,9 +108,9 @@
 
 - **配额与可注入 `CAP`**：全系统共享 `5,000 单位/分`；`15:35–17:00` 错峰预取 `jnfh`；`17:15` 等 `daily_bars_ready()` 后（净窗 `17:20–17:28:30` 510 秒）按「持仓优先 → 自选代码升序」跑增量 `d/b` 与本地派生。典型 `M<=30` 全系统同窗 `<=75 单位`（`1.5%`）；上限参数 `cap: int = DAILY_ADJUST_MAIRUI_CAP`（默认 `200`，支持配置／函数入参注入供 5 虚构码测试 `cap=4`），配速 `<=120 次/分`（同窗合计 `<=750 单位`，`15%`）。超出 `cap` 的第 `cap+1..len(U)` 只逐码记 `cap_overflow_deferred`、批量终态 `partial`，**与截止余量均不算全量完成**，验收按全集 `|U_pass|/|U|` 实报。
 - **三类发前出网拒绝与在途超时的精确映射**（对齐 `egress.py:230-250, 602-625, 886-940`）：
-  1. `single_egress_not_held` 在未获租约时立返，不取 slot、不记领取；仅在阶段截止前最多 3 次 0.5 秒短退避。等待跨截止报 `derivation_outside_cutoff`，截止前耗尽统一报 `mairui_egress_busy → adjust_proof_missing`。
-  2. `shared_pause/shared_rate_limited/halt_present` 不重试，停止本批后续外呼并记录 `mairui_rate_or_pause_denied` 或 `halt_present`，日报归 `adjust_proof_missing`。区分未取 slot、已取未记 wire、已预扣但未发送；前者无退槽，后两者由现役出口 settle 释放或退款，调用方不重复结算。已齐材料按既有边界可纯本地派生。
-  3. `wire_authorization_denied` 在入 wire 前按当前阶段截止复核。到时未发记 `derivation_outside_cutoff` 并停发；尚在窗内则按撤证/授权等实际原因拒绝，不能把所有该错误当作过期。预扣未发由现役 `authorization_refused=True` 退款，0 次 socket。真实在途超时与断流跨阶段截止禁重试，结算早于 17:30 记端点 timeout，逾时记截止。
+  1. `single_egress_not_held` 在未获租约时立返，不取 slot、不记领取；仅在阶段截止前最多 3 次 0.5 秒短退避。等待跨截止报 `derivation_outside_cutoff`，截止前耗尽统一报 `mairui_egress_busy → adjust_proof_missing`。 例行让行、已排队高优先级及调度拒绝（`higher_priority_pending/core_denied/core_unavailable`）直接记同一忙码，保留后续逐码机会。
+  2. `shared_pause/shared_rate_limited/halt_present` 不重试，停止本批后续外呼并记录 `mairui_rate_or_pause_denied` 或 `halt_present`，日报归 `adjust_proof_missing`。区分未取 slot、已取未记 wire、已预扣但未发送；前者无退槽，后两者由现役出口 settle 释放或退款，调用方不重复结算。已齐材料按既有边界可纯本地派生。 证照的临时出网退避同样记 `mairui_rate_or_pause_denied`，保留有效证照下的本地派生。
+  3. `wire_authorization_denied` 在入 wire 前按当前阶段截止复核。到时未发记 `derivation_outside_cutoff` 并停发；窗内复核暂停、撤证、HALT 与例行状态，无法归入具体状态的授权拒绝记 `mairui_egress_busy`。预扣未发由现役 `authorization_refused=True` 退款，0 次 HTTP 发送。真实在途超时与断流跨阶段截止禁重试，结算早于 17:30 记端点 timeout，逾时记截止。
 - **派生、提交后可见凭据及读侧资格（C1 定查询与守卫，C2 接生产）**：
   - 麦蕊有／零事件事务二设置本地 `lock_timeout=3s/statement_timeout=5s`。双锁后、INSERT 后、事务退出前均用独立 `clock_timestamp()` 检查早于 17:30。越界回滚事务二的裁决、参考版本和派生行，事务一保持。开闸实测排空预算，可能提前 wire_deadline；定时器和日报独立调度。复核至提交存在跨点窗口。裁定卡 §5 探针 (c) 的慢结算、最终写前越界注入均先于末次时钟检查，仍须回滚并断言事务二物理零新增。若仅 COMMIT 在末次检查后跨点，物理行可能存在但发布资格严格为零，首次迟到冻结也必须排除。两种情形分别验收。
   - 事务二成功后，专用生产者用**独立已提交读事务**按 ID 读取并核对完整派生行，再以**下一条 SQL**采 DB `clock_timestamp()` 得 `seen_committed_at`。只有已读见同一用户/证照/码/锚点、同一 ID 和 hash，且 `available_at <= seen_committed_at < anchor 17:30+08:00`，才追加 `pipeline_runs` 发布凭据。凭据固定 `id=uuid5(version_id,"daily_adjustment.publication")`、`kind="daily_batch"/step="daily_adjustment.publication"/status="ok"/run_date=anchor`、`finished_at=seen_committed_at`，stats 绑定上述身份、ID、hash。只追加，重复同身份沿首条；缺失、失败、迟到、进程中断均不发布，可在截点前重新观察，过点禁止补签。凭据事务即使晚些可见，时间也证明**派生事务**已在截点前提交；凭据尚不可见的快照不补录。

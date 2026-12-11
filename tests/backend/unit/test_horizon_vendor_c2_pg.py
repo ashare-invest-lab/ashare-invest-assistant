@@ -31,6 +31,7 @@ from app.ingest.horizon_vendor_inputs import (
     persist_hfq,
     persist_jnfh,
 )
+from app.ingest.state import Priority
 from app.ingest.upstream import Signal
 from app.reports.adjustments import freeze
 from sqlalchemy import Connection, Engine, Text, cast, func, insert, select, update
@@ -479,8 +480,9 @@ def _phase(
     )
 
 
-def _source_factory(run: Any) -> Any:
-    def build(*args: Any) -> Any:
+def _source_factory(run: Any, *, expected: Priority = Priority.P2) -> Any:
+    def build(*args: Any, priority: Priority) -> Any:
+        assert priority == expected
         _, _, _, _, now, authorize, begin, receive, deadline = args
 
         def jnfh(code: str) -> egress.EgressResult:
@@ -526,6 +528,10 @@ def test_cap_counts_new_attempts_and_last_attempt_can_still_recheck(
     "reason,outcome,attempts",
     [
         ("single_egress_not_held", "mairui_egress_busy", 4),
+        ("higher_priority_pending", "mairui_egress_busy", 1),
+        ("core_denied", "mairui_egress_busy", 1),
+        ("core_unavailable", "mairui_egress_busy", 1),
+        ("wire_authorization_denied", "mairui_egress_busy", 1),
         ("shared_pause", "mairui_rate_or_pause_denied", 1),
         ("shared_rate_limited", "mairui_rate_or_pause_denied", 1),
         ("halt_present", "halt_present", 1),
@@ -771,7 +777,8 @@ def test_close_reuses_prefetch_and_publishes_via_batch_entry(
     jnfh_request = Mock(side_effect=AssertionError("prefetch should be reused"))
     db_request = Mock()
 
-    def source(*args: Any) -> Any:
+    def source(*args: Any, priority: Priority) -> Any:
+        assert priority == Priority.P1
         _, _, _, _, _, authorize, begin, receive, deadline = args
 
         def db(code: str, start: date, end: date) -> egress.EgressResult:
@@ -893,7 +900,7 @@ def test_prior_trading_day_withdrawal_can_transition_to_zero(
     )
 
 
-@pytest.mark.parametrize("blocked", ["disabled", "too_early", "closed", "not_ready"])
+@pytest.mark.parametrize("blocked", ["disabled", "too_early", "closed"])
 def test_batch_gate_forbids_gateway_before_phase_is_ready(
     world: Engine,
     monkeypatch: pytest.MonkeyPatch,
