@@ -9,6 +9,7 @@ import { useMarketOverview, useSectorFlows } from '../../api/marketQueries';
 import type { SectorFlow, SectorKind } from '../../api/marketTypes';
 import type { MarketOverview } from '../../api/types';
 import { DataStatusTag, ErrorBox, GapNote, Loading } from '../../components/common';
+import { isPlannedMarketGap } from '../../features/daily/gapFields';
 import { GAP_REASON, INDUSTRY_TAXONOMY, PROVIDER, REGIME, SESSION } from '../../i18n/labels';
 import { fmtAmount, fmtClock, fmtNum, fmtTime, pctClass, signed } from '../../lib/format';
 import { PriceChartPanel } from '../stock/PriceChartPanel';
@@ -35,6 +36,27 @@ function LiveMarket({ openLocal }: { openLocal: (view: 'file' | 'registered') =>
   const pickedIndex = m.indices.find((i) => i.security_code === picked);
   if (picked !== null && !pickedIndex && !q.isPlaceholderData) setPicked(null);
   const selected = pickedIndex ?? m.indices[0];
+  const visibleIndexCodes = new Set(selected ? m.indices.map((i) => i.security_code) : []);
+  const primaryGaps: typeof m.gaps = [];
+  const foldedGaps: typeof m.gaps = [];
+  for (const g of m.gaps) {
+    const idxCode = g.key.startsWith('market.indices.') ? g.key.slice('market.indices.'.length) : '';
+    const foldedIndex = Boolean(idxCode) && g.reason !== 'data_licence_unavailable' && visibleIndexCodes.has(idxCode);
+    if (isPlannedMarketGap(g) || foldedIndex) foldedGaps.push(g);
+    else primaryGaps.push(g);
+  }
+  const marketGapAfter = foldedGaps.length > 0 ? (
+    <details className="report-gap-planned" data-testid="market-gap-tier-planned">
+      <summary className="focusable">待接入参数或分卡已展示说明（{foldedGaps.length} 项）</summary>
+      <div>
+        {foldedGaps.map((g, i) => (
+          <span key={`${g.key}-${i}`} data-reason={g.reason}>
+            {i ? '；' : ''}{labelOf(GAP_REASON, g.reason) ?? '未知'}（{g.message}）
+          </span>
+        ))}
+      </div>
+    </details>
+  ) : undefined;
   return (
     <div className="page-scroll market-page" data-testid="market-page">
       <div className="mk-head">
@@ -52,7 +74,14 @@ function LiveMarket({ openLocal }: { openLocal: (view: 'file' | 'registered') =>
           <Link to={`/daily-reports/${m.trade_date}#report-context`}>查看 {m.trade_date} 盘后日报</Link>
         )}
       </div>
-      <GapNote status={m.data_status} gaps={m.gaps} asOf={m.data_as_of} testId="market-gap-note" />
+      <GapNote
+        status={m.data_status}
+        gaps={primaryGaps}
+        asOf={m.data_as_of}
+        testId="market-gap-note"
+        emptySummary={foldedGaps.length > 0 ? '市场主链行情正常，待接入参数或分卡说明已折叠' : undefined}
+        after={marketGapAfter}
+      />
       <MarketBasis m={m} />
       {selected ? (
         <div className="index-strip" role="list" aria-label="主要指数">

@@ -114,12 +114,17 @@ const NOTE_STATUS: readonly DataStatus[] = ['stale', 'partial', 'unavailable'];
  * 正文里可见的缺数 / 过期原因（评审 T-F22a M2）：stale / partial / unavailable 或有 gaps 时显示。
  * 原因含 data_licence_unavailable 时附“去设置数据证书”链接。
  */
-export function GapNote({ status, gaps, asOf, testId = 'gap-note' }: { status: DataStatus; gaps: Gap[]; asOf?: unknown; testId?: string }) {
-  if (!gaps.length && !NOTE_STATUS.includes(status)) return null;
+export function GapNote({
+  status, gaps, asOf, testId = 'gap-note', emptySummary, after,
+}: {
+  status: DataStatus; gaps: Gap[]; asOf?: unknown; testId?: string; emptySummary?: string; after?: ReactNode;
+}) {
+  if (!gaps.length && !after && !NOTE_STATUS.includes(status)) return null;
   if (isNotApplicable(gaps)) {
     return (
       <div className="gap-note na small" role="note" aria-label="数据状态说明" data-testid={testId} data-status="not_applicable">
         <b>不适用</b>：该证券类型没有此类数据{gaps[0].message ? `（${gaps[0].message}）` : ''}
+        {after}
       </div>
     );
   }
@@ -133,13 +138,14 @@ export function GapNote({ status, gaps, asOf, testId = 'gap-note' }: { status: D
   return (
     <div className="gap-note small" role="note" aria-label="数据状态说明" data-testid={testId} data-status={status}>
       <b>{head}</b>
-      {gaps.length ? '：' : null}
+      {gaps.length ? '：' : emptySummary ? `：${emptySummary}` : null}
       {gaps.map((g, i) => (
         <span key={`${g.key}-${i}`} data-reason={g.reason}>
           {i ? '；' : ''}{ownValue(GAP_REASON, g.reason, '未知')}（{g.message}）
         </span>
       ))}
       {licence ? <> <Link to="/settings/data-licence" data-testid="gap-licence-link">去设置数据证书 ›</Link></> : null}
+      {after}
     </div>
   );
 }
@@ -154,7 +160,7 @@ export function ConfidenceTag({ c }: { c: Confidence }) {
 }
 
 /** 成功响应为空时的统一说明；不复用错误或加载态，也不把无记录解释为零风险。 */
-export function EmptyState({ title, description }: { title: string; description: string }) {
+export function EmptyState({ title, description }: { title: string; description: ReactNode }) {
   return <div className="page-empty-state" role="status" aria-label={title} data-state="empty">
     <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={<><strong>{title}</strong><p>{description}</p></>} />
   </div>;
