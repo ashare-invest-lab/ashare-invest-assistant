@@ -169,11 +169,42 @@ def _pn06_calendar_isolation(engine):
             _remove_owned_calendar_rows(connection, baseline)
 
 
+def _security_codes(connection):
+    return set(connection.scalars(select(securities.c.code)))
+
+
+def _remove_owned_security_rows(connection, baseline):
+    owned = _security_codes(connection) - baseline
+    if owned:
+        connection.execute(delete(securities).where(securities.c.code.in_(owned)))
+
+
+@contextmanager
+def _pn06_securities_isolation(engine):
+    with engine.begin() as connection:
+        baseline = _security_codes(connection)
+    try:
+        yield
+    finally:
+        with engine.begin() as connection:
+            _remove_owned_security_rows(connection, baseline)
+
+
+@pytest.fixture(scope="module")
+def pn06_securities_isolation(pn06_engine):
+    # 同一分片进程共用一个库（session 级 pg_url）。_base() 播种且有用例提交的 market.securities 行
+    # 在模块结束时删除，基线里已有的行保持不变；否则后跑的模块对同一虚构码做普通 INSERT 会撞主键。
+    # 由首个用到数据库的用例进入，纯 unit 用例不触发。
+    with _pn06_securities_isolation(pn06_engine):
+        yield
+
+
 @pytest.fixture(autouse=True)
 def pn06_clean(request):
     if request.node.get_closest_marker("unit"):
         yield
         return
+    request.getfixturevalue("pn06_securities_isolation")
     pn06_engine = request.getfixturevalue("pn06_engine")
     # 只清本组新增的日历行和可变行情；预存行与其他测试资产保持不变。
     with _pn06_calendar_isolation(pn06_engine):
@@ -229,6 +260,57 @@ def test_pn06_calendar_isolation_preserves_preexisting_and_cleans_exception(pn06
         assert connection.execute(
             select(trading_calendar.c.date).where(trading_calendar.c.date == exceptional)
         ).first() is None
+
+
+def test_pn06_securities_isolation_preserves_preexisting_and_cleans_exception(pn06_engine):
+    preserved, own, exceptional = "999991.SH", "999992.SH", "999993.SH"
+
+    def _seed(code):
+        with pn06_engine.begin() as connection:
+            connection.execute(
+                pg_insert(securities)
+                .values(
+                    code=code,
+                    type="stock",
+                    name="合成" + code,
+                    exchange="SH",
+                    board="main",
+                    listing_status="listed",
+                )
+                .on_conflict_do_nothing()
+            )
+
+    def _row(code):
+        with pn06_engine.begin() as connection:
+            return connection.execute(
+                select(securities.c.code, securities.c.name).where(securities.c.code == code)
+            ).one()
+
+    with pn06_engine.begin() as connection:
+        preexisting = _security_codes(connection)
+    try:
+        _seed(preserved)
+        original = _row(preserved)
+        with _pn06_securities_isolation(pn06_engine):
+            _seed(own)
+        with pn06_engine.begin() as connection:
+            assert _security_codes(connection) == preexisting | {preserved}
+        assert _row(preserved) == original
+
+        with pytest.raises(RuntimeError, match="synthetic cleanup probe"), _pn06_securities_isolation(
+            pn06_engine
+        ):
+            _seed(exceptional)
+            raise RuntimeError("synthetic cleanup probe")
+        with pn06_engine.begin() as connection:
+            assert _security_codes(connection) == preexisting | {preserved}
+        assert _row(preserved) == original
+    finally:
+        # 只删本用例新建的行；库里原有的行（preserved 若已存在也在内）保持不变。
+        created = {preserved, own, exceptional} - preexisting
+        if created:
+            with pn06_engine.begin() as connection:
+                connection.execute(delete(securities).where(securities.c.code.in_(created)))
 
 
 @pytest.fixture(autouse=True)
