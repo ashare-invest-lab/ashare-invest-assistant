@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import Connection, select
@@ -57,16 +58,27 @@ def personal_close(conn: Connection, item: RowMapping) -> bool:
     return is_b1_1719(item) or routine(conn, item)
 
 
-def routine_close_pending(conn: Connection, now: dt.datetime) -> bool:
-    """Check the durable personal queue across licences at the same business time."""
+def routine_close_pending(
+    conn: Connection,
+    now: dt.datetime,
+    *,
+    owner: UUID | None = None,
+    licence: UUID | None = None,
+    code: str | None = None,
+) -> bool:
+    """Check the personal close queue, optionally scoped to a missing reference bar."""
     from app.master.vendor import licence_available
 
-    rows = conn.execute(ITEMS.where(
+    query = ITEMS.where(
         outbox.c.trade_date == now.astimezone(BEIJING).date(), outbox.c.batch_kind == "daily",
         outbox.c.status.in_(("pending", "running")),
-    )).mappings()
+    )
+    if owner is not None:
+        query = query.where(outbox.c.user_id == owner)
+    if licence is not None:
+        query = query.where(outbox.c.source_licence_id == licence)
     return any(
-        is_b1_1719(row)
-        or (routine(conn, row) and licence_available(conn, row["source_licence_id"], now))
-        for row in rows
+        (code is None or row["stats"]["codes_filter"] == [code]) if is_b1_1719(row)
+        else (routine(conn, row) and licence_available(conn, row["source_licence_id"], now))
+        for row in conn.execute(query).mappings()
     )

@@ -11,6 +11,7 @@ from typing import Literal
 from uuid import UUID
 
 from sqlalchemy import Connection, Engine, insert, select
+from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.aggregates.service import select_account
@@ -44,6 +45,7 @@ from app.marketdata.daily_snapshot import active_licence_id, daily_bars_ready
 DAILY_ADJUST_MAIRUI_CAP = 200
 DAILY_ADJUST_REQUEST_CAP = 200
 _MIN_REQUEST_GAP = timedelta(seconds=0.5)
+_MAX_EGRESS_WAITS = 3
 _STOP_CODES = {
     "adjustment_disabled",
     "derivation_outside_cutoff",
@@ -225,7 +227,15 @@ class PhaseContext:
                 )
             require(code in daily_universe(conn, self.owner, self.anchor), "owned_scope_required")
 
-    def _fetch(self, code: str, start: date | None) -> tuple[bytes, datetime]:
+    def _pause_for_retry(self, waits: int) -> bool:
+        if waits >= _MAX_EGRESS_WAITS or self.clock() + _MIN_REQUEST_GAP >= self.deadline:
+            return False
+        self.pause(_MIN_REQUEST_GAP.total_seconds())
+        return True
+
+    def _fetch(
+        self, code: str, start: date | None, *, waits_used: int = 0,
+    ) -> tuple[bytes, datetime]:
         if self.stopped is not None:
             raise VendorRefusedError(self.stopped)
         self.budget.check()
@@ -250,7 +260,7 @@ class PhaseContext:
         )
         timeout = "mairui_upstream_timeout_jnfh" if start is None else "mairui_upstream_timeout_db"
         malformed = "mairui_jnfh_malformed" if start is None else "mairui_hfq_malformed"
-        for tries in range(4):
+        for tries in range(waits_used, _MAX_EGRESS_WAITS + 1):
             try:
                 authorize()
                 response = (
@@ -264,10 +274,8 @@ class PhaseContext:
                         exc, _RoutineClosePendingError,
                     ))
                     and not attempt.claimed
-                    and tries < 3
-                    and self.clock() + _MIN_REQUEST_GAP < self.deadline
+                    and self._pause_for_retry(tries)
                 ):
-                    self.pause(_MIN_REQUEST_GAP.total_seconds())
                     continue
                 cause = exc.code
                 if cause == "wire_authorization_denied" and self.clock() < self.deadline:
@@ -314,17 +322,41 @@ class PhaseContext:
                 conn, self.owner, self.licence, code, self.anchor, body, seen, floor=self.floor
             )
 
+    def _reference_hfq(
+        self, code: str, days: tuple[date, ...],
+    ) -> tuple[dict[date, RowMapping], int]:
+        waits = 0
+        can_wait = self.phase == "close"
+        while True:
+            now = self.clock()
+            with self.engine.connect() as conn:
+                try:
+                    require_unadjusted(conn, self.licence, code, days, now)
+                except VendorRefusedError as exc:
+                    if not can_wait or str(exc) != "reference_bar_required":
+                        raise
+                    pending = routine_close_pending(
+                        conn, now, owner=self.owner, licence=self.licence, code=code,
+                    )
+                else:
+                    return hfq_rows(conn, self.licence, code, days), waits
+            if pending and self._pause_for_retry(waits):
+                waits += 1
+                self._authorize(code, wire=False)
+            else:
+                # The reference can commit between the first read and the queue check.
+                can_wait = False
+
     def _hfq(self, code: str, pkg: VendorPackage) -> None:
         with self.engine.connect() as conn:
             window = material_window(conn, code, self.start, self.anchor, pkg, self.floor)
-            require_unadjusted(conn, self.licence, code, window.checked, self.clock())
-            known = hfq_rows(conn, self.licence, code, window.checked)
-            if known.keys() == set(window.checked):
-                return
+        known, waits_used = self._reference_hfq(code, window.checked)
+        if known.keys() == set(window.checked):
+            return
         start = window.checked[0]
         if len(window.checked) >= 2 and set(known) == set(window.checked[:-1]):
             start = window.checked[-2]
-        body, seen = self._fetch(code, start)
+        body, seen = self._fetch(code, start, waits_used=waits_used)
         with self.engine.begin() as conn:
             saved = persist_hfq(
                 conn,
