@@ -118,8 +118,8 @@ def test_parse_package_validation_conflicts_and_order_invariance() -> None:
         parse_jnfh_package([EV1], code="920991.BJ", licence_id=LIC_A)
     assert decode_verified_receipt(body_text=None, body_hash="a" * 64, code=CODE, licence_id=LIC_A) is None
     assert decode_verified_receipt(body_text="[]", body_hash="bad", code=CODE, licence_id=LIC_A) is None
-    # S2-2 keeps Horizon mairui_jnfh disabled.
-    assert af._legal_source(SimpleNamespace(kind="ex_rights", source="mairui_jnfh", scope="per_licence")) is False
+    # 2058 (S2-3): opened at the registration gate, which requires the package proof.
+    assert af._legal_source(SimpleNamespace(kind="ex_rights", source="mairui_jnfh", scope="per_licence")) is True
 
 
 def test_same_package_retransmit_reorder_revision_and_dependency_proof(
