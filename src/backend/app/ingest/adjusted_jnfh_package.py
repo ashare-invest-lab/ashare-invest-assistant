@@ -341,7 +341,8 @@ def verify_jnfh_dependency_proof(
     try:
         pkg_id = UUID(str(payload["package_receipt_id"]))
         raw_id = UUID(str(payload["raw_payload_id"]))
-        pkg_sha, ev_sha = str(payload["snapshot_sha256"]), str(payload["event_snapshot_sha256"])
+        pkg_sha = str(payload.get("package_sha256") or payload["snapshot_sha256"])
+        ev_sha = str(payload["event_snapshot_sha256"])
         ex_day = date.fromisoformat(str(payload["ex_date"]))
         terms = tuple(
             Decimal(str(payload[k])).quantize(_EVENT_QUANT)
@@ -362,6 +363,8 @@ def verify_jnfh_dependency_proof(
         return False
     ev = next((x for x in pkg_events if x.ex_date == ex_day and x.event_digest == ev_sha), None)
     if ev is None or ev not in origin_events:
+        return False
+    if "announced_on" in payload and payload["announced_on"] != ev.announced_on.isoformat():
         return False
     if (ev.cash_per_share, ev.bonus_ratio, ev.rights_price, ev.rights_ratio) != terms:
         return False

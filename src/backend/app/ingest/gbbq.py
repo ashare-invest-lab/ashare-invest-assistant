@@ -8,7 +8,7 @@ import stat
 import struct
 from bisect import bisect_left
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from email.parser import BytesParser
@@ -41,15 +41,53 @@ class GbbqEvent:
 
 
 @dataclass(frozen=True)
+class SkippedFrame:
+    market: int
+    raw_code: bytes = field(repr=False)
+    raw_date: int
+    category: int
+    symbol: str | None
+    ex_date: date | None
+
+
+@dataclass(frozen=True)
 class BareGbbqSnapshot:
     sha256: str
     size: int
     declared_records: int
     obtained_at: datetime
     events: tuple[GbbqEvent, ...]
+    skipped: tuple[SkippedFrame, ...] | None = field(default=None, repr=False, compare=False)
+    observation_only: bool = field(default=False, compare=False)
 
 
-def read_gbbq_file(path: Path, keys: Sequence[int]) -> BareGbbqSnapshot:
+ZERO_EVENT_SKIP_WHITELIST: frozenset[int] = frozenset()
+
+
+def _skipped_for_code(snapshot: BareGbbqSnapshot, code: str) -> tuple[SkippedFrame, ...]:
+    if snapshot.skipped is None or any(frame.symbol is None for frame in snapshot.skipped):
+        raise GbbqRefused("zero_event_skipped_unattributable")
+    # Attribute by six digits even when the source market byte was corrupt.
+    return tuple(frame for frame in snapshot.skipped if frame.symbol == code[:6])
+
+
+def check_observation_frames(snapshot: BareGbbqSnapshot, code: str) -> None:
+    if any(frame.market not in (0, 1) or frame.ex_date is None
+           for frame in _skipped_for_code(snapshot, code)):
+        raise GbbqRefused("zero_event_skipped_records")
+
+
+def check_zero_event_frames(snapshot: BareGbbqSnapshot, code: str, start: date) -> None:
+    for frame in _skipped_for_code(snapshot, code):
+        if (frame.category == 5 or frame.category not in ZERO_EVENT_SKIP_WHITELIST
+                or frame.market not in (0, 1)
+                or frame.ex_date is None or frame.ex_date >= start):
+            raise GbbqRefused("zero_event_skipped_records")
+
+
+def read_gbbq_file(
+    path: Path, keys: Sequence[int], *, observation_only: bool = False,
+) -> BareGbbqSnapshot:
     """Read and hash the same bytes. No bare-file trailer is yet verified."""
     with path.open("rb") as stream:
         before = fstat(stream.fileno())
@@ -68,14 +106,34 @@ def read_gbbq_file(path: Path, keys: Sequence[int]) -> BareGbbqSnapshot:
         raise GbbqRefused("truncated_file")
     if len(content) != size:
         raise GbbqRefused("unproved_frame_count")
+    skipped: list[SkippedFrame] = []
+    events = _decode_gbbq(content, keys, skipped, observation_only)
     return BareGbbqSnapshot(
         hashlib.sha256(content).hexdigest(), size, count, obtained_at,
-        tuple(decode_gbbq(content, keys)),
+        tuple(events), tuple(skipped), observation_only,
     )
 
 
 def decode_gbbq(content: bytes, keys: Sequence[int]) -> list[GbbqEvent]:
-    """逐块照搬 DS load_gbbq 的三轮解码；截断、非法日期、重复事件整包拒绝。"""
+    """Decode the existing S1 event stream."""
+    return _decode_gbbq(content, keys, [], False)
+
+
+def _symbol(raw_code: bytes) -> str | None:
+    digits = raw_code.rstrip(b"\0")
+    return digits.decode("ascii") if len(digits) == 6 and digits.isdigit() else None
+
+
+def _record_day(raw: int) -> date | None:
+    try:
+        return date(raw // 10000, raw // 100 % 100, raw % 100)
+    except ValueError:
+        return None
+
+
+def _decode_gbbq(
+    content: bytes, keys: Sequence[int], skipped: list[SkippedFrame], observation_only: bool,
+) -> list[GbbqEvent]:
     if len(content) < 4:
         raise GbbqRefused("truncated_file")
     (count,) = struct.unpack_from("<I", content)
@@ -106,16 +164,21 @@ def decode_gbbq(content: bytes, keys: Sequence[int]) -> list[GbbqEvent]:
         market, raw_code, exdate, category, cash, pp, bonus, rights = struct.unpack(
             "<B7sIBffff", clear
         )
-        if category != 1 or market not in (0, 1):
+        symbol = _symbol(raw_code)
+        ex_date = _record_day(exdate)
+        if category != 1 or market not in (0, 1) or (
+            observation_only and (symbol is None or ex_date is None)
+        ):
+            skipped.append(SkippedFrame(market, raw_code, exdate, category, symbol, ex_date))
             continue
-        try:
-            symbol = raw_code.rstrip(b"\0").decode("gbk")
-            ex_date = date(exdate // 10000, exdate // 100 % 100, exdate % 100)
-        except UnicodeDecodeError as exc:
-            raise GbbqRefused("invalid_code") from exc
-        except ValueError as exc:
-            raise GbbqRefused("invalid_date") from exc
-        if len(symbol) != 6 or not symbol.isascii() or not symbol.isdigit():
+        if symbol is None:
+            try:
+                raw_code.rstrip(b"\0").decode("gbk")
+            except UnicodeDecodeError as exc:
+                raise GbbqRefused("invalid_code") from exc
+        if ex_date is None:
+            raise GbbqRefused("invalid_date")
+        if symbol is None:
             raise GbbqRefused("invalid_code")
         code = symbol + (".SH" if market == 1 else ".SZ")
         if (code, ex_date) in seen:

@@ -290,8 +290,12 @@ def _omitted_issues(items: dict[str, Any]) -> set[str]:
     return {o["issue"] for o in items["omitted"]}
 
 
-def _owned_id(version: str, owner: uuid.UUID, day: dt.date, digest: str) -> uuid.UUID:
-    return uuid.uuid5(uuid.NAMESPACE_URL, f"{version}:{owner}:{day.isoformat()}:{digest}")
+def _owned_id(
+    version: str, owner: uuid.UUID, day: dt.date, digest: str, context_hash: str,
+) -> uuid.UUID:
+    return uuid.uuid5(
+        uuid.NAMESPACE_URL, f"{version}:{owner}:{day.isoformat()}:{digest}:{context_hash}"
+    )
 
 
 def _build(conn: Any, ctx: SimpleNamespace, day: dt.date = OPEN_10) -> tuple[Any, Any, dict[str, Any]]:
@@ -379,6 +383,7 @@ def test_snapshot_shape_fields_from_daily_bars(b_db: SimpleNamespace) -> None:
 def test_snapshot_hash_matches_dimensions_digest(b_db: SimpleNamespace) -> None:
     """§8 :157；§5 :120。"""
     _snapshot_mod()
+    from app.features.horizon_adjust_identity import horizon_hash_v1
     from app.replay.baseline import manifest_hash
     from app.reports.dimensions import digest
 
@@ -386,7 +391,10 @@ def test_snapshot_hash_matches_dimensions_digest(b_db: SimpleNamespace) -> None:
         _fetch_three(conn)
         sid, _issues, row = _build(conn, b_db)
         assert row.hash == digest(row.items) == manifest_hash(row.items)
-        assert sid == row.id == _owned_id(row.items["schema_version"], b_db.u1, OPEN_10, row.hash)
+        ctx_hash = horizon_hash_v1(row.known_events)
+        assert sid == row.id == _owned_id(
+            row.items["schema_version"], b_db.u1, OPEN_10, row.hash, ctx_hash
+        )
 
 
 def test_suspended_placeholder_becomes_gap_not_bar(b_db: SimpleNamespace) -> None:

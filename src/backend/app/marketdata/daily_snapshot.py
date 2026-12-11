@@ -9,7 +9,7 @@ from decimal import Decimal
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import Connection, or_, select
+from sqlalchemy import Connection, RowMapping, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.common.errors import AppError, ErrorCode
@@ -18,6 +18,9 @@ from app.db.tables.licences import user_data_licence_status as licence_status
 from app.db.tables.market import daily_bars, securities, trading_calendar
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.reviews import data_snapshots
+from app.features.horizon_adjust_identity import horizon_hash_v1
+from app.features.horizon_adjust_publication import report_selection
+from app.features.horizon_zero_events import identifier, stamp
 from app.marketdata.daily_bars import TDX_LOCAL_SOURCE, daily_universe
 from app.marketdata.daily_finality import FINAL_AFTER as FINAL_AFTER
 from app.replay.baseline import manifest_hash
@@ -241,9 +244,27 @@ def _sessions(calendar: dict[dt.date, bool], start: dt.date, end: dt.date) -> li
     return open_days
 
 
-def _snapshot_id(owner: uuid.UUID, trade_date: dt.date, digest: str) -> uuid.UUID:
+def _snapshot_id(
+    owner: uuid.UUID, trade_date: dt.date, digest: str, context: dict[str, Any] | None = None,
+) -> uuid.UUID:
     key = f"{OWNED_VERSION}:{owner}:{trade_date.isoformat()}:{digest}"
+    if context is not None:
+        key += ":" + horizon_hash_v1(context)
     return uuid.uuid5(uuid.NAMESPACE_URL, key)
+
+
+def adjustment_context(
+    row: RowMapping, owner: uuid.UUID, trade_date: dt.date,
+) -> tuple[frozenset[uuid.UUID], dt.datetime] | None:
+    context = row["known_events"]
+    if context is None:
+        return None
+    if (not isinstance(context, dict) or context.get("schema") != "s2.mairui.report.v1"
+            or context.get("trade_date") != trade_date.isoformat()
+            or row["id"] != _snapshot_id(owner, trade_date, row["hash"], context)):
+        raise ValueError("owned_adjustment_context_invalid")
+    return (frozenset(identifier(item) for item in context["eligible_version_ids"]),
+            stamp(context["eval_cutoff"]))
 
 
 def active_licence_id(conn: Connection, owner: uuid.UUID, now: dt.datetime) -> uuid.UUID | None:
@@ -278,6 +299,7 @@ class DailySource:
     id: uuid.UUID
     hash: str
     items: dict[str, Any]
+    known_events: dict[str, Any] | None = None
 
 
 def prepare_owned_snapshot(
@@ -359,10 +381,10 @@ def prepare_owned_snapshot(
     else:
         sessions = []
 
+    cutoff = report_bar_cutoff(trade_date, now)
+    selected, batch_id = report_selection(conn, owner, active, codes, trade_date, cutoff)
     if active and sessions:
         from app.reports.adjustments import freeze
-
-        cutoff = report_bar_cutoff(trade_date, now)
         licensed = [
             i for i in instruments
             if i["bars"] and all(
@@ -370,7 +392,7 @@ def prepare_owned_snapshot(
                 for r in grouped[i["security_code"]] if _include_historical(r, as_of)
             )
         ]
-        freeze(conn, owner, active, licensed, sessions, cutoff)
+        freeze(conn, owner, active, licensed, sessions, cutoff, selected=selected)
 
     items = {
         "schema_version": OWNED_VERSION,
@@ -381,8 +403,15 @@ def prepare_owned_snapshot(
         "omitted": omitted,
     }
     digest = manifest_hash(items)
-    ident = _snapshot_id(owner, trade_date, digest)
-    source = DailySource(ident, digest, items)
+    context = {
+        "schema": "s2.mairui.report.v1", "trade_date": trade_date.isoformat(),
+        "licence_id": str(active) if active is not None else None,
+        "eval_cutoff": cutoff.astimezone(dt.UTC).isoformat(timespec="microseconds"),
+        "eligible_version_ids": sorted(str(row.id) for row in selected),
+        "batch_receipt_id": str(batch_id) if batch_id is not None else None,
+    }
+    ident = _snapshot_id(owner, trade_date, digest, context)
+    source = DailySource(ident, digest, items, context)
     _existing_owned_snapshot(conn, owner, source)
     return source, issues
 
@@ -396,7 +425,8 @@ def _existing_owned_snapshot(conn: Connection, owner: uuid.UUID, source: DailySo
         raise ValueError("owned_snapshot_hash_conflict")
     if row["purpose"] != "report" or row["licence_id"] is not None:
         raise AppError(ErrorCode.NOT_FOUND)
-    if row["items"] != source.items or manifest_hash(row["items"]) != source.hash:
+    if (row["items"] != source.items or manifest_hash(row["items"]) != source.hash
+            or row["known_events"] != source.known_events):
         raise ValueError("owned_snapshot_hash_conflict")
     return True
 
@@ -413,6 +443,7 @@ def store_owned_snapshot(conn: Connection, owner: uuid.UUID, source: DailySource
             licence_id=None,
             purpose="report",
             items=items,
+            known_events=source.known_events,
             hash=digest,
             created_at=dt.datetime.now(dt.UTC),
         )

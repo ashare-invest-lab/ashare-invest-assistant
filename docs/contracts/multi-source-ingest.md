@@ -179,6 +179,11 @@ python -m app.cli.tb143_register_minutes --data-root ROOT --source hf_1min --cat
 - 主键 (code, ex_date, snapshot_sha256)：每个快照整份保留，不覆盖旧快照（gbbq 无版本，事后更正只能靠快照对比发现）。
 - 四个数值列用 Numeric(20,6)。6 位小数是本契约约定（每股红利 ÷10 后最多比原值多一位），「未验证」。
 
+S2 的 TDX 零事件旁证守卫使用逐帧明细，保留原代码字节、market、原日期、category 及可解析的代码与日期。按码计数只供观测。
+无法归属六位代码的跳过记录阻断整份完整观察。能归属代码但 market 或日期非法时只拒该码，并在授权按遗漏撤回前检查。
+该码逐条判断类别、身份与日期，只有在白名单中、market 与日期合法且事件日早于窗口起点的跳过记录才可通过。白名单默认空，category 5 排除。
+人工 S1 导入沿用本节原有规则。S2 自动双证生产使用同证麦蕊材料。
+
 ## 4. 源优先级与冲突规则
 
 - **日线**：mairui 优先于 tdx_local。主键 (code, trade_date, adj_type) 一键一行。
