@@ -1149,3 +1149,6 @@ Kimi 实测：每片最多省约 7 秒，还要扣掉恢复缓存的时间；却
 ## 2026-12-10 20:28 MST｜换席（用户定）
 - ai.5 组长改由 Claude Opus 5.5 high（`agy --dangerously-skip-permissions --model claude-opus-5-5-high`）担任，编排者已在 ai.5 重启。新组长先读 ROLES、本文件最近 3 节（含 20:20 节）和 /mnt/f/workspace/team/cli-queue/handoff/ai5-1210.md，补写 17:06 后 BOARD，再合 #935，续其余单。直报编排者规矩不变，每行以「ai.5｜」开头。
 - ai.3 由 opencode/DeepSeek 换成 mcode，职能仍是批量简单活。组长执行：等 ai.3 交完手上这单（#933 覆盖率差异只读定位），让它写 handoff/ai3-1210.md，退出 opencode，在 ai.3 用 `/home/ys0210/.minimax-code/bin/mcode` 重启，发 ROLES 里的新会话第一句。
+
+## 2026-12-10 20:30 MST｜改 20:28 节第二条（用户定）
+ai.3 不换 mcode，改为 Antigravity 的 Gemini 4 Carbon high：`agy --dangerously-skip-permissions --model gemini-4-carbon-high`。其余照 20:28 节：等 ai.3 交完 #933 覆盖率差异定位，写 handoff/ai3-1210.md，退出 opencode，在 ai.3 用上面命令重启，启动后先按 Esc 关掉开场提示再发 ROLES 新会话第一句，核它回执就位。mcode 下席。

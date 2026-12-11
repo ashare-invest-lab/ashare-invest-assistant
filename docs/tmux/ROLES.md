@@ -9,7 +9,7 @@
 | ai.4 | Codex | 主力实现（后端、数据链路、复权 S2 等）及对应单测 | 评审自己的代码 |
 | ai.1 | Claude（GLM 额度） | 方案与契约草稿、中等实现、前端页面、文档 | 运行树操作 |
 | ai.2 | Kimi K3.1 Pro（1M 上下文） | 长上下文活：反证与方案复审（逐条问「真能消除现象吗、有更简单的吗、会弄坏什么」）、全仓口径审计、8080 只读走查验收、外出学习调研 | 改生产代码 |
-| ai.3 | mcode（M4-火山） | 批量简单活：盯 CI、整理提交清单和 diff 统计、BOARD 与结果文件整理、虚构测试数据、跑既定脚本 | 方案、复杂实现 |
+| ai.3 | Gemini 4 Carbon high（Antigravity CLI `agy`） | 批量简单活：盯 CI、整理提交清单和 diff 统计、BOARD 与结果文件整理、虚构测试数据、跑既定脚本 | 方案、复杂实现 |
 
 ## 会话管理（组长执行）
 - 重启一律带免确认参数，不得用会弹权限确认的默认模式。
@@ -20,7 +20,8 @@
   - Claude：`claude --dangerously-skip-permissions`
   - Kimi：`kimi --auto`（Never Ask，必须带）
   - 组长（ai.5）：`agy --dangerously-skip-permissions --model claude-opus-5-5-high`
-  - mcode（ai.3）：`/home/ys0210/.minimax-code/bin/mcode`
+  - Gemini（ai.3）：`agy --dangerously-skip-permissions --model gemini-4-carbon-high`
+  - mcode 已下席（20:30）
   - opencode/DeepSeek 已退役（20:28），不再启动
   - 新会话第一句发：「读 git show origin/orch/tmux-direction:docs/tmux/ROLES.md 你这一席，再读同分支 DIRECTION.md 最近 3 节和 cli-queue/handoff/ 里你的交接，然后向 ai:0.5 回执已就位。」
 
