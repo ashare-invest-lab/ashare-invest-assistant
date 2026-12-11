@@ -666,6 +666,8 @@ def history_window(market_close, monkeypatch):
     with w.engine.begin() as c:
         c.execute(update(securities).values(list_date=w.start))
         c.execute(insert(trading_calendar).values(date=w.start, is_open=True))
+        # This fixture exercises an explicit historical scope without a current personal pool.
+        c.execute(delete(watchlist_items).where(watchlist_items.c.user_id == OWNER))
     connect = socket.socket.connect
 
     def loopback(sock, address):

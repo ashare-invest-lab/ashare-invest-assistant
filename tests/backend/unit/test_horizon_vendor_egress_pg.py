@@ -1,13 +1,14 @@
 """Licensed adjustment admission with real PG, scheduler and limiter, and fake HTTPS."""
 
 # ruff: noqa: F811 - imported pytest fixtures
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from http.client import IncompleteRead
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from app.config import Settings
@@ -21,7 +22,7 @@ from app.ingest import egress_limiter as pacing
 from app.ingest import horizon_vendor_batch as batch
 from app.ingest.core import Call, IngestCore
 from app.ingest.state import Priority
-from sqlalchemy import Connection, Engine, insert, select, text, update
+from sqlalchemy import Connection, Engine, delete, insert, select, text, update
 from sqlalchemy.exc import SQLAlchemyError
 
 from tests.backend.unit.test_horizon_vendor_c2_pg import (
@@ -121,17 +122,20 @@ def _ready(conn: Connection) -> None:
     ))
 
 
-def _enqueue(conn: Connection, status: str) -> None:
+def _enqueue(conn: Connection, status: str, *, plan_code: str | None = None) -> UUID:
+    stats: dict[str, object] = {"user_id": str(OWNER)}
+    if plan_code is not None:
+        stats = {**stats, "plan": [[plan_code, D2.isoformat(), D2.isoformat()]]}
     run = conn.scalar(insert(pipeline_runs).values(
         kind="daily_batch", step="daily_bars.fetch", status="running", run_date=D2,
-        started_at=stamp(D2, 12), stats={"user_id": str(OWNER)},
+        started_at=stamp(D2, 12), stats=stats,
     ).returning(pipeline_runs.c.id))
-    conn.execute(insert(outbox).values(
+    return conn.execute(insert(outbox).values(
         pipeline_run_id=run, idempotency_key=f"{OWNER}:{D2}:None:daily:1",
         kind="mairui_daily_bars", trade_date=D2, user_id=OWNER, batch_kind="daily", batch_seq=1,
         source_licence_id=LICENCE, receipt_id=uuid4(), receipt_digest="a" * 64, status=status,
         created_at=stamp(D2, 15),
-    ))
+    ).returning(outbox.c.id)).scalar_one()
 
 
 def _phase(engine: Engine, wire: Wire, phase: batch.Phase = "close") -> batch.PhaseContext:
@@ -156,17 +160,21 @@ def test_real_close_priority_matrix(world: Engine, wire: Wire, routine: str) -> 
             _enqueue(conn, routine)
     ctx = _phase(world, wire)
     with world.connect() as peer:
-        for minute, second in ((0, 0), (20, 0), (28, 0), (28, 29)):
+        for minute, second in ((20, 59), (21, 0), (28, 0), (28, 29)):
             wire.now = batch._at(D2, 17, minute, second)
             before = wire.send.call_count
-            if routine == "ready" and minute != 0:
+            if minute < 21:
+                with pytest.raises(ValueError, match="^derivation_outside_cutoff$"):
+                    ctx._fetch(CODE, D1)
+                assert wire.send.call_count == before
+            elif routine == "ready":
                 assert ctx._fetch(CODE, D1) == (b"[]", wire.now)
                 assert wire.priorities[-1] == Priority.P1
                 assert wire.send.call_count == before + 1
             else:
                 with pytest.raises(ValueError, match="^mairui_egress_busy$"):
                     ctx._fetch(CODE, D1)
-                assert wire.priorities[-1] == Priority.P2
+                assert wire.priorities[-1] == Priority.P1
                 assert wire.send.call_count == before
             _lease_released(peer)
         assert ctx.stopped is None
@@ -186,12 +194,183 @@ def test_close_batch_records_busy_instead_of_stopping(world: Engine, wire: Wire,
         clock=wire.clock, pause=wire.wait, source_factory=wire.source,
     )
     assert result.status == "partial" and result.outcomes == {CODE: "mairui_egress_busy"}
-    assert wire.priorities == [Priority.P2]
+    assert wire.priorities == [Priority.P1]
     wire.send.assert_not_called()
     with world.connect() as conn:
         assert conn.scalar(select(pipeline_runs.c.stats["reason"].astext).where(
             pipeline_runs.c.id == result.id,
         )) is None
+
+
+def _inflight_b1(
+    conn: Connection, code: str = CODE, *, attempted: bool = True, reserved: int = 1,
+) -> UUID:
+    deadline = batch._at(D2, 17, 20, 30)
+    sent = batch._at(D2, 17, 20, 29)
+    run = conn.scalar(insert(pipeline_runs).values(
+        kind="daily_batch", step="daily_bars.fetch", status="running", run_date=D2,
+        started_at=stamp(D2, 19), stats={
+            "user_id": str(OWNER), "codes_filter": [code], "reserved": reserved, "settled": 0,
+            "b1_retry": {"slot": "17:19", "wire_deadline": deadline.isoformat()},
+        },
+    ).returning(pipeline_runs.c.id))
+    return conn.execute(insert(outbox).values(
+        pipeline_run_id=run,
+        idempotency_key=f"{OWNER}:{D2}:None:daily:1:b1_slot=1719:codes={code}",
+        kind="mairui_daily_bars", trade_date=D2, user_id=OWNER, batch_kind="daily", batch_seq=1,
+        source_licence_id=LICENCE, receipt_id=uuid4(), receipt_digest="a" * 64,
+        status="running" if attempted or reserved else "pending", created_at=stamp(D2, 19),
+        attempted_at=sent if attempted else None,
+    ).returning(outbox.c.id)).scalar_one()
+
+
+def test_b1_crosses_close_start_and_c2_waits_for_both_guards(world: Engine, wire: Wire) -> None:
+    with world.begin() as conn:
+        _ready(conn)
+        b1 = _inflight_b1(conn)
+    wire.now = batch._at(D2, 17, 20, 29)
+    waits = []
+    with ExitStack() as b1_transport:
+        assert b1_transport.enter_context(egress.single_egress(world)) is not None
+        wire.now = stamp(D2, 21)
+        ctx = _phase(world, wire)
+        ctx._authorize(CODE, wire=False)
+
+        def wait(seconds: float) -> None:
+            waits.append(seconds)
+            wire.send.assert_not_called()
+            assert ctx.budget.used == 0
+            if len(waits) == 1:
+                with world.begin() as conn:
+                    assert batch.routine_close_pending(conn, wire.now)
+                    run = conn.scalar(select(outbox.c.pipeline_run_id).where(outbox.c.id == b1))
+                    conn.execute(update(outbox).where(outbox.c.id == b1).values(
+                        status="done", finished_at=wire.now,
+                    ))
+                    conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == run).values(
+                        status="partial", finished_at=wire.now,
+                    ))
+            else:
+                with world.connect() as conn:
+                    assert not batch.routine_close_pending(conn, wire.now)
+                b1_transport.close()
+            wire.wait(seconds)
+
+        ctx.pause = wait
+        assert ctx._fetch(CODE, D1) == (b"[]", stamp(D2, 21) + timedelta(seconds=1))
+    wire.send.assert_called_once()
+    assert waits == [0.5, 0.5] and wire.priorities == [Priority.P1] and ctx.budget.used == 1
+    with world.connect() as peer:
+        _lease_released(peer)
+
+
+@pytest.mark.parametrize(("near_deadline", "wait_count"), [(False, 3), (True, 0)])
+def test_pending_b1_never_sends_and_wait_is_bounded(
+    world: Engine, wire: Wire, near_deadline: bool, wait_count: int,
+) -> None:
+    with world.begin() as conn:
+        _ready(conn)
+        _inflight_b1(conn)
+    ctx = _phase(world, wire)
+    wire.now = (
+        ctx.deadline - timedelta(milliseconds=400) if near_deadline else stamp(D2, 21)
+    )
+    wait = Mock(side_effect=wire.wait)
+    ctx.pause = wait
+    with pytest.raises(ValueError, match="^mairui_egress_busy$"):
+        ctx._fetch(CODE, D1)
+    assert wait.call_count == wait_count and ctx.budget.used == 0
+    assert wire.priorities == [Priority.P1] and wire.now < ctx.deadline
+    wire.connect.assert_not_called()
+    wire.send.assert_not_called()
+    with world.connect() as peer:
+        _lease_released(peer)
+
+
+@pytest.mark.parametrize(
+    "outcome", [
+        "recovered", "never_commits", "other_code", "near_cutoff", "lease_still_held",
+        "other_routine_page", "same_routine_page", "expired_unsent_b1", "reserved_b1",
+    ],
+)
+def test_cached_jnfh_batch_waits_for_missing_reference_bar(
+    world: Engine, wire: Wire, outcome: str,
+) -> None:
+    _persist_zero(world, ())
+    bars = daily_bars.c
+    with world.begin() as conn:
+        _ready(conn)
+        conn.execute(delete(daily_bars).where(
+            bars.code == CODE, bars.trade_date == D2, bars.adj_type == "none",
+        ))
+        if outcome in {"other_routine_page", "same_routine_page"}:
+            item_id = _enqueue(
+                conn, "running", plan_code="999992.SH" if outcome == "other_routine_page" else CODE,
+            )
+        else:
+            item_id = _inflight_b1(
+                conn, "999992.SH" if outcome == "other_code" else CODE,
+                attempted=outcome not in {"expired_unsent_b1", "reserved_b1"},
+                reserved=int(outcome != "expired_unsent_b1"),
+            )
+
+    wire.now = stamp(D2, 21) if outcome != "near_cutoff" else batch._at(D2, 17, 28, 29)
+    if outcome == "near_cutoff":
+        wire.wait(0.6)
+    wire.response.return_value.read.return_value = _json([_bar(day) for day in DAYS])
+    waits = []
+    recovered = outcome in {"recovered", "same_routine_page", "reserved_b1"}
+    with ExitStack() as b1_transport:
+        assert b1_transport.enter_context(egress.single_egress(world)) is not None
+
+        def wait(seconds: float) -> None:
+            waits.append(seconds)
+            wire.send.assert_not_called()
+            wire.wait(seconds)
+            if not (recovered or outcome == "lease_still_held") or len(waits) != 1:
+                return
+            with world.begin() as conn:
+                assert batch.routine_close_pending(conn, wire.now)
+                conn.execute(insert(daily_bars).values(
+                    code=CODE, trade_date=D2, adj_type="none", source="mairui",
+                    source_licence_id=LICENCE, fetched_at=wire.now, is_suspended=False,
+                    open=21, high=22, low=19, close=20,
+                ))
+                run = conn.scalar(select(outbox.c.pipeline_run_id).where(outbox.c.id == item_id))
+                conn.execute(update(outbox).where(outbox.c.id == item_id).values(
+                    status="done", finished_at=wire.now,
+                ))
+                conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == run).values(
+                    status="ok", finished_at=wire.now,
+                    stats=pipeline_runs.c.stats.concat({"settled": 1}),
+                ))
+            if recovered:
+                b1_transport.close()
+
+        result = batch.run_vendor_adjustment_batch(
+            world, wire.core, owner=OWNER, anchor=D2, start=D1, phase="close",
+            enabled=lambda: True, clock=wire.clock, pause=wait, source_factory=wire.source,
+        )
+    if recovered:
+        assert (result.status, result.requests, result.passed) == ("ok", 1, 1)
+        assert result.outcomes == {CODE: "adjustment_factor_registered"}
+        assert waits == [0.5] and wire.priorities == [Priority.P1]
+        wire.send.assert_called_once()
+        assert "/d/b/" in wire.send.call_args.args[1]
+    elif outcome == "lease_still_held":
+        assert (result.status, result.requests, result.passed) == ("partial", 0, 0)
+        assert result.outcomes == {CODE: "mairui_egress_busy"}
+        assert waits == [0.5] * 3 and wire.priorities == [Priority.P1]
+        wire.send.assert_not_called()
+    else:
+        assert (result.status, result.requests, result.passed) == ("partial", 0, 0)
+        assert result.outcomes == {CODE: "reference_bar_required"}
+        assert waits == ([0.5] * 3 if outcome == "never_commits" else [])
+        assert wire.priorities == []
+        wire.send.assert_not_called()
+    with world.connect() as peer:
+        _lease_released(peer)
+        assert len(_versions(peer, "adjust_factor")) == recovered
 
 
 def test_real_prefetch_stays_p2_and_close_leaves_queued_p0(world: Engine, wire: Wire) -> None:
@@ -201,7 +380,7 @@ def test_real_prefetch_stays_p2_and_close_leaves_queued_p0(world: Engine, wire: 
     assert _phase(world, wire, "prefetch")._fetch(CODE, None)[0] == b"[]"
     assert wire.priorities == [Priority.P2]
 
-    wire.now = stamp(D2, 20)
+    wire.now = stamp(D2, 21)
     high = Call(endpoint="fictional-P0")
     wire.core.submit(LICENCE, Priority.P0, high)
     with world.connect() as peer:
@@ -233,6 +412,8 @@ def test_shared_slot_limit_refuses_before_charge(world: Engine, wire: Wire) -> N
 
 
 def test_missing_core_refuses_as_busy_before_creating_a_socket(world: Engine, wire: Wire) -> None:
+    with world.begin() as conn:
+        _ready(conn)
     ctx = _phase(world, wire)
     ctx.core = None
     with pytest.raises(ValueError, match="^mairui_egress_busy$"):
@@ -246,6 +427,7 @@ def test_missing_core_refuses_as_busy_before_creating_a_socket(world: Engine, wi
     ("late", "reason"),
     [
         ("provider_pause", "mairui_rate_or_pause_denied"),
+        ("operator_pause", "mairui_rate_or_pause_denied"),
         ("licence_rate_backoff", "mairui_rate_or_pause_denied"),
         ("revocation", "licence_unavailable"),
         ("routine", "mairui_egress_busy"),
@@ -258,6 +440,8 @@ def test_precharged_request_refunds_at_real_last_gate(
     with world.begin() as conn:
         _ready(conn)
     connects_at_charge = []
+    operator_pause = Mock(wraps=egress.check_operator_pause)
+    monkeypatch.setattr(egress, "check_operator_pause", operator_pause)
 
     def intervene() -> None:
         connects_at_charge.append(wire.connect.call_count)
@@ -268,6 +452,14 @@ def test_precharged_request_refunds_at_real_last_gate(
             if late == "provider_pause":
                 conn.execute(update(mairui_egress_limits).where(PROVIDER.scope == pacing.PROVIDER)
                              .values(paused_until=wire.now + timedelta(minutes=1)))
+            elif late == "operator_pause":
+                monkeypatch.setattr(egress, "get_settings", lambda: SimpleNamespace(
+                    redis_url="redis://127.0.0.1", health_check_timeout_s=1,
+                    ingest_paused_key="fictional-pause",
+                ))
+                monkeypatch.setattr(egress, "_operator_redis", lambda *_: Mock(
+                    exists=Mock(return_value=1),
+                ))
             elif late == "licence_rate_backoff":
                 conn.execute(update(user_data_licences).where(user_data_licences.c.id == LICENCE)
                              .values(paused_until=wire.now + timedelta(minutes=1)))
@@ -295,6 +487,8 @@ def test_precharged_request_refunds_at_real_last_gate(
     # The shared HTTPS transport has already connected before its final wire gate.
     assert connects_at_charge == [wire.connect.call_count]
     wire.send.assert_not_called()
+    if late == "operator_pause":
+        operator_pause.assert_called_once_with()
     if late == "revocation":
         with pytest.raises(ValueError, match="^licence_unavailable$"):
             ctx.run_code(CODE)

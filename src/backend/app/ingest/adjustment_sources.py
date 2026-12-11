@@ -80,11 +80,11 @@ class MairuiAdjustmentSource:
                 raise egress.EgressDenied("core_unavailable")
             if self.priority == Priority.P1 and self.core.scheduler.has_pending_before(Priority.P1):
                 raise egress.EgressDenied("higher_priority_pending")
+            self.authorize()
             with self.engine.connect() as conn:
                 if _halted(conn, is_routine=True) or _halted(conn, is_routine=False):
                     raise egress.EgressDenied("halt_present")
                 require_wire_licence(conn, self.owner, self.licence, self.clock())
-            self.authorize()
 
         def allowed() -> bool:
             preflight()
@@ -92,7 +92,7 @@ class MairuiAdjustmentSource:
             try:
                 if wait := egress_limiter.pause(self.engine):
                     raise egress.EgressDenied("shared_pause", until=wait.until)
-                egress._check_operator_pause()
+                egress.check_operator_pause()
             except (SQLAlchemyError, RedisError, ConfigError, AppError):
                 raise egress.EgressDenied("shared_limiter_unavailable") from None
             return True

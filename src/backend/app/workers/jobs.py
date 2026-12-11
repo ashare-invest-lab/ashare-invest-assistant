@@ -634,6 +634,28 @@ def _push(
     r.lpush(QUEUE_KEY, json.dumps(body, sort_keys=True))
 
 
+def enqueue_daily_task(
+    redis_client: redis.Redis, task: str, *, trade_date: str, user_id: str | None = None,
+    post_close_bar_recovery: bool = False,
+) -> str:
+    if task not in {ANALYZE, REPORT}:
+        raise ValueError("unknown_daily_phase")
+    args: dict[str, Any] = {"trade_date": trade_date}
+    if user_id is not None:
+        args["user_id"] = user_id
+    if post_close_bar_recovery:
+        args["post_close_bar_recovery"] = True
+    _push(redis_client, task, args)
+    return task
+
+
+def _enqueue_followup_report(client: redis.Redis, args: dict[str, Any]) -> None:
+    enqueue_daily_task(
+        client, REPORT, trade_date=args["trade_date"], user_id=args.get("user_id"),
+        post_close_bar_recovery=bool(args.get("post_close_bar_recovery")),
+    )
+
+
 def beat_slots(
     settings: Settings, client: redis.Redis | None = None, now: dt.datetime | None = None
 ) -> list[str]:
@@ -731,6 +753,8 @@ def worker_tick(settings: Settings, client: redis.Redis | None = None) -> list[t
                     RECOVERY_APPROVED_AT.set(approved_at) if task == DAILY_BARS_RECOVER else None
                 )
                 try:
+                    if task in {ANALYZE, REPORT} and "post_close_bar_recovery" in args:
+                        args["post_close_bar_recovery"] = bool(args["post_close_bar_recovery"])
                     n = fn(settings, **args)
                 finally:
                     if delivery_token is not None:
@@ -759,7 +783,15 @@ def worker_tick(settings: Settings, client: redis.Redis | None = None) -> list[t
                 done.append((task, "failed"))
                 _after_failure(settings, r, task, args, attempt, exc)
                 if task == ANALYZE:
-                    _push(r, REPORT, {k: args[k] for k in ("trade_date", "user_id") if k in args})
+                    if not args.get("post_close_bar_recovery"):
+                        _enqueue_followup_report(r, args)
+                    elif attempt >= MAX_ATTEMPTS:
+                        from app.workers.daily import finish_failed_recovery_analysis
+
+                        finish_failed_recovery_analysis(
+                            settings, args["trade_date"], args.get("user_id"),
+                        )
+                        _enqueue_followup_report(r, args)
                 continue
             finally:
                 if task in LOCKED_TASKS and r.get(lock) == token.encode():
@@ -769,8 +801,8 @@ def worker_tick(settings: Settings, client: redis.Redis | None = None) -> list[t
                 continue
             log.info("worker 任务 %s 完成：%s", task, n)
             done.append((task, "ok"))
-            if task == ANALYZE:
-                _push(r, REPORT, {k: args[k] for k in ("trade_date", "user_id") if k in args})
+            if task == ANALYZE and (n or not args.get("post_close_bar_recovery")):
+                _enqueue_followup_report(r, args)
                 _push(r, TRACKING, {"user_id": args.get("user_id")})
             if (
                 task == SYNC_LISTS

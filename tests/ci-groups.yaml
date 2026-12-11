@@ -97,6 +97,7 @@ tests:
   - {"file": "tests/backend/unit/test_daily_bars_backfill_latest_start_c2.py", "group": "serial_pg", "keywords": ["late->world imported from consumer->pg_url", "docker", "Redis fake"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_batch_fetch_c2.py", "group": "parallel", "keywords": ["world->tmp_path", "fake engine/grant/transport", "socket.connect monkeypatched"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_settled_empty_pg.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL and Redis", "settled empty daily-bar receipt and history recheck"], "unverified": false}
+  - {"file": "tests/backend/unit/test_daily_bars_r1_pg.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL and Redis", "fictional transports and close report recovery"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_multiday.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL and Redis", "synthetic history"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_market_close_pg.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL and Redis", "natural listed close"], "unverified": false}
   - {"file": "tests/backend/unit/test_bj_market_close_pg.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL and Redis", "natural BJ prices and manual replay protection"], "unverified": false}
@@ -348,3 +349,5 @@ tests:
   - {"file": "tests/backend/unit/test_p0c_history_replay.py", "group": "parallel", "keywords": ["临时目录和空标记文件", "脚本化假传输", "内存假库，无真实 PG 或服务端口"], "unverified": false}
   - {"file": "tests/backend/unit/test_receipt_metadata.py", "group": "serial_port", "keywords": ["tmp_path 回执目录与伪 root 属主", "替身 Redis（按注入时钟判 TTL）", "T10 用注入的 AIA_TEST_REDIS_URL：未注入即失败，不 skip，固定键用后删除", "无 PG、Docker、testcontainers"], "unverified": false}
   - {"file": "tests/backend/api_app/test_ingest_receipt_alerts.py", "group": "parallel", "keywords": ["offline_client in-process", "替身 Redis", "tmp_path 回执目录与伪 root 属主", "无真实 PG、Redis、Docker"], "unverified": false}
+  - {"file": "tests/backend/unit/test_logging_redact_filter_exc.py", "group": "parallel", "keywords": ["直接构造 LogRecord，另走一遍私有 logger 加 StringIO handler", "虚构的股东代码样式与 9 位数字", "无 PG、Redis、Docker 或外网"], "unverified": false}
+  - {"file": "tests/backend/unit/test_t_view_history_cache.py", "group": "parallel", "keywords": ["monkeypatch 换掉模块级 _HISTORY", "空日历的假连接", "虚构码 999991 与 999992", "无 PG、Redis、Docker 或外网"], "unverified": false}

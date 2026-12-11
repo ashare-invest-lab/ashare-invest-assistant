@@ -157,6 +157,7 @@ def read(
     cutoff: dt.datetime,
     *,
     roster_root: Path | None = None,
+    same_day_cutoff: dt.datetime | None = None,
 ) -> dict[str, dict[str, LimitObservation]]:
     """Batch all report instruments. Only an evidenced exclusion may be skipped in F11."""
     if not codes or licence is None:
@@ -192,7 +193,11 @@ def read(
             b.adj_type == "none",
             b.source == "mairui",
             b.source_licence_id == licence,
-            b.fetched_at <= cutoff,
+            (
+                (b.trade_date == day) & (b.fetched_at <= same_day_cutoff)
+                | (b.trade_date < day) & (b.fetched_at <= cutoff)
+                if same_day_cutoff is not None else b.fetched_at <= cutoff
+            ),
             final_daily_bar_clause(b.trade_date, b.fetched_at),
         )
     ).mappings():
