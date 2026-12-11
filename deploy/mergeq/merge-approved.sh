@@ -50,7 +50,7 @@ sha=$(printf '%s\n' "$pr" | jq -esr --argjson n "$1" --argjson diag "$diagnose" 
 changed=$(jq -er '.changedFiles' <<<"$pr") || error '内部错误：PR 文件数无效'
 scan=$(gh api --paginate --slurp "repos/$R/pulls/$1/files?per_page=100" 2>/dev/null |
   python3 "$scanner" --github-files "$changed") || deny '未批准：无法验证测试改动的完整增量'
-precheck=$(jq -c --argjson scan "$scan" '{body, negative:$scan.negative, real_code:$scan.real_code}' <<<"$pr" |
+precheck=$(jq -c --argjson scan "$scan" '{body, negative_count:$scan.negative_count, real_code:$scan.real_code}' <<<"$pr" |
   python3 "$scanner" --precheck) || error '内部错误：无法验证 PRECHECK'
 author_seat=$(jq -r '.author_seat // ""' <<<"$precheck") || error '内部错误：作者席位数据无效'
 real_code=$(jq -er '.real_code | tostring' <<<"$scan") || error '内部错误：测试代码扫描数据无效'
@@ -199,8 +199,8 @@ decision=$(printf '%s\n' "$pr" | jq -er --arg approvers "$approvers" --argjson a
     .captures[] | select(.name == "sha") | .string |
     select(ascii_downcase as $short | ($head | ascii_downcase | startswith($short)));
   def approval($head; $author):
-    try capture("^\\s*(?<prefix>ai\\.[0-7])[ \\t]*[｜|][ \\t]*可合入[ \\t]*@(?<sha>[0-9a-fA-F]{7,40})[ \\t]*[｜|][ \\t]*(?<seat>ai\\.[0-7])(?![[:alnum:]_.])")
-    | select(.prefix == .seat and .seat != $author and
+    try capture("^\\s*(?:(?<prefix>ai\\.[0-7])[ \\t]*[｜|][^\\r\\n\\x22\\x27\\x60“”‘’「」『』]*?)?可合入[ \\t]*@(?<sha>[0-9a-fA-F]{7,40})[ \\t]*[｜|][ \\t]*(?<seat>ai\\.[0-7])(?![[:alnum:]_.])")
+    | select((.prefix == null or .prefix == .seat) and .seat != $author and
       (.sha | ascii_downcase as $short | ($head | ascii_downcase | startswith($short))));
   .headRefOid as $head |
   ($approvers | [scan("\\S+")]) as $allowed |

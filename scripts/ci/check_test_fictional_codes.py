@@ -14,33 +14,48 @@ import json
 import re
 import subprocess
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import PurePosixPath
 
 FICTIONAL = {str(n) for n in range(999991, 999996)}
 MARKET_CODE = re.compile(r"(?<![A-Za-z0-9_#])(?:([0-9]{6})\.(?:sh|sz|bj)|(?:sh|sz|bj)([0-9]{6}))(?![A-Za-z0-9_])", re.I)
-FIELD = (
-    r"(?<!\w)[\"']?(?:security_code|sec_code|ts_code|ticker|tickers|symbols?|codes?)[\"']?"
-    r"\s*(?::\s*(?:str|list\[str\]|string(?:\[\])?)\s*=|[:=])\s*"
+TOKEN = re.compile(
+    r"""(?P<comment>\#[^\n]*|//[^\n]*|/\*[\s\S]*?\*/)"""
+    r"""|(?P<string>'''(?:\\.|(?!''')[\s\S])*'''|\"\"\"(?:\\.|(?!\"\"\")[\s\S])*\"\"\""""
+    r"""|'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\])*`)"""
+    r"""|(?P<name>[A-Za-z_$][\w$]*)|(?P<number>[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9]+)?)"""
+    r"""|(?P<punct>===|==|=>|[^\s])"""
 )
-FIELD_VALUE = re.compile(FIELD + r"""(?P<value>["'][0-9]{6}["']|[\[(][^\])]*(?:[\])]|\Z))""", re.I)
-QUOTED = re.compile(r"""["'](?P<code>[0-9]{6})["']""")
+CODE_FIELDS = {"code", "sec", "stock", "ticker", "symbol", "dm", "instrument"}
+TIME_FIELDS = {"date", "datetime", "time", "stamp", "timestamp", "hhmmss", "yymmdd"}
+DELIMITERS = {"(": ")", "[": "]", "{": "}"}
+HEX_ESCAPE = re.compile(r"\\(?:\\|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2}))")
 ALLOW = re.compile(
     r"(?:#|//)\s*real-code-allow:\s*(\S+)\s+理由\s*=\s*(\S(?:.*\S)?)\s*$",
     re.I,
 )
-LINE_PART = re.compile(
-    r"""'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|`(?:\\.|[^`\\])*`|(?P<comment>(?:#|//).*)"""
-)
 PLACEHOLDER = re.compile(r"\b(?:TODO|TBD)\b|待补", re.I)
-NEGATIVE = re.compile(
-    r"pytest\.raises\s*\(|\bassertRaises\s*\(|\bassert_not_called\s*\(|"
-    r"\bcall_count\s*==\s*0\b|"
-    r"(?:\bdef\s+test_|\b(?:it|test)\s*\(\s*[\"'])(?:[^\n]*?)"
-    r"(?:negative|reject|refus|forbid|denied|invalid|missing|fail|never|no_call|"
-    r"not_call|zero_call|blocks?|拒绝|拦截|禁止|失败)",
+NEGATIVE_TITLE = re.compile(
+    r"negative|reject|refus|forbid|denied|invalid|missing|fail|never|no_call|"
+    r"not_call|zero_call|blocks?|拒绝|拦截|禁止|失败",
     re.I,
 )
+NEGATIVE_ASSERTION = re.compile(
+    r"\bpytest\s*\.\s*raises\s*\(|\b(?:assertRaises(?:Regex)?|assert_not_called)\s*\(|"
+    r"\bcall_count\s*(?:==|<=|is)\s*0\b|\b0\s*(?:==|>=|is)\s*[\w.]+\s*\.\s*call_count\b|"
+    r"\bassert\s+not\s+[\w.]+\s*\.\s*called\b|"
+    r"\.\s*called\s*(?:is|==)\s*False\b|"
+    r"\bassert\s+not\s+(?:[\w.]+\.)?(?:calls|call_args_list)\b|"
+    r"\b(?:calls|call_args_list)\s*==\s*\[\s*\]|"
+    r"\blen\s*\(\s*[\w.]*\b(?:calls|call_args_list)\s*\)\s*==\s*0\b|"
+    r"\.\s*(?:toThrow\w*\s*\(|rejects\b|not\s*\.\s*toHaveBeenCalled\s*\(|"
+    r"toHaveBeenCalledTimes\s*\(\s*0\s*\))"
+)
+PY_FUNCTION = re.compile(r"(?m)^([ \t]*)(?:async\s+)?def\s+(\w+)\s*\(")
+PY_CLASS = re.compile(r"(?m)^([ \t]*)class\s+(\w+)\b")
+FRONTEND = {".ts", ".tsx", ".js", ".jsx", ".mts", ".mjs", ".cts", ".cjs", ".vue"}
 HUNK = re.compile(r"^@@ -[0-9]+(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@(.*)$")
 
 
@@ -48,7 +63,18 @@ HUNK = re.compile(r"^@@ -[0-9]+(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@(.*)$")
 class Scan:
     violations: list[str] = field(default_factory=list)
     real_code: bool = False
-    negative: bool = False
+    negative_count: int = 0
+
+
+@dataclass(frozen=True)
+class TestCase:
+    start: int
+    end: int
+    identity: str
+    negative_title: bool
+
+
+DiffRow = tuple[int, str, bool]
 
 
 def test_path(name: str) -> bool:
@@ -71,42 +97,251 @@ def security_number(token: str) -> str | None:
     return token if re.fullmatch(r"[0-9]{6}", token) else None
 
 
-def line_comment(line: str) -> str:
-    return next((part["comment"] for part in LINE_PART.finditer(line) if part["comment"]), "")
-
-
 def allowance(comment: str) -> re.Match[str] | None:
     marker = ALLOW.fullmatch(comment)
     return marker if marker and not PLACEHOLDER.search(marker[2]) else None
 
 
-def scan_hunk(path: str, header: str, rows: list[tuple[int, str, bool]], report: Scan) -> None:
+def literal(token: re.Match[str]) -> str:
+    value = token[0]
+    width = 3 if value[0] in ("'", '"') and value.startswith(value[0] * 3) else 1
+    return value[width:-width]
+
+
+def field_words(name: str) -> set[str]:
+    name = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", name)
+    name = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", name)
+    return {word.removesuffix("s") for word in re.findall(r"[a-z]+", name.lower())}
+
+
+def non_security_number(code: str, fields: set[str]) -> bool:
+    if fields & CODE_FIELDS:
+        return False
+    if "port" in fields:
+        return True
+    if code in {"100644", "100755"}:
+        return True
+    if fields & TIME_FIELDS:
+        for form in ("%y%m%d", "%H%M%S"):
+            try:
+                parsed = datetime.strptime(code, form)
+            except ValueError:
+                continue
+            if parsed.strftime(form) == code:
+                return True
+    return False
+
+
+def token_pairs(tokens: list[re.Match[str]]) -> dict[int, int]:
+    pairs = {}
+    stack = []
+    for i, token in enumerate(tokens):
+        value = token[0]
+        if value in DELIMITERS:
+            stack.append((i, DELIMITERS[value]))
+        elif stack and value == stack[-1][1]:
+            start, _ = stack.pop()
+            pairs[start] = i
+    return pairs
+
+
+def bound_fields(tokens: list[re.Match[str]], pairs: dict[int, int], text: str) -> Iterator[set[str]]:
+    # An enclosing value keeps its field through nested collections and child keys.
+    stack: list[tuple[str, set[str]]] = []
+    pending: set[str] = set()
+    closing = {end: start for start, end in pairs.items()}
+    for i, token in enumerate(tokens):
+        value = token[0]
+        previous = tokens[i - 1] if i else None
+        if (previous and "\n" in text[previous.end():token.start()] and not stack
+                and previous[0] not in {"=", ":", "==", "==="}):
+            pending = set()
+        if value in {"=", ":", "==", "==="} and previous:
+            key = previous
+            if previous[0] == "]" and i - 1 in closing:
+                opener = closing[i - 1]
+                if value == "=" and opener >= 3 and tokens[opener - 2][0] == ":":
+                    key = tokens[opener - 3]  # codes: list[int] = ...
+                elif opener == i - 3:
+                    key = tokens[i - 2]  # row["security_code"] == ...
+            if key.lastgroup in ("name", "string"):
+                fields = field_words(literal(key) if key.lastgroup == "string" else key[0])
+                # Retain the field name across a typed assignment.
+                if value != "=" or not pending & CODE_FIELDS or fields & CODE_FIELDS:
+                    pending = fields
+        inherited = stack[-1][1] if stack else set()
+        yield inherited | pending
+        if value in DELIMITERS:
+            stack.append((DELIMITERS[value], inherited | pending))
+            pending = set()
+        elif stack and value == stack[-1][0]:
+            stack.pop()
+            pending = set()
+        elif value in {",", ";"}:
+            pending = set()
+
+
+def introduced_codes(
+    text: str, tokens: list[re.Match[str]], pairs: dict[int, int]
+) -> Iterator[tuple[int, str]]:
+    for market in MARKET_CODE.finditer(text):
+        yield market.start(), market[1] or market[2]
+
+    fields_by_token = list(bound_fields(tokens, pairs, text))
+    for token, fields in zip(tokens, fields_by_token, strict=True):
+        if token.lastgroup == "string":
+            value = HEX_ESCAPE.sub(
+                lambda m: chr(int(m[1] or m[2], 16)) if m[1] or m[2] else m[0], literal(token)
+            )
+            code = security_number(value)
+            if code and (value != code or not non_security_number(code, fields)):
+                yield token.start(), code
+        elif token.lastgroup == "number" and fields & CODE_FIELDS:
+            value = token[0].replace("_", "")
+            if re.fullmatch(r"[0-9]{6}", value):
+                yield token.start(), value
+
+    i = 0
+    while i < len(tokens):
+        if tokens[i].lastgroup != "string":
+            i += 1
+            continue
+        end = i + 1
+        parts = [i]
+        while end < len(tokens):
+            if tokens[end][0] == "+" and end + 1 < len(tokens) and tokens[end + 1].lastgroup == "string":
+                end += 1
+            elif "\n" in text[tokens[parts[-1]].end():tokens[end].start()]:
+                break
+            if tokens[end].lastgroup != "string":
+                break
+            parts.append(end)
+            end += 1
+        if len(parts) > 1:
+            code = security_number("".join(literal(tokens[index]) for index in parts))
+            if code and not non_security_number(code, fields_by_token[i]):
+                for index in parts:
+                    yield tokens[index].start(), code
+        i = end
+
+
+def python_cases(
+    source: str, header: str, file_line: int, identities: dict[str, str]
+) -> Iterator[TestCase]:
+    declarations = sorted([*PY_FUNCTION.finditer(source), *PY_CLASS.finditer(source)], key=lambda m: m.start())
+    prefix = PY_FUNCTION.match(header.strip())
+    if prefix and prefix[2].startswith("test_") and (not declarations or declarations[0].start()):
+        name = prefix[2]
+        end = next((m.start() for m in declarations if len(m[1]) <= len(prefix[1])), len(source))
+        yield TestCase(0, end, identities.setdefault(name, name), bool(NEGATIVE_TITLE.search(name)))
+    for index, decl in enumerate(declarations):
+        indent, name = decl.groups()
+        if not decl[0].lstrip().startswith(("def ", "async ")) or not name.startswith("test"):
+            continue
+        identity = f"{name}:{file_line + source.count(chr(10), 0, decl.start())}"
+        identities[name] = identity
+        end = next((m.start() for m in declarations[index + 1:] if len(m[1]) <= len(indent)), len(source))
+        yield TestCase(decl.start(), end, identity, bool(NEGATIVE_TITLE.search(name)))
+
+
+def frontend_cases(
+    tokens: list[re.Match[str]], pairs: dict[int, int], source: str, file_line: int
+) -> Iterator[TestCase]:
+    for i, token in enumerate(tokens):
+        if token[0] not in {"test", "it"} or (i and tokens[i - 1][0] == "."):
+            continue
+        j = i + 1
+        fails = False
+        while j + 1 < len(tokens) and tokens[j][0] == ".":
+            modifier = tokens[j + 1][0]
+            if modifier not in {"each", "fails", "failing", "only", "skip", "concurrent", "serial"}:
+                break
+            j += 2
+            fails |= modifier in {"fails", "failing"}
+            if modifier == "each" and j < len(tokens):
+                if tokens[j][0] == "(":
+                    j = pairs.get(j, len(tokens)) + 1
+                elif tokens[j].lastgroup == "string" and tokens[j][0].startswith("`"):
+                    j += 1
+        if j + 1 >= len(tokens) or tokens[j][0] != "(":
+            continue
+        title = literal(tokens[j + 1]) if tokens[j + 1].lastgroup == "string" else ""
+        last = pairs.get(j)
+        end = tokens[last].end() if last is not None else len(source)
+        line = file_line + source.count("\n", 0, token.start())
+        column = token.start() - source.rfind("\n", 0, token.start())
+        yield TestCase(token.start(), end, f"{line}:{column}", fails or bool(NEGATIVE_TITLE.search(title)))
+
+
+def negative_cases(
+    path: str, header: str, text: str, lexemes: list[re.Match[str]], tokens: list[re.Match[str]],
+    pairs: dict[int, int], rows: list[DiffRow], starts: list[int], identities: dict[str, str],
+) -> set[str]:
+    suffix = PurePosixPath(path).suffix
+    if suffix not in FRONTEND | {".py"}:
+        return set()
+    source_parts = []
+    offset = 0
+    for token in lexemes:
+        if token.lastgroup in {"comment", "string"}:
+            source_parts.extend((text[offset:token.start()], re.sub(r"[^\n]", " ", token[0])))
+            offset = token.end()
+    source_parts.append(text[offset:])
+    source = "".join(source_parts)
+    first_line = rows[0][0]
+    cases = (
+        list(python_cases(source, header, first_line, identities))
+        if suffix == ".py"
+        else list(frontend_cases(tokens, pairs, source, first_line))
+    )
+    additions = [pos for pos, (_, _, added) in zip(starts, rows, strict=True) if added]
+
+    def changed(start: int, end: int) -> bool:
+        first = starts[bisect.bisect_right(starts, start) - 1]
+        index = bisect.bisect_left(additions, first)
+        return index < len(additions) and additions[index] < end
+
+    found = {case.identity for case in cases if case.negative_title and changed(case.start, case.end)}
+    for match in NEGATIVE_ASSERTION.finditer(source):
+        if changed(match.start(), match.end()):
+            case = next((item for item in reversed(cases) if item.start <= match.start() < item.end), None)
+            found.add(case.identity if case else f"hunk:{first_line}")
+    return found
+
+
+def scan_hunk(
+    path: str, header: str, rows: list[DiffRow], report: Scan,
+    negatives: set[str], identities: dict[str, str],
+) -> None:
     if not any(added for _, _, added in rows):
         return
-    if NEGATIVE.search(header) or any(NEGATIVE.search(line) for _, line, _ in rows):
-        report.negative = True
     text = "\n".join(line for _, line, _ in rows)
     starts = []
     offset = 0
     for _, line, _ in rows:
         starts.append(offset)
         offset += len(line) + 1
-    codes = [(m.start(), m[1] or m[2]) for m in MARKET_CODE.finditer(text)]
-    codes.extend(
-        (value.start("value") + m.start("code"), m["code"])
-        for value in FIELD_VALUE.finditer(text) for m in QUOTED.finditer(value["value"])
-    )
-    for index, code in sorted({(bisect.bisect_right(starts, pos) - 1, code) for pos, code in codes}):
-        line_no, line, added = rows[index]
+    lexemes = list(TOKEN.finditer(text))
+    tokens = [token for token in lexemes if token.lastgroup != "comment"]
+    pairs = token_pairs(tokens)
+    negatives.update(negative_cases(path, header, text, lexemes, tokens, pairs, rows, starts, identities))
+
+    def row_index(position: int) -> int:
+        return bisect.bisect_right(starts, position) - 1
+
+    comments = {row_index(token.start()): token[0] for token in lexemes if token.lastgroup == "comment"}
+    codes = {(row_index(pos), code) for pos, code in introduced_codes(text, tokens, pairs)}
+    for index, code in sorted(codes):
+        line_no, _, added = rows[index]
         if not added or code in FICTIONAL:
             continue
         report.real_code = True
-        marker = allowance(line_comment(line))
+        marker = allowance(comments.get(index, ""))
         if marker is None or security_number(marker[1]) != code:
             report.violations.append(f"{path}:{line_no} 测试证券代码超出虚构范围，缺逐行例外或理由")
-    for line_no, line, added in rows:
-        comment = line_comment(line) if added else ""
-        if re.match(r"(?:#|//)\s*real-code-allow:", comment, re.I):
+    for index, comment in comments.items():
+        line_no, _, added = rows[index]
+        if added and re.match(r"(?:#|//)\s*real-code-allow:", comment, re.I):
             report.real_code = True
             marker = allowance(comment)
             if marker is None or security_number(marker[1]) is None:
@@ -114,9 +349,11 @@ def scan_hunk(path: str, header: str, rows: list[tuple[int, str, bool]], report:
 
 
 def scan_patch(path: str, patch: str, report: Scan) -> tuple[int, int]:
-    rows: list[tuple[int, str, bool]] = []
+    rows: list[DiffRow] = []
     added = removed = old_left = new_left = line_no = 0
     header = ""
+    negatives: set[str] = set()
+    identities: dict[str, str] = {}
     for line in patch.splitlines():
         if line.startswith("\\ No newline at end of file"):
             continue
@@ -138,7 +375,7 @@ def scan_patch(path: str, patch: str, report: Scan) -> tuple[int, int]:
             if min(old_left, new_left) < 0:
                 raise ValueError(f"{path} 的差异块计数无效")
             if old_left == new_left == 0:
-                scan_hunk(path, header, rows, report)
+                scan_hunk(path, header, rows, report, negatives, identities)
                 rows = []
         elif match := HUNK.fullmatch(line):
             old_left = int(match[1] if match[1] is not None else 1)
@@ -149,6 +386,7 @@ def scan_patch(path: str, patch: str, report: Scan) -> tuple[int, int]:
             raise ValueError(f"{path} 的差异块标题无效")
     if old_left or new_left:
         raise ValueError(f"{path} 的差异块被截断")
+    report.negative_count += len(negatives)
     return added, removed
 
 
@@ -218,7 +456,9 @@ def content_lines(body: str) -> list[str]:
     return lines
 
 
-def precheck(body: str, *, negative: bool, real_code: bool) -> dict:
+def precheck(body: str, *, negative_count: int, real_code: bool) -> dict:
+    if type(negative_count) is not int or negative_count < 0:
+        raise ValueError("新增负例计数无效")
     lines = content_lines(body)
     text = "\n".join(lines)
     reasons = []
@@ -267,10 +507,14 @@ def precheck(body: str, *, negative: bool, real_code: bool) -> dict:
         if not usable(value):
             reasons.append(f"PRECHECK {key} 缺失、为空或仍有占位")
         elif key == "3a":
-            wrong = re.findall(r"会让它失败的错误实现\s*[:：]([^\n]+)", value)
-            has_wrong = any(usable(part) for part in wrong)
-            no_negative = re.search(r"(?:无新增负例|docs-only)\s*[:：]([^\n]+)", value, re.I)
-            if not has_wrong and (negative or not no_negative or not usable(no_negative[1])):
+            wrong = re.findall(r"(?m)^.*?会让它失败的错误实现[ \t]*[:：][ \t]*([^\n]+)", value)
+            explanations = {part.strip(" *\t") for part in wrong if usable(part.strip(" *\t"))}
+            no_negative = re.search(
+                r"(?im)^(?:[-*][ \t]+)?(?:\*\*)?(?:无新增负例|docs-only)[ \t]*[:：]([^\n]+)", value
+            )
+            if negative_count and (len(explanations) < negative_count or no_negative):
+                reasons.append(f"PRECHECK 3a 识别 {negative_count} 条新增或改动负例，须逐条说明错误实现")
+            elif not negative_count and not explanations and (not no_negative or not usable(no_negative[1])):
                 reasons.append("PRECHECK 3a 缺“会让它失败的错误实现”或不适用理由")
     return {"author_seat": seat, "violations": reasons, "real_code_reason": real_code_reason}
 
@@ -285,7 +529,8 @@ def main() -> int:
     try:
         if args.precheck:
             data = json.load(sys.stdin)
-            print(json.dumps(precheck(data["body"], negative=data["negative"], real_code=data["real_code"]), ensure_ascii=False))
+            result = precheck(data["body"], negative_count=data["negative_count"], real_code=data["real_code"])
+            print(json.dumps(result, ensure_ascii=False))
             return 0
         if args.github_files is not None:
             report = scan_github(json.load(sys.stdin), args.github_files)

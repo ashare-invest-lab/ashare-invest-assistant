@@ -103,8 +103,109 @@ def test_precheck_rejects_placeholder_and_quoted_receipts():
 6. 无前端
 7. 快进推送
 """
-    result = precheck(body, negative=True, real_code=False)
+    result = precheck(body, negative_count=1, real_code=False)
     assert result["author_seat"] == "ai.4"
     assert len(result["violations"]) == 2
     assert any("PRECHECK 2" in reason for reason in result["violations"])
     assert any("PRECHECK 5" in reason for reason in result["violations"])
+
+
+@pytest.mark.parametrize(("path", "template"), [
+    ("tests/sample.json", '{"dm": "{code}"}'),
+    ("tests/sample.py", 'STOCK_CODE = "{code}"'),
+    ("src/frontend/demo.test.ts", "const securityCode = '{code}'"),
+    ("tests/sample.py", 'arbitrary = "{code}"'),
+    ("tests/sample.py", "code = {code}"),
+    ("tests/sample.py", "code: int = {code}"),
+    ("tests/sample.py", "INSTRUMENT_CODES: list[list[int]] = [[{code}]]"),
+    ("tests/sample.py", 'assert row["security_code"] == {code}'),
+    ("tests/sample.json", '{"security_code": {code}}'),
+    ("src/frontend/demo.test.ts", "const securityCode = {code}"),
+    ("tests/sample.py", 'codes = {"sample": "{code}"}'),
+    ("tests/sample.py", 'codes = [["999991"], "{code}"]'),
+    ("tests/sample.py", 'codes = [\n  [999991],\n  {"sample": [{code}]},\n]'),
+    ("tests/sample.py", 'arbitrary = "{first}" "{last}"'),
+    ("src/frontend/demo.test.ts", 'const sample = "{first}" + "{last}"'),
+])
+def test_reject_unlabelled_literals_and_contextual_integers(path, template):
+    synthetic = str(999_996)
+    snippet = template.replace("{code}", synthetic).replace("{first}", synthetic[:3])
+    lines = snippet.replace("{last}", synthetic[3:]).splitlines()
+    diff = patch(lines)
+    report = Scan()
+    scan_patch(path, diff, report)
+    assert len(report.violations) == 1
+    assert report.real_code
+    row = {"filename": path, "status": "added", "additions": len(lines), "deletions": 0, "patch": diff}
+    assert scan_github([[row]], 1) == report
+
+
+def test_reject_escaped_six_digit_literal():
+    synthetic = "".join(f"\\u{ord(digit):04x}" for digit in str(999_996))
+    report = Scan()
+    scan_patch("tests/sample.json", patch([f'{{"data": "{synthetic}"}}']), report)
+    assert len(report.violations) == 1
+
+
+@pytest.mark.parametrize(("path", "lines"), [
+    ("tests/sample.py", ["def test_contract():", "    with pytest.raises(ValueError):", "        parse()"]),
+    ("tests/sample.py", ["def test_contract(self):", "    self.assertRaises(ValueError, parse)"]),
+    ("tests/sample.py", ["def test_contract(self):", "    self.assertRaisesRegex(ValueError, pattern, parse)"]),
+    ("tests/sample.py", ["def test_contract():", "    wire.assert_not_called()", "    assert wire.call_count == 0"]),
+    ("tests/sample.py", ["def test_contract():", "    assert len(wire.call_args_list) == 0"]),
+    ("src/frontend/demo.test.ts", ["test('renders validation', () => { expect(() => parse()).toThrow(); });"]),
+    ("src/frontend/demo.test.ts", ["it('renders validation', async () => { await expect(parse()).rejects.toEqual(err); });"]),
+    ("src/frontend/demo.test.ts", ["it('renders validation', () => { expect(wire).not.toHaveBeenCalled(); });"]),
+    ("src/frontend/demo.test.ts", ["it('renders validation', () => { expect(wire).toHaveBeenCalledTimes(0); });"]),
+    ("src/frontend/demo.test.ts", ["it.each(['x'])('rejects invalid input', handler);"]),
+    ("src/frontend/demo.test.tsx", ["test.each(", "  [['x'], ['y']],", ")('拒绝输入', handler);"]),
+    ("src/frontend/demo.test.ts", ["test.each`value | result`('rejects bad input', handler);"]),
+])
+def test_recognize_one_case_across_negative_assertions_and_parameterized_titles(path, lines):
+    report = Scan()
+    scan_patch(path, patch(lines), report)
+    assert report.negative_count == 1
+
+
+def test_count_two_distinct_cases_but_ignore_negative_words_in_unrelated_context():
+    report = Scan()
+    scan_patch("src/frontend/example.test.ts", """@@ -1,2 +1,4 @@
+ it('rejects invalid input', handler)
+ // expect(parse).not.toHaveBeenCalled()
++test('validation', () => { expect(parse).toThrow() })
++it('another validation', () => { expect(wire).toHaveBeenCalledTimes(0) })
+""", report)
+    assert report.negative_count == 2
+
+
+def test_recognize_one_python_case_when_assertions_span_two_hunks():
+    report = Scan()
+    scan_patch("tests/sample.py", """@@ -2,0 +3,2 @@
++def test_contract():
++    wire.assert_not_called()
+@@ -18,0 +21,1 @@ def test_contract():
++    assert other.call_count == 0
+""", report)
+    assert report.negative_count == 1
+
+
+def test_precheck_requires_a_distinct_explanation_for_each_negative_case():
+    body = """作者席位：ai.4
+服务主线目标：每天能用的 8080
+## PRECHECK
+1. 已登记
+2. 离线运行
+3. 负例覆盖已复核
+3a. {}
+4. 无 API 改动
+5. 本地门禁通过
+6. 无前端改动
+7. 普通推送
+"""
+    first = "会让它失败的错误实现：放过迟到签注"
+    second = "会让它失败的错误实现：重复使用撤销签注"
+    for receipt in (first, f"{first}\n{first}", "无新增负例：仅改展示"):
+        result = precheck(body.format(receipt), negative_count=2, real_code=False)
+        assert any("识别 2 条" in reason for reason in result["violations"])
+    result = precheck(body.format(f"{first}\n{second}"), negative_count=2, real_code=False)
+    assert result["violations"] == []

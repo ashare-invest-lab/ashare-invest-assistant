@@ -871,7 +871,9 @@ def test_stall_failure_and_inode_warning(tmp_path: Path) -> None:
     "base_edit_automatic_latest", "base_edit_base_events_changed", "base_edit_base_events_unavailable",
     "base_edit_base_events_bad_timestamp", "base_edit_base_events_duplicate", "moved_without_base_events",
     "missing_sign", "self_sign", "old_head_sign", "no_sign_seat", "seat_mismatch",
+    "suffix_sign", "suffix_spaced_sign", "prefix_explained_sign", "quoted_prefixed_sign", "suffix_self_sign",
     "no_author_seat", "no_precheck", "missing_3a", "wrong_3a", "fixture_code",
+    "integer_fixture_code", "frontend_wrong_3a", "partial_3a", "complete_two_3a",
     "real_code_no_body_reason", "real_code_no_sign_ack", "real_code_negative_ack", "real_code_approved",
     "missing_step_1", "missing_step_2", "missing_step_3", "missing_step_4",
     "missing_step_5", "missing_step_6", "missing_step_7", "draft_diagnostics",
@@ -941,13 +943,43 @@ def test_merge_approval_requires_current_pr_workflows(tmp_path: Path, case: str)
         comment["body"] = f"ai.0｜可合入@{HEAD_12[:8]}"
     if case == "seat_mismatch":
         comment["body"] = f"ai.1｜可合入@{HEAD_12[:8]}｜ai.0"
+    if case in {"suffix_sign", "suffix_spaced_sign", "suffix_self_sign", "prefix_explained_sign",
+                "quoted_prefixed_sign"}:
+        comment["body"] = {
+            "suffix_sign": f"可合入@{HEAD_12}｜ai.0",
+            "suffix_spaced_sign": f"可合入 @{HEAD_12}｜ai.0",
+            "suffix_self_sign": f"可合入@{HEAD_12}｜ai.4",
+            "prefix_explained_sign": f"ai.0｜评审通过，可合入@{HEAD_12}｜ai.0",
+            "quoted_prefixed_sign": f"ai.0｜复述旧回执「可合入@{HEAD_12}｜ai.0」",
+        }[case]
+    diff_path = "tests/example.py"
+    lines = [diff_line]
+    if case == "integer_fixture_code":
+        diff_path = "tests/example.json"
+        lines = [f'{{"security_code": {999_996}}}']
+    if case == "frontend_wrong_3a":
+        diff_path = "src/frontend/src/example.test.ts"
+        lines = ["test('renders validation', () => { expect(parse).toThrow(); })"]
+        body = body.replace(
+            "会让它失败的错误实现：只看文本而忽略审批者席位。",
+            "无新增负例：仅改展示。",
+        )
+    if case in {"partial_3a", "complete_two_3a"}:
+        lines = [
+            "def test_empty_input():",
+            "    with pytest.raises(ValueError): parse([])",
+            "def test_duplicate_input(self):",
+            "    self.assertRaisesRegex(ValueError, 'duplicate', parse)",
+        ]
+        if case == "complete_two_3a":
+            body = body.replace("\n4.", "\n   会让它失败的错误实现：重复键被解析器放行。\n4.")
     pr = {"number": 12, "headRefOid": HEAD_12, "baseRefOid": MAIN_SHA,
           "baseRefName": "main", "state": "OPEN", "body": body, "changedFiles": 1,
           "isDraft": case == "draft_diagnostics", "isCrossRepository": False,
           "comments": [] if case in {"missing_sign", "draft_diagnostics"} else [comment],
-          "additions": 1, "deletions": 0, "labels": []}
-    files = [[{"filename": "tests/example.py", "status": "added", "additions": 1, "deletions": 0,
-               "patch": "@@ -0,0 +1 @@\n+" + diff_line}]]
+          "additions": len(lines), "deletions": 0, "labels": []}
+    files = [[{"filename": diff_path, "status": "added", "additions": len(lines), "deletions": 0,
+               "patch": f"@@ -0,0 +1,{len(lines)} @@\n" + "\n".join(f"+{line}" for line in lines)}]]
     ci = workflow(101, "ci.yml")
     scan = workflow(102, "secret-scan.yml")
     runs = [ci, scan, {**scan, "id": 103, "event": "push", "conclusion": "failure"}]
@@ -1148,14 +1180,20 @@ esac
         return
     result = run(command, env)
     if case in {"real_code_approved", "valid", "old_cancelled", "later_retry", "docs", "moved", "ci_partial_steps",
-                "base_edit_fresh_pair"}:
+                "base_edit_fresh_pair", "suffix_sign", "suffix_spaced_sign", "prefix_explained_sign",
+                "complete_two_3a"}:
         assert result.returncode == 0 and result.stdout.strip() == HEAD_12, result.stderr
     else:
         assert result.returncode != 0 and not result.stdout, result
         if case == "base_edit_base_events_changed":
             assert "换基事件变化" in result.stderr
-        if case in {"missing_sign", "self_sign", "old_head_sign", "no_sign_seat", "seat_mismatch"}:
+        if case in {"missing_sign", "self_sign", "old_head_sign", "no_sign_seat", "seat_mismatch",
+                    "suffix_self_sign", "quoted_prefixed_sign"}:
             assert result.returncode == 1 and "须明确异席" in result.stderr
+        if case in {"frontend_wrong_3a", "partial_3a"}:
+            assert result.returncode == 1 and "PRECHECK 3a" in result.stderr
+        if case == "integer_fixture_code":
+            assert result.returncode == 1 and "测试证券代码超出虚构范围" in result.stderr
         if case in {"real_code_no_sign_ack", "real_code_negative_ack"}:
             assert result.returncode == 1 and "未确认真实代码理由" in result.stderr
         if case == "real_code_no_body_reason":
