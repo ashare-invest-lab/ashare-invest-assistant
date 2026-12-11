@@ -688,3 +688,5 @@ DAILY-MISS-1211｜DONE｜两只（MISS_A／MISS_B）17:15 例行 P1 实发均得
 - 2026-12-11 07:21 MST | OPS-SMALL-BATCH 补齐 dotglob/nullglob 枚举与分钟时钟加戳（harness 13 passed）后开出 Ready PR #949@849b126a；Kimi 正核验 #948@6bc23dcb 与 R3 v2，ai.7 正产出 R3 零分叉施工规格书
 - 2026-12-11 07:28 MST | PR #948@6bc23dcb（EXTERN-STUDY-LAST5-1211，外出学习五问缺口实证回填）26 项检查全绿＋Kimi 复核 PASS，评论「可合入」后已合入 main@ab08a7b9（第 15 单）并清掉对应 worktree
 - 2026-12-11 07:28 MST | PR #949@849b126a（OPS-SMALL-BATCH）获 ai.0 终审实跑 PASS，等 CI 绿即合；PR #947@b863e2fb 五片转绿仅片 3 红，ai.3 正输出精确根因与修法
+- 2026-12-11 07:41 MST | PR #947 已单提交快进至 FIX3 头 620829c3（仅改 test_daily_snapshot_ready.py 1 文件 34/34 全过，生产代码 0 差量，run 48804135875 在跑；本地 S2-C2 同步至 b9641f22），已派 ai.0＋ai.3 同头差量与变异复核、ai.6 转盯新头 CI
+- 2026-12-11 07:41 MST | Kimi 用本机 socketpair 涓流探针指出 R3 v3 高层 read(65536)+settimeout 在单次调用内部逐字节慢滴仍可跨点，已派 ai.7 升版 v4 改为底层 conn.sock 逐 recv/recv_into 剩余时间复核（覆盖响应头与响应体）并补头/体涓流负例
