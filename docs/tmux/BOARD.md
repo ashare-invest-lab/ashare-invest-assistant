@@ -692,3 +692,5 @@ DAILY-MISS-1211｜DONE｜两只（MISS_A／MISS_B）17:15 例行 P1 实发均得
 - 2026-12-11 07:41 MST | Kimi 用本机 socketpair 涓流探针指出 R3 v3 高层 read(65536)+settimeout 在单次调用内部逐字节慢滴仍可跨点，已派 ai.7 升版 v4 改为底层 conn.sock 逐 recv/recv_into 剩余时间复核（覆盖响应头与响应体）并补头/体涓流负例
 - 2026-12-11 07:45 MST | PR #949@849b126a（OPS-SMALL-BATCH-1211：receipt.log 北京 ISO-8601 时间戳＋milestone-sync 全量锁与忙标记预检）26 项检查全绿＋ai.0 终审实跑 PASS，评论「可合入」后已合入 main@f0daf95c（第 16 单）并清掉对应 worktree
 - 2026-12-11 07:45 MST | PR #947@620829c3 获 ai.0 A 席同头 PASS（生产 0 差量，34/34 全过），ai.3 变异复核与 CI 48804135875 在跑；ai.0 趁空窗写交接预轮换新会话准备接 S2-C3 评审与 8080 同步
+- 2026-12-11 07:57 MST | R3 三件套 v5 获 Kimi 终审 PASS（BufferedReader 普通响应正例与头/体慢滴 0.161s 硬截止全过，新增必改 0）；ai.0、ai.1 均已完成新会话轮换，ai.0 正预核 S2-C3@2323bfee、Kimi 正复核 S2-C3@2323bfee
+- 2026-12-11 07:57 MST | 按零文件交集并行派单（均仅本地提交、S2 后再推送）：ai.1 接 R3-B（egress read_deadline＋指数放行与 60 日回填 CLI），ai.3 接 R3-C（利润表批量受控采集＋同比 PIT＋scalars）；ai.4 原地待 #947 CI 收尾即推 #946 并接 R3-A
