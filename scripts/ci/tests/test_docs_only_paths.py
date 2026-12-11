@@ -104,12 +104,13 @@ def test_cli_uses_pr_three_dot_diff_and_detects_source_moved_into_docs(tmp_path)
     assert result.stdout == "docs_only=false\n"
 
 
-def _condition(expression, event, docs_only, base="main"):
-    """Evaluate the workflow's small boolean expressions, rejecting other syntax."""
+def _condition(expression, event, docs_only, base="main", *, ref="", run_id=""):
+    """Evaluate the workflow's boolean and short-circuit expressions."""
     expression = expression.removeprefix("${{").removesuffix("}}").strip()
     expression = expression.replace("!cancelled()", "True").replace("always()", "True")
     expression = expression.replace("github.base_ref", repr(base))
     expression = expression.replace("github.event_name", repr(event))
+    expression = expression.replace("github.ref", repr(ref)).replace("github.run_id", repr(run_id))
     expression = expression.replace("needs.changes.outputs.docs_only", repr(docs_only))
     tree = ast.parse(expression.replace("&&", " and ").replace("||", " or "), mode="eval")
     assert all(isinstance(node, (ast.Expression, ast.BoolOp, ast.And, ast.Or,
@@ -157,7 +158,7 @@ def test_required_check_routing_and_audited_empty_jobs():
 
 @pytest.mark.parametrize("event", ["pull_request", "push", "merge_group", "workflow_dispatch"])
 @pytest.mark.parametrize("docs_only", ["true", "false", ""])
-def test_job_routing_and_concurrency(event, docs_only):
+def test_job_routing(event, docs_only):
     bypass = event == "pull_request" and docs_only == "true"
     for key in CHECKS:
         if key in ALWAYS_RUN:
@@ -165,9 +166,28 @@ def test_job_routing_and_concurrency(event, docs_only):
         else:
             assert _condition(WORKFLOW["jobs"][key]["if"], event, docs_only) is not bypass
             assert _condition(WORKFLOW["jobs"][key + "-docs"]["if"], event, docs_only) is bypass
-    assert _condition(WORKFLOW["concurrency"]["cancel-in-progress"], event, docs_only) is (
-        event == "pull_request"
-    )
+
+
+@pytest.mark.parametrize("event,ref,expected_groups,cancel_in_progress", [
+    ("push", "refs/heads/main", ("ci-push-101", "ci-push-102"), False),
+    ("pull_request", "refs/pull/12/merge",
+     ("ci-pull_request-refs/pull/12/merge",) * 2, True),
+    ("pull_request", "refs/pull/13/merge",
+     ("ci-pull_request-refs/pull/13/merge",) * 2, True),
+    ("merge_group", "refs/heads/gh-readonly-queue/main/pr-12",
+     ("ci-merge_group-101", "ci-merge_group-102"), False),
+    ("workflow_dispatch", "refs/heads/main",
+     ("ci-workflow_dispatch-101", "ci-workflow_dispatch-102"), False),
+])
+def test_workflow_concurrency_group_and_cancellation(event, ref, expected_groups, cancel_in_progress):
+    concurrency = WORKFLOW["concurrency"]
+    for run_id, group in zip(("101", "102"), expected_groups, strict=True):
+        def evaluate(expression):
+            return _condition(expression, event, "", ref=ref, run_id=run_id)
+
+        actual_group = re.sub(r"\$\{\{.*?\}\}", lambda match: str(evaluate(match[0])), concurrency["group"])
+        assert actual_group == group
+        assert evaluate(concurrency["cancel-in-progress"]) is cancel_in_progress
 
 
 def test_classifier_only_checks_out_and_runs_stdlib_script_for_prs():

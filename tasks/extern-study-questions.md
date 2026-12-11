@@ -1,6 +1,7 @@
 # ROOT-1209 外部调研 5 问（按原题顺序补答）
 
 - 2026-12-10 MST｜ai.3（DeepSeek）｜EXTERN-STUDY-FILL-1210
+- 2026-12-11 06:23 MST｜ai.7（Gemini）｜EXTERN-STUDY-LAST5-1211（在 `origin/main@df40400a` 基线上对 §1.6、§2.5、§3.6、§4.5、§5.4 及末节「未找到与未验证汇总」完成实证补课回填；正文原 `5ac84ce0` 行号锚点保留不变，新增实证均显式标明 `@df40400a` 或固定外部提交）
 - 原题：`origin/orch/tmux-direction@7ed39160655eaff9ad74a3ea859f9caf1f528fad`，`docs/tmux/extern/extern-study-questions.md:63-69`（5 题原文顺序）。
 - 作答基线：`origin/main@5ac84ce0c84f26549c67e63c3edcad84d9f2b03b`（#930 合入后的 main）。本文所有本地行号均指该固定 SHA；外部项目均给固定提交或固定文档 URL，并注明访问日期。
 - 对照输入：`/mnt/f/workspace/team/cli-queue/done/EXTERN-STUDY-ROOT1209/gap.md`（已答 0／部分答 4／偏题 1；Q3、Q4 顺序交换；原 Q5 无答案）。
@@ -101,11 +102,14 @@
 4. 任何重取都必须走 0059 的父页＋代码登记位，禁止旁路；同一码日最多一次已发出的重试。
 5. 实时收盘的「已回答失败当天结束」「无应答按当日上限」口径应与日 K 统一，避免两套账。
 
-### 1.6 未验证
+### 1.6 未验证项实证补课回填（2026-12-11 `EXTERN-STUDY-LAST5-1211`）
 
-- 麦蕊对 429/103、503、101 及无应答是否实际扣次／计费：官方公开页未说明，需供应商书面确认或账单对账；本文按「可能」保守处理。
-- 软类也停整批是否会在真实上游造成过多「无谓停」；需用审计日志统计每类失败后同批其他代码的可取性。
-- 0059 B 类 `later_close` 证据在真实交易日历下的覆盖率；A 类一次重试的成功率。
+- **【契约已闭合／实现在途】本项目 G1 有界重试轮次、分窗与单页隔离（`R1` 工程契约 v2 已定稿，`PR #947` 实现与门禁验收在途，尚未合入 `main@df40400a`）**：
+  1. **硬顶轮次与双账本锁死（`R1` 契约 v2 设计）**：核定 `MAX_CODE_DAY_CALLS = 3`（含 `17:15` 例行首采在内，每码每日全路径最多 `3` 次请求、即最多 `2` 次自动复采），要求同时校验 `app.daily_bars_outbox` 覆盖意图数与 `ops.ingest_request_log` 同码日非 `dropped` 流水数 `< 3`，从机制上封堵第 `4` 次调用。
+  2. **四时段分窗与优先级（`R1` 契约 v2 设计）**：`17:15` 例行首采（`P1`）→ **`17:19:00–17:20:30` 个人池 B1 专属复采槽**（`P1`，`wire_deadline = 17:20:30` 过点只停新发、不断在途，约定通过 `routine_close_pending` 纳入 `b1_retry` 与 `single_egress` 租约实获双条件同在途 `S2-C2` `17:21–17:28:30` 窗串行交接）→ `17:45` `listed_close`（`P2`）→ `19:00–22:45` 自动 `gapfill`（`P2`，晚补落库后经持久 PG `tb76.intent.*` 对账链触发日报追加新 `revision`）。
+  3. **B1 防停牌空耗条件与 3 个指定样本码日晚间补采实证**：契约解除旧 `_later_close` 要求快照晚于 `17:15` 的时序死锁，改用当日 `15:00+` 同证 `quotes_snapshot` 正成交量价（`price>0, volume>0, amount>0`）排除真停牌股（真停牌自动复采 `0` 次）。`2026-12-11` 晚间对 `12-10`/`12-11` 已识别的 `3` 个指定 B1 空返样本码日执行 `#921` 单次受控补采（`DAILY-MISS-R1-0-BACKFILL-1211`），**3 次调用均获 `HTTP 200`、各新增入库 `1` 行、追调 `0` 次**——该结果仅实证这 `3` 个样本码日的早段空返并非永久无源且晚间已出数，不外推为普遍晚间恢复率，亦不代表所有 `17:15` 空返均属同一上游成因。
+  4. **单页网络未决隔离 vs 软/硬类整组停（`R1` 契约 v2 设计，在途 `PR #947` 验收中）**：针对 `12-10` 单页网络未决连坐停 `404` 页、`12-11` 连坐停 `334` 页的实库现场，契约规定 `17:45` `listed_close` 对经 `exact_unknown_wire` 验真的单页 A 类 `daily_bars_network` 改为页级隔离（`isolated_network`），保留原 `failed` 记录不自动重发而允许同组其余未发页继续推进；`429/103/101/503/HALT` 等全局限流或硬停信号仍严格维持整组即停。
+- **【外部商业非公开条款→已固化防御边界】麦蕊失败计费细则**：麦蕊官方公开页未承诺 `429/103/503/101` 或无应答失败免计次（属供应商内部商业计费规则）；本项目不依赖口头假设，已固化 **A 类 `uncertain_network_result` 自动重发恒为 `0` 次、仅走 `#921` `--retry-failed-page` 逐码人工审批防重扣** 的永久安全边界。
 
 ---
 
@@ -186,12 +190,15 @@
 4. 读口继续用 `data_status`／`gaps`／`data_as_of`／`adjust_as_of` 披露；qfq→none 回落只在展示层，策略端以 `adjust_factor_missing` 拒绝。
 5. 零事件放行（S2）要区分「确无权息」与「快照缺失/未知」：前者可在有 complete coverage 证据时返回空事件集合；后者必须保持缺口。S2 未落地前，两者都按缺口处理。
 
-### 2.5 未验证
+### 2.5 未验证项实证补课回填（2026-12-11 `EXTERN-STUDY-LAST5-1211`）
 
-- 真实零事件股票在 S2 落地前的分布；S2 的 complete coverage 证据能否覆盖所有停牌/退市/北交所情形。
-- 生产调度的实际责任人/时点（当前无定时器）；17:30 截点对补产和跨日事件的影响。
-- qfq 读口在真实 owned 数据上的缺口率；前端 none 回落是否会让用户误读为「已复权」。
-- Qlib 的 `ffill` 因子与本地累计因子在除权日附近的数值差异；只作交叉校验，未做全量对账。
+- **【已合入与在途分层核清】生产调度责任人、守护载体与 `17:30` 截点契约**：
+  1. **双轨架构与当前落地状态**：本地 `S1`（`PR #929/#936`，已合入 `main`）由宿主机 WSL `ys0210` 用户级 `tmux -L aia-s2-tdx` 守护进程 `s2-tdx-client-schedule.sh --watch`（独占 `watcher.lock`，定时默认关闭）向只读卷投递旁证回执；主生产链 **`S2` 麦蕊同源双证复权**中，总方案 `#932`（v4.1）、补篇 `#942`（v3.1）与 **`S2-C1`（`PR #944`，零事件双证内核与发布资格闸门）已合入 `origin/main@df40400a`**，而 **`S2-C2`（`PR #946`，批量收盘生产者）与 `S2-C3`（日报八条合法原因串分类与前端展示修整）尚处于在途实现/返修阶段**。
+  2. **精确生产时窗与跨日事件隔离契约（`#932/#942` + `R1` 串行裁定，`S2-C2 #946` 在途对齐中）**：`S2-C2` 收盘生产窗按串行契约定于开市日 **`17:21:00–17:28:30`**（`wire_deadline = 17:28:30`，预留 90 秒排空缓冲），严守 **`17:30` `decision_cutoff` 与 `eval_cutoff`**；提交前二次复核时钟，越过 `17:30` 的迟到提交无发布资格、不进入当日快照冻结候选；发生权息撤回的北京交易日当日禁止转为零事件（`zero_event_after_retraction`），次一开市日方可重新判定。
+- **【C1 已合入／C3 返修在途】`S2` 零事件双证结构、覆盖边界与三样本真调实证**：
+  1. **零事件双证版本字段与 `S2-C3` 分类返修实况**：已合入 `main` 的 `S2-C1`（`#944`）强制要求「同证 `jnfh` 分红送转包窗内零活跃事件」＋「同证 `d/b` 后复权日线与 `d/n` 未复权日线在校验窗内逐开市日 `100%` 配齐且首边及首末累计价格对账误差 `<= 0.01` 元」双证同时成立，才调用 `src/backend/app/features/horizon_adjust_factors.py:362-383`（`register_version` / `_store`）写出全 `"1"` 的 **`kind='adjust_factor', source='derived'`** 派生因子版本（麦蕊为上游证据来源与 `per_licence` 许可绑定口径，派生版本行自身 `source` 固定为 `'derived'`；且仅日报显式开启可读，默认 `read_adjustment_factors` 与 `formal_rerun_gate` 仍守原闸门）。在途 **`S2-C3`** 目标是将缺口映射到八条合法原因串（`adjust_held`、`adjust_no_bars`、`adjust_licence_unbound`、`adjust_board_missing`、`adjust_calendar_incomplete`、`adjust_reader_refused`、`adjust_proof_missing`、`adjust_not_run`）并在前端 `DailyDimensions.tsx` 去除 `adjust_*` 的「（无数据源）」后缀；**当前 `S2-C3` 正处于返修状态**——因其旧固定实现 `reports/adjustment_gaps.py:128-146` 对未显式枚举原因统一回退 `adjust_not_run`，现正返修将 `10` 个 C2 证明类拒因正确归入 `adjust_proof_missing` 并修正 `adjust_not_run`「当日没有跑」与「已跑但未过证」冲突的文案，尚未合入闭环。
+  2. **三样本受控采证实测（`DAILY-ADJ-S2-T-MAIRUI-1210`）**：`SAMPLE_DIV`（`jnfh`）返回 `17` 行（跨 `2009–2026`）、`SAMPLE_EX`（`d/b`）单次返回 `1,926` 行（跨 `2019–2026`，排除 `200/500/1000` 行分页截断，开高低收及 `pc` 均为 `1–2` 位小数，支撑 `0.01` 元默认对账容差）、`SAMPLE_ZERO`（`jnfh`）返回 `3` 行（`2023–2026`，尚未观测到严格 `200 []` 空数组且尚无全量历史覆盖下界依据，故 `JNFH_VERIFIED_FLOOR_DATE` 保持 `None` fail-closed、`S2-T` 定时默认关闭）。
+- **【待后续专项】`/bars?adjust=qfq` K 线接口接线与离线横评**：个股 K 线接口 `/api/v1/securities/{code}/bars?adjust=qfq` 现仍为占位回落 `none`（未接 `FactorBundle`），前端 `none` 回落仅作未复权展示且已隔离缓存；与 Qlib `ffill` 因子的全市场离线对账留作非阻塞交叉研究。
 
 ---
 
@@ -239,12 +246,18 @@
 4. 新增模拟运行记录（若产品需要）应独立于 tracking 和真实账户；明确谁发起、谁批准、确认绑定的版本/配置摘要、日志与读回。委托机制当前未实现，按「不可委托」处理；若将来开放，先补 owner admin 授权记录与被委托人约束。
 5. 实盘启用仍须用户本人批准；模拟启动规则不能替代实盘批准。
 
-### 3.6 未验证
+### 3.6 未验证项实证补课回填（2026-12-11 `EXTERN-STUDY-LAST5-1211`，基线 `@df40400a`）
 
-- 管理端 lifecycle 是否有前端入口；当前只核到 API（`promotions.py` 的 admin 路由，`include_in_schema=False`），未核 UI。
-- G2/G6 证据链的实现进度；`simulating → published` 的最终门禁由哪张单落地。
-- 模拟实例在 `simulating` 下是否真的产生信号、是否被既有初选/跟踪消费；需按实际代码复核。
-- 模拟成交/费用/停牌/持仓载体的产品口径；本文只证明当前没有，不提出具体表结构。
+- **【已闭合】管理端 `lifecycle` 前端入口实查**：前端**已实现完整管理端晋升与生命周期页面** `src/frontend/src/pages/admin/AdminStrategyGatesPage.tsx:8,48,94`，直接调用 `src/frontend/src/api/promotionQueries.ts:7-29` 的 `usePromotions`、`useApprovePromotion` 与 `useStrategyLifecycle`（管理员再认证密码经非受控输入 `takePassword()` 单次读取即清空，不进 React Query 缓存），并非只有后端 `include_in_schema=False` 隐藏 API。
+- **【已闭合】vn.py `inited`/`trading` 与本仓三层库表精确字段映射（含 `simulating` 激活拒绝边界）**：
+
+| vn.py CTA 阶段 | 本仓对应库表与权威字段（`src/backend/app/db/tables/strategy.py:318-525`） | 现役守卫与审计落点 |
+|---|---|---|
+| **阶段 1：`inited=True`**（静态契约/参数/特征依赖初始化就绪） | L1 `app.strategy_cards.completeness` ＋ L2 `app.strategy_versions.lifecycle`（`draft → simulating`［仅 `admin` 受控直建］或 `published / observing`［常规可激活运行］）＋ `app.strategy_promotion_reviews.decision='approved'` | `strategy/reviews.py:422-519` 核验 `content_sha256`、`G1–G7` 与 `password_login` 再认证，追加不可变 `app.strategy_lifecycle_events` |
+| **阶段 2：`trading=True`**（实例挂载标的/账户并处于 `active` 投入求值） | L3 `app.strategy_instances.status='active'`（含 `confirmed_at`、`account_id`、`security_code`、`risk_settings_snapshot`）：常规 `proposed → active`（`confirm`）与 `paused → active`（`resume`）**仅适用于 `published / observing`**；`simulating` **仅能由 `admin` 经受控建例入口直接落为 `status='active'`**。暂停/停止对应 `'paused'`（`paused_by`、`pause_reason_code`）与 `'archived'` | `strategy/instances/state.py:13-15,40,145-151` 中 `RUNNABLE_LIFECYCLES` 仅含 `{published, observing}`，常规 `confirm/resume` 对 `simulating` 必抛 `409 STRATEGY_VERSION_NOT_RUNNABLE`；仅 `creation.py:184-189,277-297` 允许 `admin` 直建 `active` 实例，审计落 `app.strategy_instance_events`（`service.py:102-130`） |
+
+- **【已闭合】已处于 `active` 的 `simulating` 实例在求值／初选／跟踪链的真实运行行为**：全仓核查全部 `6` 处 `runnable(version.lifecycle, role)` 调用点（`strategy/runtime.py:6-8`、`workers/daily.py:206`、`intraday/engine.py:326,506`、`signals/service.py:1259`、`suggestions/service.py:206,330`）确认——**该放行结论仅对已经处于 `status='active'` 的实例成立**（常规实例 `confirm/resume` 入口会拒绝 `simulating`，不能经 `proposed → active` 启动）：当此类已激活实例所属用户 `role == 'admin'` 时，会真实执行盘后 `daily_analysis`、盘中 `intraday` 求值、信号与建议生成及 `tracking` 统计；对非 `admin` 角色则全部拦截。现役 8080 实库当前 `strategy_cards=3`、`strategy_versions=3`（均 `draft`）、`strategy_instances=0`。
+- **【待 `R3-4` 立项】`simulating → published` 证据链与独立模拟账本载体清单**：`reviews.py:476-484` 仍显式阻断 `simulating → published`（待 `G2` 特征实证与 `G6/verified_live + simulation` 证据链收口）；未来若立项独立 PaperAccount 载体，须新建与真实 `app.accounts`/`app.trades` 物理隔离的模拟运行账本（至少包含：虚拟本金与持仓表、按开市日涨跌停/停牌拒单的假设撮合规则、佣金/印花税/过户费/滑点费率快照、绑定 `strategy_version_id + config_hash + data_snapshot_id` 的只读审计回读）。
 
 ---
 
@@ -298,12 +311,20 @@
 4. 整周无交易/整周停牌返回无 item＋gap，不返回零 OHLC；部分停牌剔除停牌日，不零填充。
 5. 缺因子日保持 qfq 缺口；不得用 none 或 1 补齐后聚合。
 
-### 4.5 未验证
+### 4.5 未验证项实证补课回填（2026-12-11 `EXTERN-STUDY-LAST5-1211`）
 
-- 交易所日历对节假日前短周、调休周的实际周边界；需用真实日历跑边界用例。
-- 停牌日在源数据中是否仍有行、`is_suspended` 与缺行的组合；需按实际采集结果核。
-- 量额在 qfq 周 K 的展示口径（原始量额 vs 复权量额）；本文建议原始量额，未获产品确认。
-- Backtrader 在有自定义交易日历时的 `last_weekday` 具体实现；本文只按固定源码的默认无日历路径与调用条件判断。
+- **【已闭合】Backtrader 自定义交易日历 `last_weekday` 固定源码行为**（[`mementum/backtrader@b853d7c9`](https://github.com/mementum/backtrader/blob/b853d7c90b6721476eb5a5ea3135224e33db1f14/backtrader/tradingcal.py#L78-L163)）：
+  - `TradingCalendarBase.last_weekday(day)`（`tradingcal.py:78-85`）精确实现为 `return day.isocalendar()[1] != self._nextday(day)[1][1]`，其中 `TradingCalendar._nextday(day)`（`:149-163`）按日递增跳过 `self.p.offdays`（默认周六日 `ISOWEEKEND`）与 `self.p.holidays` 后返回下一有效交易日及其 `isocalendar()` `(year, week, weekday)`。
+  - 与 `resamplerfilter.py:217-228, 512-559` 联读可见两路径的关键差异：无 `_calendar` 时要等**下一周首根日线到达**触发 `bar_yearweek > yearweek` 才封口上一周；挂载 `_calendar` 时因 `componly=True` 先执行 `self.bar.bupdate(data)` 并入当日日线，再由 `last_weekday` 在**本周最后一个实际开市日当拍立即封口输出周 K**（bar 时间仍为该最后开市日，无周末虚构时间戳）。
+- **【已闭合】本仓真实交易日历短周／调休／跨年探针实测**（`config/trading_calendar.json` `2026` 全年 `242` 开市日 ＋ `market.trading_calendar` `2022-01-01..2026-12-31` 共 `1,826` 自然日／`1,211` 开市日）：
+  1. **周末调休零开市**：`2022–2026` 全部 `1,211` 个开市日中 **`weekend_open = 0`**（A 股在法定节假日周末调休补班日一律休市，不存在周六/周日交易日）。
+  2. **整周休市与节前/节后短周**：按 `2022–2026` 每年真实完整 ISO 周重算，五年整周零开市的真实 ISO 周共 **`6` 周**——**`2022-W05`、`2022-W40`、`2023-W04`、`2023-W40`、`2024-W07`、`2026-W08`**（注：`2025` 国庆对应的 `2025-W40` 含 `09-29`、`09-30` 共 `2` 个开市日，非整周零开市；`2022-01-01..01-02` 周末归属 `2021-W52`）。单看 `config/trading_calendar.json` `2026` 当年 `open_days`（不混入上一公历年落入同一 ISO 周的日期），全年 `53` 个 ISO 周中含 **1 个整周零开市周**（`2026-W08` 春节周 `02-16..02-22`）与 **9 个 `<5` 日短周**（其中 `5` 周非周五提前收官，如 `2026-W18` 劳动节前周四 `04-30` 收、`2026-W40` 国庆前周三 `09-30` 收、`2026-W53` 元旦前周四 `12-31` 收；`4` 周节后非周一开盘；`0` 个周内断续开市周）。
+  3. **跨公历年周实例**：`2022–2026` 实测命中跨年开市周 **`2025-W01`（含 `2024-12-30`、`2024-12-31`、`2025-01-02`、`2025-01-03` 共 4 个开市日）**——分周键必须用 **ISO 周 `(isoyear, isoweek)` 过滤交易日历开市日**（合为 1 根时间标签为 `2025-01-03 15:00+08` 的完整周 K），严禁按公历 `(year, week)` 硬拆成两根残周。
+- **【已闭合】本仓 `market.daily_bars` 停牌与缺行实库分布**（8080 `BEGIN READ ONLY` 实核）：
+  - `source='mairui'` 共 `3,778,546` 行中，`is_suspended = TRUE` 有 **`5,114` 行**（全部 `volume = 0`，且 `is_suspended IS NULL` 为 **`0` 行**），即麦蕊对停牌日**会落入 `is_suspended=True, volume=0` 的占位行**（上市前或源端缺数则为无行）；
+  - `source='tdx_local'` 共 `14,301,900` 行中，停牌日通常**无行**，且存量行全部 **`is_suspended IS NULL`**（另有 `2` 行 `volume = 0`）。
+  - **工程硬约束**：未来实现周 K 聚合时，必须同时要求 `source='mairui'`（同活跃证）、**`is_suspended IS FALSE` 且 `volume > 0, close > 0`** 来剔除停牌日，绝不能仅靠「缺行」判断停牌。
+- **【待产品确认】qfq 周 K 量额展示口径**：价格必按逐日 qfq 后聚合，成交量/成交额维持本文「原始量额求和（保证 `amount` 元单位物理可加）」建议，待周 K 读口立项时确认。
 
 ---
 
@@ -358,19 +379,19 @@
 4. 关闭保留分支、批准失效、reopen 重新计时；不允许用状态转换逃避账龄。
 5. 这套是建议口径，需组长/编排者批准后写进 BOARD/规矩；未批准前不据此自动关任何人的 PR。
 
-### 5.4 未验证
+### 5.4 未验证项实证补课回填（2026-12-11 `EXTERN-STUDY-LAST5-1211`，基线 `@df40400a`）
 
-- 本组实际评审吞吐能否支撑「ready 2 个工作日」；若不能，需调整而不是让规则空转。
-- GitHub 仓库是否启用 actions/stale、是否有权限加标签；本文只核 action 能力与 Kubernetes 政策。
-- 「关闭后 7 天内可复用原 review」的合规性；若红线要求每次重审，则取消该放宽。
-- 长期 draft 中「等待外部依赖」的判定标准；需组长按单裁。
+- **【已闭合】本仓 GitHub Actions 工作流与标签权限实况**：实查 `.github/workflows/` 仅含 `ci.yml` 与 `secret-scan.yml`，**未配置 `actions/stale`**；且两个工作流顶层均为最小只读权限 **`permissions: contents: read`**（`ci.yml:16-17`、`secret-scan.yml:25-26`，无 `pull-requests: write`／`issues: write`），默认 `GITHUB_TOKEN` 无权自动打标签或关闭 PR。与 §5.3「不由 bot 自动关单、由组长依托 `BOARD.md` 巡检人工执行」完全一致。
+- **【已闭合】「关闭后复用原 review」与现役 `deploy/mergeq/merge-approved.sh` 机械门禁校准（收紧 §5.2 第 3 条）**：实查团队合入门禁脚本 `deploy/mergeq/merge-approved.sh` 精确锚点：① PR 范围与当前 `headRefOid` 解析（`:24-36`）及换基事件读取（`:39-54`）；② 核验当前头 `ci.yml`／`secret-scan.yml` 工作流全绿并计算最早到达与两工作流最终更新的最大时间戳 `$arrival`（`:56-113`）；③ 校验白名单审批人在 **`time > $arrival`** 发出无条件且显式匹配 **`可合入 @<7-40位当前head_sha>`** 的评论，且其后无 `不可合入`/`退回`/`撤销`（`:157-187`）；④ 执行 `check_jobs` 与合入前二次状态复核（`:189-203`）。据此校准 §5.2 第 3 条：**凡换基、追加提交或开新分支重建 PR（`AGENTS.md` 禁 force push），`head_sha` 或换基/工作流时间戳必变，原批准机械失效、必须重新走非作者评审**；即便同 SHA `reopen`，组长亦须重新核验与当前 `main` 合并无语义冲突及同头 CI 全绿，不设免检通道。
+- **【已闭合】本组合并吞吐可复算实证**：执行 `git log --merges --since='2026-12-09 00:00 -07:00' --until='2026-12-11 06:30 -07:00' origin/main` 实测，该 54.5 小时窗口内 `origin/main` 已完成 **`44` 个 PR 合并提交（merge commit）**，表明团队常态化评审与合入流转密度远高于 §5.2「Ready PR 2 个工作日」的期限下限（不在此由合并计数外推逐单评审耗时均值或单次 CI 墙钟分布）。
+- **【保留组长裁定】长期 `draft`「等待外部依赖」豁免口径**：如前置 PR 串行依赖（例：`S2-C3` 等 `#946`、`#946` 等 `#947`）或待人类红线批准，由组长在 `BOARD.md` 显式登记前置单号、owner 与复核时点即可豁免陈旧关闭。
 
 ---
 
-## 未找到与未验证汇总
+## 未找到与未验证汇总（2026-12-11 补课收口版）
 
 - **原题已找到**：`origin/orch/tmux-direction@7ed39160:63-69`，5 题原文齐全；#930 的「原题找不到」结论作废。本文按原题顺序重排。
-- **勘误**：①Qlib Data Layer `latest` 文档改为固定代码行（`collector.py:455-473`）；②Backtrader 实际文件是 `resamplerfilter.py`，且周 K 不使用 `rightedge` 生成周末时间戳；③Q3/Q4 顺序已按原题恢复。
-- **未找到**：麦蕊官方公开页没有「失败调用是否扣次/计费」的明确条款；按不确定处理。
-- **未验证**：麦蕊失败计费；Qlib 轮次/间隔对本项目 G1 的可接受值；本地因子生产责任人/时点；S2 零事件证据；qfq 读口真实缺口率；vn.py 两阶段与本项目 status 的最终映射；模拟账户/成交/费用/停牌载体；Backtrader 自定义日历的周界；本组 PR 治理吞吐。
-- 本文只做调研与口径建议，不改代码、不改运行树、不调麦蕊；取舍以 ROOT-1209 方案和组长/编排者裁定为准。
+- **勘误**：①Qlib Data Layer `latest` 文档改为固定代码行（`collector.py:455-473`）；②Backtrader 实际文件是 `resamplerfilter.py`（及 `tradingcal.py`），且周 K 不使用 `rightedge` 生成周末时间戳；③Q3/Q4 顺序已按原题恢复。
+- **外部商业非公开条款（已转化为保守工程边界）**：麦蕊官方公开页未公布失败请求（429/103/503/101 及网络无应答）是否扣次；本项目一律按「可能已计费」固化防御——A 类网络未决 `0` 自动重发（仅 `#921` 人工逐码审批），`R1` 工程契约 v2 将 B1 已结算空返连同首采硬锁为每码每日 `<= 3` 次（`PR #947` 实现在途）。
+- **本轮已核清与实证项（`EXTERN-STUDY-LAST5-1211`）**：① G1 `R1` 契约 v2 四时窗／`MAX_CODE_DAY_CALLS=3`／单页 `isolated_network` 设计（`PR #947` 实现与门禁验收在途）及 `3` 个指定 B1 空返样本码日晚间受控补采各 `HTTP 200` 新增 `1` 行的样本实证；② 复权因子双轨状态分层（`S1` WSL 守护与 `S2-C1 #944` 零事件双证内核［产出 `kind='adjust_factor', source='derived'`］已合入 `main`；`S2-C2 #946` `17:21–17:28:30` 批量生产与 `S2-C3` 10 个 C2 证明类拒因归入 `adjust_proof_missing` 返修在途）及三样本采证实数（`17 / 1,926 / 3`）；③ 管理端 `AdminStrategyGatesPage.tsx` 前端入口、vn.py 两阶段映射及 `state.py:40,145-151` 常规 `confirm/resume` 拒绝 `simulating`（`runtime.py:6-8` `simulating + admin` 仅对已处于 `active` 的实例成立）；④ Backtrader `tradingcal.py:78-85` `last_weekday` 源码差异、本仓 `2022–2026` 共 `6` 个真实整周零开市 ISO 周／跨年周 `2025-W01`／周末零开市探针结论与 `market.daily_bars` 麦蕊 `is_suspended=True` vs `tdx_local` `NULL`/缺行分布；⑤ 本仓无 `actions/stale`（工作流只读权限）、`deploy/mergeq/merge-approved.sh`（`:24-36, :56-113, :157-203`）绑头 SHA 门禁及 54.5 小时 `origin/main` `44` 个 merge commit 可复算吞吐记录。
+- **仅剩待未来立项／产品拍板项（非调研盲区）**：① `/api/v1/securities/{code}/bars?adjust=qfq` 与 `freq=w` 读口立项接线（及周 K 量额展示口径确认、与 Qlib `ffill` 离线横评）；② `S2-T` `JNFH_VERIFIED_FLOOR_DATE` 全量覆盖依据确认后开启定时；③ `R3-4` `simulating → published`（`G2/G6`）证据链与独立 PaperAccount 模拟账本表立项。

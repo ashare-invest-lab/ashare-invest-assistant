@@ -993,8 +993,12 @@ def test_owned_snapshot_binds_published_candidates_and_batch(
         assert len(rows[orig]["items"]) == 6
         assert rows[orig].known_events["licence_id"] == str(LICENCE)
         assert rows[changed].known_events["batch_receipt_id"] == str(batch)
-        assert owned.adjustment_context(rows[orig], OWNER, D2) == (frozenset(), cutoff)
-        assert owned.adjustment_context(rows[changed], OWNER, D2) == (frozenset({version}), cutoff)
+        assert owned.adjustment_context(rows[orig], OWNER, D2) == owned.AdjustmentContext(
+            LICENCE, cutoff, frozenset(), batch,
+        )
+        assert owned.adjustment_context(rows[changed], OWNER, D2) == owned.AdjustmentContext(
+            LICENCE, cutoff, frozenset({version}), batch,
+        )
 
 
 def _inline_mairui() -> af.Payload:

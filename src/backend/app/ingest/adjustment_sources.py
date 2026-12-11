@@ -7,9 +7,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from uuid import UUID
 
-from sqlalchemy import Engine
+from redis import RedisError
+from sqlalchemy import Connection, Engine
+from sqlalchemy.exc import SQLAlchemyError
 
-from app.ingest import daily_bars, daily_lists, egress
+from app.common.errors import AppError
+from app.config import ConfigError
+from app.ingest import daily_bars, daily_lists, egress, egress_limiter
 from app.ingest.adjusted_jnfh_package import JNFH
 from app.ingest.core import IngestCore
 from app.ingest.daily_bars_consumer import _halted
@@ -33,10 +37,18 @@ def check_stop() -> None:
         raise egress.EgressDenied("halt_present")
 
 
+def require_wire_licence(conn: Connection, owner: UUID, licence: UUID, now: dt.datetime) -> None:
+    if active_licence_id(conn, owner, now) == licence:
+        return
+    if active_licence_id(conn, owner, now, include_paused=True) == licence:
+        raise egress.EgressDenied("shared_pause")
+    raise egress.EgressDenied("licence_unavailable")
+
+
 @dataclass(frozen=True)
 class MairuiAdjustmentSource:
     engine: Engine
-    core: IngestCore
+    core: IngestCore | None
     owner: UUID
     licence: UUID
     clock: Callable[[], dt.datetime]
@@ -44,6 +56,7 @@ class MairuiAdjustmentSource:
     begin_attempt: Callable[[], None]
     receive: Callable[[bytes], None]
     deadline: dt.datetime
+    priority: Priority = Priority.P2
 
     def jnfh(self, code: str) -> egress.EgressResult:
         self._check_code(code)
@@ -63,15 +76,25 @@ class MairuiAdjustmentSource:
     def _get(self, path: str, query: str = "") -> egress.EgressResult:
         def preflight() -> None:
             check_stop()
+            if self.core is None:
+                raise egress.EgressDenied("core_unavailable")
+            if self.priority == Priority.P1 and self.core.scheduler.has_pending_before(Priority.P1):
+                raise egress.EgressDenied("higher_priority_pending")
+            self.authorize()
             with self.engine.connect() as conn:
                 if _halted(conn, is_routine=True) or _halted(conn, is_routine=False):
                     raise egress.EgressDenied("halt_present")
-                if active_licence_id(conn, self.owner, self.clock()) != self.licence:
-                    raise egress.EgressDenied("licence_unavailable")
-            self.authorize()
+                require_wire_licence(conn, self.owner, self.licence, self.clock())
 
         def allowed() -> bool:
             preflight()
+            # The limiter charge is already durable here. An intervening pause refunds it.
+            try:
+                if wait := egress_limiter.pause(self.engine):
+                    raise egress.EgressDenied("shared_pause", until=wait.until)
+                egress.check_operator_pause()
+            except (SQLAlchemyError, RedisError, ConfigError, AppError):
+                raise egress.EgressDenied("shared_limiter_unavailable") from None
             return True
 
         preflight()
@@ -86,7 +109,7 @@ class MairuiAdjustmentSource:
             if not secret:
                 raise egress.EgressDenied("licence_unavailable")
             self.begin_attempt()
-            # P2 applies the existing global and history limits, priority and operator pause.
+            # CLI and prefetch default to P2. Both priorities use the shared and licence limits.
             return egress.mairui_get(
                 engine=self.engine,
                 core=self.core,
@@ -96,7 +119,7 @@ class MairuiAdjustmentSource:
                 path=path,
                 secret=secret,
                 query=query,
-                priority=Priority.P2,
+                priority=self.priority,
                 clock=self.clock,
                 stop=daily_lists.STOP,
                 halt=daily_bars.HALT,
