@@ -1292,3 +1292,8 @@ ai.3 不换 mcode，改为 Antigravity 的 Gemini 4 Carbon high：`agy --dangero
 2. CI-V2-B（高档）：CD03 先迁移一次做模板库，每条用例克隆独立库，隔离不变。验收：418 条全绿，CD03 片耗时实测对比。Codex L3。
 3. 低优先：对已确认可并行的测试试 xdist 2 worker；分片用实测耗时重算。收益 0–2 分钟，有空席再做。
 4. 不做：付费大 runner、Mergify（须用户批准，收益低）；按改动选测只许影子对照，不替代必需检查。
+
+## 纪律入口（2026-12-11，t2530u）
+- 长期纪律以 docs/tmux/DISCIPLINE.md 为准。
+- 换组长交接必须包含读 docs/tmux/DISCIPLINE.md，并在 BOARD 回一行「DISCIPLINE@<SHA> 已读｜ai.N」。
+- 合入前检查脚本（A5）做完、验收通过后，由编排者设成 GitHub 必需检查。

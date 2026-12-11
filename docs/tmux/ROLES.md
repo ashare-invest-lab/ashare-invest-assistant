@@ -1,5 +1,5 @@
 # tmux 组席位与职能 v2.2（2026-12-10 22:25 MST 编排者核定生效，取代 v1；v1 存 ROLES-v1-archive-1210.md）
-开工或上下文压缩后，先读本文件里自己那一段，再读 docs/tmux/DIRECTION.md 最近 3 节，接单前对照错题摘要 cli-queue/done/MISTAKES-DIGEST-1210/digest.md（36 条五类；rules/MISTAKES.md 不存在）。
+开工、上下文压缩后或换人接任时，先读 docs/tmux/DISCIPLINE.md，再读本文件里自己那一段，再读 docs/tmux/DIRECTION.md 最近 3 节，接单前对照错题摘要 cli-queue/done/MISTAKES-DIGEST-1210/digest.md（36 条五类；rules/MISTAKES.md 不存在）。
 分工原则：八席（ai.0–ai.7）；按今天实际交付表现分活；实现人不自验；只 ai.0 动 8080 运行树；红线与合入门禁见下文「红线与合入门禁」，逐条执行。同一交付物退回 2 次，组长先判原因（单子不清就改单，漏查就记错题，确属能力不够才换人）。
 依据：BOARD 2026-12-09 晚至 12-10 21:05 各席派单→DONE 时间、退回／需改次数、有效发现与流程失误；逐条行号见 xcheck.md 第一节。注意：ai.3 席今天先后是 opencode/DeepSeek（日间）与 mcode（20:38 起），前任组长 ai.5 在 20:26 前是 mcode——模型实绩按模型归，不按窗格归。
 
@@ -51,7 +51,7 @@
   - 组长（ai.5）：`agy --dangerously-skip-permissions --model claude-opus-5-5-high`
   - opencode（ai.6）：`opencode`，确认底栏是 DeepSeek V4.1 Flash；退出用 Ctrl-C
   - Gemini（ai.7）：`agy --dangerously-skip-permissions --model gemini-4-carbon-high`，启动后先按 Esc
-  - 新会话第一句发：「读 git show origin/orch/tmux-direction:docs/tmux/ROLES.md 你这一席，再读同分支 DIRECTION.md 最近 3 节和 cli-queue/handoff/ 里你的交接，然后向当值组长回执已就位（正常 ai:0.5；ai.7 代任期间 ai:0.7）。」
+  - 新会话第一句发：「先读 docs/tmux/DISCIPLINE.md，再读 git show origin/orch/tmux-direction:docs/tmux/ROLES.md 你这一席，再读同分支 DIRECTION.md 最近 3 节和 cli-queue/handoff/ 里你的交接，然后向当值组长回执已就位（正常 ai:0.5；ai.7 代任期间 ai:0.7）。」
 
 ## 回执
 - 组员完工：`tmux-bridge send` 直报 ai:0.5 并核送达（ai.7 临时接任期间改发 ai:0.7，以 ai.7 广播为准）。
