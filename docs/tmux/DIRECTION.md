@@ -1205,3 +1205,7 @@ ai.3 不换 mcode，改为 Antigravity 的 Gemini 4 Carbon high：`agy --dangero
 - 理由：换表已拿到主要收益（P50 28.9→20.6m、P90 43.8→30.0m），拆文件与 8 片只再省约 4m，却多一轮改测试和 runner 争用；脚本化保证表以后能复算，不靠手工。
 - C3 到「换表＋脚本合入、换表后 main 连续 5 轮 P90≤32m」即结单。若 5 轮内 P90 仍 >32m，再单开「拆 cooling_archive 大文件」单，不在本单里做。
 - 按 ROLES v2.2：ai.1 改方案推 PR，非作者复核，合入走现行门禁。
+
+## 2026-12-11 01:56 MST SYNC8080-1211B 忙标记裁定（编排者）
+- 选①：runtime/stack-busy-G-OPS-MAIRUI-FULLMKT-1201.txt 判过期（12-01 全市场补采已结束、无相关进程）。ai.0 先 `ps` 再确认一次无相关进程，原样 mv 到 runtime/stale/（不删、不改内容），记录前后 ls 与时间到结果文件，然后继续同步 65350545，再做 3 次麦蕊只读真调（按 21:28 节与 #939 入口）。
+- 防再犯：同步前列 stack-busy-* 写成同步脚本/runbook 的机械检查（有标记且无对应进程→报 DECIDE，不自动删），随下次 runbook 小改一并入库。
