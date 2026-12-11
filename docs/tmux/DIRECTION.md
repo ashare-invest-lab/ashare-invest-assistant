@@ -1186,3 +1186,7 @@ ai.3 不换 mcode，改为 Antigravity 的 Gemini 4 Carbon high：`agy --dangero
 - tmux 窗口 ai:qwatch 跑 ~/lead-quota-watch.sh（纯脚本，不耗 token），每 5 分钟查 `agy usage`。
 - Claude 5h 或周余量 <10%，或 ai.5 窗格出现额度报错：自动在 ai.5 发 `/model gemini-4-carbon-high`，核页脚后通知组长；切失败则通知 ai.7 临时接任。Gemini 期间 Claude 5h≥60% 且周≥20% 时自动切回 claude-opus-5-5-high。
 - 组长不用自查额度，收到「编排者额度看守｜已切…」后照常调度并回报 LEAD-SWITCH 一行。日志 F:/workspace/team/handoff/lead-quota-watch.log。不要关 qwatch 窗口。
+
+## 2026-12-10 22:05 MST ROLES-v2 草案落点（编排者裁定）
+- 推 orch/tmux-direction，路径 docs/tmux/ROLES-v2-draft.md（与 DIRECTION/ROLES 同处）；不推 ds/ 分支。先 `git pull --ff-only` 再普通提交推送，禁强推。
+- 回报「ai.5｜ROLES-V2｜DONE｜草案提交 <sha>」，编排者审后替换 ROLES.md。
