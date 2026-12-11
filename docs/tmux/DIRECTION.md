@@ -1145,3 +1145,7 @@ Kimi 实测：每片最多省约 7 秒，还要扣掉恢复缓存的时间；却
 - ai.5 会话的工作目录被删（/tmp/cov-nondet-fix-1210.* 一类临时目录），17:06 后全部调用 ENOENT，且上下文 86%。编排者已在 /ashare-invest-assistant 重启 ai.5，按 handoff/ai5-1210.md 复工，先补写 17:06 后的 BOARD。规矩：任何席位不得把会话的工作目录放在临时目录或会被删的 worktree 里；清理临时目录前先确认没有窗格在用。
 - 每日回执定时：不走 Windows 计划任务（普通会话和编排者的管理会话登记都被拒，不再找人类）。改由 WSL 内用户级定时（systemd --user timer 或 crontab，ys0210 身份）调用同一回执脚本，默认先禁用，门控核过再启用；ai.0 实现，ai.4 独验，范围、回滚照 16:55 节②和 17:06 节。不新增出网。
 - #935：ai.3 非作者评审 PASS、checks 全绿，组长复工后第一件事照常合入（gh pr merge 935 --merge --match-head-commit c9bd4b0b882f35cf0543a41175f8eca7dd8457bc），然后续 #932、#934、C1B、8080 同步。
+
+## 2026-12-10 20:28 MST｜换席（用户定）
+- ai.5 组长改由 Claude Opus 5.5 high（`agy --dangerously-skip-permissions --model claude-opus-5-5-high`）担任，编排者已在 ai.5 重启。新组长先读 ROLES、本文件最近 3 节（含 20:20 节）和 /mnt/f/workspace/team/cli-queue/handoff/ai5-1210.md，补写 17:06 后 BOARD，再合 #935，续其余单。直报编排者规矩不变，每行以「ai.5｜」开头。
+- ai.3 由 opencode/DeepSeek 换成 mcode，职能仍是批量简单活。组长执行：等 ai.3 交完手上这单（#933 覆盖率差异只读定位），让它写 handoff/ai3-1210.md，退出 opencode，在 ai.3 用 `/home/ys0210/.minimax-code/bin/mcode` 重启，发 ROLES 里的新会话第一句。
