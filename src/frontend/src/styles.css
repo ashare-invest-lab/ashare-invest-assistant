@@ -185,8 +185,11 @@ ul.plain { margin: 4px 0 0; padding-left: 18px; }
 .report-stock-notes h3 { margin: 0 0 4px; font-size: 13px; }
 .report-stock-notes .tw { overflow-wrap: anywhere; }
 .report-gap-breakdown, .report-gap-details { font-size: 13px; line-height: 1.6; }
+.report-gap-breakdown > div + div { margin-top: 2px; }
 .report-gap-details summary { cursor: pointer; margin-top: 6px; padding: 4px 0; }
 .report-gap-details h3 { font-size: 14px; margin: 12px 0 6px; border-top: 1px solid var(--line); padding-top: 8px; }
+.report-gap-planned { margin-top: 12px; padding-top: 8px; border-top: 1px dashed var(--line); }
+.report-gap-planned > summary { color: var(--muted); }
 .report-gap-list { display: grid; margin: 0; padding: 0; list-style: none; gap: 12px 20px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); }
 .report-gap-list li { min-width: 0; overflow-wrap: anywhere; }
 .report-gap-list p { margin: 4px 0 0; }
