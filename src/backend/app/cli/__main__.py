@@ -18,6 +18,7 @@ from app.cli.daily_g2_declare import main as daily_g2_declare_main
 from app.cli.delete_user_data import main as delete_user_data_main
 from app.cli.fund_flow_raw import main as fund_flow_raw_main
 from app.cli.income_statement_raw import main as income_statement_raw_main
+from app.cli.index_bars_backfill import main as index_bars_backfill_main
 from app.cli.mairui_close_compare import main as mairui_close_compare_main
 from app.cli.mairui_licence_bind import main as mairui_licence_bind_main
 from app.cli.master_bootstrap import main as master_bootstrap_main
@@ -35,6 +36,7 @@ COMMANDS: dict[str, Callable[[list[str]], int]] = {
     "daily-bars-bj": daily_bars_bj_main,
     "fund-flow-raw": fund_flow_raw_main,
     "income-statement-raw": income_statement_raw_main,
+    "index-bars-backfill": index_bars_backfill_main,
     "daily-bars-multiday": daily_bars_multiday_main,
     "minute-bars-backfill": minute_bars_backfill_main,
     "daily-bars-recover": daily_bars_recover_main,
@@ -60,6 +62,8 @@ def main(argv: list[str] | None = None) -> int:
             "[--from-licence UUID] [--rollback] [--apply]\n"
             "      python -m app.cli fund-flow-raw {capture,read} --code CODE [--output FILE]\n"
             "      python -m app.cli income-statement-raw capture --code CODE\n"
+            "      python -m app.cli index-bars-backfill --start YYYY-MM-DD --end YYYY-MM-DD "
+            "[--max-calls N] [--apply]\n"
             "      python -m app.cli daily-bars-backfill --years 3 "
             "[--trade-date YYYY-MM-DD] [--apply]\n"
             "      python -m app.cli minute-bars-backfill --code <######.SH|######.SZ> "

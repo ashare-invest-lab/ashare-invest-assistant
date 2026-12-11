@@ -852,7 +852,7 @@ def test_index_before_report_after_real_personal_close(close_slot, monkeypatch):
         status = c.scalar(select(outbox.c.status).where(outbox.c.batch_kind == "daily"))
     assert status == "done" and len(w.calls) == 1
     assert jobs.REPORT in {task for task, _, _ in jobs.slot_jobs(w.settings, w.stamp.replace(minute=30))}
-    w.stamp = w.stamp.replace(minute=20)
+    w.stamp = w.stamp.replace(minute=17)
     assert w.price(w.stamp) is None
     w.issue_index()
     original_reserve = egress.pacing.reserve
@@ -900,7 +900,7 @@ def test_index_close_requires_positive_personal_settlement_and_spare_priority(cl
     core = runtime.get_ingest_core()
     if mode in {"p0", "p1"}:
         core.scheduler.submit(licence, Priority[mode.upper()], Call(endpoint="fixture"))
-    w.stamp = w.stamp.replace(minute=20)
+    w.stamp = w.stamp.replace(minute=17)
     w.issue_index(owner, licence)
     w.heartbeat()
     assert w.index_hits == []
@@ -940,7 +940,7 @@ def test_index_close_rechecks_at_wire_without_charging_a_refused_request(
 
     w = close_slot
     close_routine(w)
-    w.stamp = w.stamp.replace(minute=29, second=59)
+    w.stamp = w.stamp.replace(minute=29, second=34)
     p = w.issue_index()
     mark = egress.pacing.mark_wire
 
@@ -985,7 +985,7 @@ def test_index_yields_to_another_licence_committed_after_quota_charge(close_slot
     monkeypatch.setattr(fetcher, "read_daily_bars_grant", lambda *, now, user_id: (
         other_grant if user_id == other else read_grant(now=now, user_id=user_id)
     ))
-    w.stamp = w.stamp.replace(minute=20)
+    w.stamp = w.stamp.replace(minute=17)
     w.issue_index()
     mark = egress.pacing.mark_wire
     log, limits = ingest_request_log.c, egress.pacing.limits.c
@@ -1061,12 +1061,1043 @@ def test_late_index_observation_keeps_the_original_frozen_report(close_slot):
 def test_index_sent_before_cutoff_can_first_be_seen_after_cutoff(close_slot):
     w = close_slot
     close_routine(w)
-    w.stamp = w.stamp.replace(minute=29, second=59)
+    w.stamp = w.stamp.replace(minute=29, second=34)
     w.issue_index()
-    w.before_index_reply = lambda: setattr(w, "stamp", w.stamp + dt.timedelta(seconds=2))
+    w.before_index_reply = lambda: setattr(w, "stamp", w.stamp + dt.timedelta(seconds=27))
     w.heartbeat()
-    assert len(w.index_hits) == 2 and w.index_hits[-1][1].time() == dt.time(17, 29, 59)
+    assert len(w.index_hits) == 2 and w.index_hits[-1][1].time() == dt.time(17, 29, 34)
     cutoff = w.stamp.replace(second=0)
     assert w.price(cutoff) is None and w.price(w.stamp) == "12"
     with w.engine.connect() as c:
         assert c.scalar(select(index_daily_bar_versions.c.seen_at)) == w.stamp
+
+
+def _build_ephemeral_tls_contexts(tmp_path):
+    """Generate an ephemeral self-signed EC cert in tmp_path (zero repo cert/key material)."""
+    import ssl
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, egress.HOST)])
+    now_utc = dt.datetime.now(dt.UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now_utc - dt.timedelta(minutes=5))
+        .not_valid_after(now_utc + dt.timedelta(hours=1))
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName(egress.HOST)]), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    cert_file = tmp_path / "ephemeral_test_cert.pem"
+    key_file = tmp_path / "ephemeral_test_key.pem"
+    cert_file.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_file.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
+    client_ctx = ssl.create_default_context(cafile=str(cert_file))
+    return client_ctx, server_ctx
+
+
+def _patch_https_socketpair(monkeypatch, server_factory, *, tls_dir=None):
+    """Route egress._https_get through a real local OS socketpair (plain or real TLS)."""
+    import _socket
+    import socket
+    import threading
+
+    client_socks = []
+    threads = []
+    pending_mairui = [0]
+    orig_getaddrinfo = socket.getaddrinfo
+    orig_socket = socket.socket
+    client_ctx, server_ctx = (
+        _build_ephemeral_tls_contexts(tls_dir) if tls_dir is not None else (None, None)
+    )
+
+    class _PairSocket(orig_socket):
+        def connect(self, _addr):
+            return None
+
+    class _SslCtxStub:
+        def wrap_socket(self, raw_sock, server_hostname=None):
+            assert server_hostname == egress.HOST
+            return raw_sock
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if host != egress.HOST:
+            return orig_getaddrinfo(host, port, *args, **kwargs)
+        pending_mairui[0] += 1
+        return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 443))]
+
+    def fake_socket(*args, **kwargs):
+        if pending_mairui[0] <= 0:
+            return orig_socket(*args, **kwargs)
+        pending_mairui[0] -= 1
+        a, b = _socket.socketpair()
+        client_sock = _PairSocket(a.family, a.type, a.proto, fileno=a.detach())
+        server_sock = orig_socket(b.family, b.type, b.proto, fileno=b.detach())
+        client_socks.append(client_sock)
+        handler = server_factory()
+
+        def run():
+            peer = server_sock
+            try:
+                if server_ctx is not None:
+                    server_sock.settimeout(2.0)
+                    peer = server_ctx.wrap_socket(server_sock, server_side=True)
+                handler(peer)
+            except OSError:
+                return
+            finally:
+                try:
+                    peer.close()
+                finally:
+                    server_sock.close()
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        threads.append(thread)
+        return client_sock
+
+    monkeypatch.setattr(egress.socket, "getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setattr(egress.socket, "socket", fake_socket)
+    monkeypatch.setattr(
+        egress.ssl,
+        "create_default_context",
+        (lambda: client_ctx) if client_ctx is not None else (lambda: _SslCtxStub()),
+    )
+    return client_socks, threads
+
+
+def _read_http_request(server_sock):
+    server_sock.settimeout(2.0)
+    buf = bytearray()
+    while b"\r\n\r\n" not in buf:
+        chunk = server_sock.recv(1024)
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def test_deadline_socket_socketpair_complete_http200_json_and_rawio_contract(monkeypatch):
+    import io
+    import socket
+    import time
+
+    # Direct _DeadlineSocket / _DeadlineRawIO contract checks (readable, makefile mode, recv/sendall).
+    c_sock, s_sock = socket.socketpair()
+    try:
+        wrapped = egress._DeadlineSocket(c_sock, lambda: 1.0)
+        reader = wrapped.makefile("rb")
+        assert isinstance(reader, io.BufferedReader)
+        assert isinstance(reader.raw, egress._DeadlineRawIO)
+        assert reader.raw.readable() is True
+        reader_b = wrapped.makefile("rb", buffering=128)
+        assert reader_b.raw.readable() is True
+        for bad_mode in ("r", "wb", "r+b"):
+            with pytest.raises(ValueError, match="unsupported_deadline_makefile_mode"):
+                wrapped.makefile(bad_mode)
+        with pytest.raises(ValueError, match="buffer size"):
+            wrapped.makefile("rb", buffering=0)
+        assert wrapped._io_refs == 2
+        # Ref-counting: closing wrapped while streams remain open keeps underlying fd alive.
+        wrapped.close()
+        assert c_sock.fileno() != -1
+        reader.close()
+        reader.close()  # idempotent
+        assert c_sock.fileno() != -1
+        wrapped.sendall(b"ping")
+        assert s_sock.recv(4) == b"ping"
+        s_sock.sendall(b"pong")
+        assert wrapped.recv(4) == b"pong"
+        s_sock.sendall(b"abcd")
+        buf = bytearray(4)
+        assert wrapped.recv_into(buf, 4) == 4 and bytes(buf) == b"abcd"
+        assert wrapped.fileno() == c_sock.fileno()
+        expired = egress._DeadlineSocket(c_sock, lambda: 0.0)
+        with pytest.raises(TimeoutError, match="read_deadline_exceeded"):
+            expired.recv(4)
+        with pytest.raises(TimeoutError, match="read_deadline_exceeded"):
+            expired.sendall(b"x")
+        # Post-syscall deadline check catches expiry occurring during recv/sendall.
+        ticks = iter([1.0, 0.0])
+        post_expired = egress._DeadlineSocket(c_sock, lambda: next(ticks))
+        s_sock.sendall(b"z")
+        with pytest.raises(TimeoutError, match="read_deadline_exceeded"):
+            post_expired.recv(1)
+        reader_b.close()
+        assert c_sock.fileno() == -1
+    finally:
+        s_sock.close()
+        c_sock.close()
+
+    # Positive end-to-end _https_get over real local socketpair with read_remaining > 0.
+    payload_bytes = b'[{"t":"2026-12-04","c":12.5}]'
+    http_reply = (
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+        + f"Content-Length: {len(payload_bytes)}\r\n\r\n".encode("ascii")
+        + payload_bytes
+    )
+    received_requests = []
+
+    def ok_server(server_sock):
+        req = _read_http_request(server_sock)
+        if not req:
+            return
+        received_requests.append(req)
+        server_sock.sendall(http_reply)
+
+    socks, threads = _patch_https_socketpair(monkeypatch, lambda: ok_server)
+    deadline = time.monotonic() + 3.0
+    status, body = egress._https_get(
+        "/hsindex/list/", "fictional", decimal=True,
+        read_remaining=lambda: deadline - time.monotonic(),
+    )
+    for t in threads:
+        t.join(timeout=2.0)
+    assert status == 200
+    assert body == [{"t": "2026-12-04", "c": Decimal("12.5")}]
+    assert received_requests and b"GET /hsindex/list/fictional" in received_requests[0]
+    assert socks[0].fileno() == -1
+
+    # Expired read_remaining before connect returns (0, None) and closes raw cleanly.
+    status_pre, body_pre = egress._https_get(
+        "/hsindex/list/", "fictional", read_remaining=lambda: 0.0,
+    )
+    for t in threads:
+        t.join(timeout=2.0)
+    assert (status_pre, body_pre) == (0, None)
+    assert socks[-1].fileno() == -1
+
+
+@pytest.mark.parametrize("use_tls", [False, True], ids=["plain", "tls"])
+def test_deadline_socket_connection_close_split_packets_plain_and_real_tls(
+    monkeypatch, tmp_path, use_tls,
+):
+    # 会让它失败的错误实现：_DeadlineSocket.close() 不计 _io_refs 直接关闭底层 tls/socket，
+    # 致使 HTTPConnection.getresponse() 在 Connection: close 响应头后提前断开，延迟到达的正文立即报 IncompleteResponseError。
+    import time
+
+    payload_bytes = b'[{"t":"2026-12-04","c":12.5}]'
+    headers = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Type: application/json\r\n"
+        b"Connection: close\r\n"
+        + f"Content-Length: {len(payload_bytes)}\r\n\r\n".encode("ascii")
+    )
+
+    def split_close_server(server_sock):
+        req = _read_http_request(server_sock)
+        if not req:
+            return
+        server_sock.sendall(headers)
+        time.sleep(0.12)
+        server_sock.sendall(payload_bytes)
+
+    socks, threads = _patch_https_socketpair(
+        monkeypatch, lambda: split_close_server, tls_dir=tmp_path if use_tls else None,
+    )
+    deadline = time.monotonic() + 0.80
+    status, body = egress._https_get(
+        "/hsindex/list/", "fictional", decimal=True,
+        read_remaining=lambda: deadline - time.monotonic(),
+    )
+    for t in threads:
+        t.join(timeout=2.0)
+    assert status == 200
+    assert body == [{"t": "2026-12-04", "c": Decimal("12.5")}]
+    assert socks[0].fileno() == -1
+
+
+@pytest.mark.parametrize("use_tls", [False, True], ids=["plain", "tls"])
+@pytest.mark.parametrize("stage", ["header", "body", "non_200_body"])
+def test_deadline_socket_socketpair_slow_drip_aborts_at_deadline(
+    monkeypatch, tmp_path, use_tls, stage,
+):
+    # 会让它失败的错误实现：只用 settimeout(20) 或让 makefile 退回 tls.makefile，
+    # 每 0.045s 慢滴 1 字节在单次 getresponse()/read() 内永不触发空闲超时，总耗时 >1.5s 才返回 200。
+    import time
+
+    drip_stop = False
+    started = []
+
+    def slow_server(server_sock):
+        _read_http_request(server_sock)
+        try:
+            if stage == "header":
+                raw = (
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    b"Connection: close\r\nContent-Length: 2\r\n\r\n[]"
+                )
+                started.append(time.monotonic())
+                for i in range(len(raw)):
+                    if drip_stop:
+                        return
+                    server_sock.sendall(raw[i : i + 1])
+                    time.sleep(0.045)
+            else:
+                code_line = b"HTTP/1.1 200 OK" if stage == "body" else b"HTTP/1.1 500 Internal Error"
+                body_bytes = b'{"data":"' + b"x" * 40 + b'"}'
+                headers = (
+                    code_line
+                    + b"\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                    + f"Content-Length: {len(body_bytes)}\r\n\r\n".encode("ascii")
+                )
+                server_sock.sendall(headers)
+                started.append(time.monotonic())
+                for i in range(len(body_bytes)):
+                    if drip_stop:
+                        return
+                    server_sock.sendall(body_bytes[i : i + 1])
+                    time.sleep(0.045)
+        except OSError:
+            return
+
+    socks, threads = _patch_https_socketpair(
+        monkeypatch, lambda: slow_server, tls_dir=tmp_path if use_tls else None,
+    )
+    deadline_s = 0.22
+    t0 = time.monotonic()
+
+    def remaining():
+        anchor = started[0] if started else t0
+        return deadline_s - (time.monotonic() - anchor)
+
+    try:
+        if stage == "header":
+            with pytest.raises(egress.WireNetworkError, match="uncertain_network_result"):
+                egress._https_get("/hsindex/list/", "fictional", read_remaining=remaining)
+        elif stage == "body":
+            with pytest.raises(egress.IncompleteResponseError) as exc:
+                egress._https_get("/hsindex/list/", "fictional", read_remaining=remaining)
+            assert exc.value.http_status == 200
+            assert exc.value.evidence_code == "incomplete_response"
+        else:
+            status, body = egress._https_get(
+                "/hsindex/list/", "fictional", read_remaining=remaining
+            )
+            assert (status, body) == (500, None)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.8, f"slow drip exceeded absolute deadline: {elapsed:.3f}s"
+        assert socks[0].fileno() == -1
+    finally:
+        drip_stop = True
+        for t in threads:
+            t.join(timeout=2.0)
+
+
+def test_benchmark_close_runs_all_six_indices_after_partial_personal_close_in_early_gap(
+    close_slot, monkeypatch,
+):
+    from functools import partial
+
+    from app.db.tables.daily_bars import outbox
+    from app.db.tables.realtime import pipeline_runs
+
+    w = close_slot
+    # Restore production six-index CODES (close_slot narrows to single BENCHMARK).
+    monkeypatch.setattr(bench, "CODES", tuple(_SIX_NAMES))
+    history_paths = {index_bars.HISTORY_PATH.format(code=code): code for code in bench.CODES}
+    configured = egress.mairui_get
+    stock_transport = configured.keywords["transport"]
+
+    def six_wire(path, value, query="", *, decimal=False):
+        if path == LIST_PATH:
+            w.index_hits.append((path, w.stamp))
+            return 200, [{"dm": c, "mc": _SIX_NAMES[c], "jys": c[-2:]} for c in bench.CODES]
+        if path in history_paths:
+            w.index_hits.append((path, w.stamp))
+            return 200, [{"t": str(w.day), "dm": history_paths[path], **dict.fromkeys("ohlc", "12")}]
+        return stock_transport(path, value, query, decimal=decimal)
+
+    monkeypatch.setattr(egress, "mairui_get", partial(configured.func, transport=six_wire))
+    # Simulate 17:15 personal batch finishing with empty_response (outbox=done, pipeline_runs=partial).
+    w.empty_response = True
+    close_routine(w)
+    with w.engine.connect() as conn:
+        row = conn.execute(
+            select(outbox.c.status, pipeline_runs.c.status.label("run_status"))
+            .join(pipeline_runs, outbox.c.pipeline_run_id == pipeline_runs.c.id)
+            .where(outbox.c.batch_kind == "daily")
+        ).one()
+    assert row.status == "done" and row.run_status == "partial"
+
+    # While a 17:19 B1 retry outbox row is pending, benchmark_close must stay blocked in the late gap.
+    import uuid
+
+    b1_run_id = uuid.uuid4()
+    b1_code = "999991.SH"
+    with w.engine.begin() as conn:
+        conn.execute(insert(pipeline_runs).values(
+            id=b1_run_id, kind="daily_batch", step="daily_bars.fetch",
+            run_date=w.day, status="running", started_at=w.stamp.replace(minute=19),
+            stats={
+                "codes_filter": [b1_code],
+                "b1_retry": {
+                    "slot": "17:19",
+                    "wire_deadline": dt.datetime.combine(w.day, dt.time(17, 20, 30), bench.BEIJING).isoformat(),
+                },
+            },
+        ))
+        conn.execute(insert(outbox).values(
+            id=uuid.uuid4(), kind=bench.DAILY_BARS_KIND, user_id=w.owner,
+            source_licence_id=w.index_licence, receipt_id=uuid.uuid4(),
+            receipt_digest="0" * 64,
+            trade_date=w.day, window_trading_days=None, batch_kind="daily", batch_seq=1,
+            idempotency_key=f"{w.owner}:{w.day}:None:daily:1:b1_slot=1719:codes={b1_code}",
+            pipeline_run_id=b1_run_id, status="pending",
+            created_at=w.stamp.replace(minute=19),
+        ))
+
+    w.issue_index()
+    w.stamp = w.stamp.replace(minute=28, second=40)
+    bench.tick(w.engine, runtime.get_ingest_core(), clock=lambda: w.stamp)
+    assert w.index_hits == []
+
+    # Once B1 is terminal, benchmark_close collects all 6 indices in the late pre-report gap.
+    with w.engine.begin() as conn:
+        conn.execute(
+            update(outbox).where(outbox.c.pipeline_run_id == b1_run_id).values(
+                status="done", finished_at=w.stamp.replace(minute=20),
+            )
+        )
+    w.heartbeat()
+    assert len(w.index_hits) == 7
+    assert _bar_codes(w.engine) == set(bench.CODES)
+    assert w.price(w.stamp.replace(minute=30, second=0)) == "12"
+
+
+def test_benchmark_close_blocks_outside_early_and_late_gaps_in_protected_window(
+    close_slot,
+):
+    # 会让它失败的错误实现：保留旧的 17:15-17:30 整段放行，在 17:20/17:25/17:29:35 仍发请求撞 B1/S2-C2。
+    w = close_slot
+    close_routine(w)
+    w.issue_index()
+    blocked_times = (
+        (17, 10, 0),
+        (17, 15, 30),
+        (17, 18, 30),
+        (17, 19, 0),
+        (17, 20, 0),
+        (17, 25, 0),
+        (17, 28, 34),
+        (17, 29, 35),
+        (17, 30, 0),
+        (17, 44, 59),
+    )
+    for hhmmss in blocked_times:
+        w.stamp = w.stamp.replace(hour=hhmmss[0], minute=hhmmss[1], second=hhmmss[2])
+        w.heartbeat()
+    # Also verify UTC (Z) timestamps mapping to 17:15:30+08 and 17:20:00+08 stay blocked.
+    for utc_time in (dt.time(9, 15, 30), dt.time(9, 20, 0)):
+        w.stamp = dt.datetime.combine(w.day, utc_time, dt.UTC)
+        w.heartbeat()
+    assert w.index_hits == []
+    with w.engine.connect() as conn:
+        mine = conn.scalar(
+            select(func.count()).select_from(ingest_request_log)
+            .where(ingest_request_log.c.requester == bench.KIND)
+        )
+    assert mine == 0
+
+
+@pytest.mark.parametrize("gap", ["early", "late"])
+@pytest.mark.parametrize("phase", ["dns", "at_wire"])
+def test_benchmark_close_wire_deadline_refuses_and_drops_reservation_in_both_gaps(
+    close_slot, monkeypatch, gap, phase,
+):
+    # 会让它失败的错误实现：benchmark_close 未向 IndexCollector 传 wire_deadline 或未退回预留。
+    import socket
+
+    w = close_slot
+    close_routine(w)
+    w.issue_index()
+    w.stamp = w.stamp.replace(
+        minute=18 if gap == "early" else 29,
+        second=29 if gap == "early" else 34,
+    )
+    deadline_time = dt.time(17, 18, 30) if gap == "early" else dt.time(17, 29, 35)
+    if phase == "dns":
+        live_get = egress.mairui_get.func
+        monkeypatch.setattr(egress, "mairui_get", live_get)
+        orig_getaddrinfo = socket.getaddrinfo
+        orig_socket = socket.socket
+        mairui_dns_hit = [False]
+
+        def slow_dns(host, port, *args, **kwargs):
+            if host != egress.HOST:
+                return orig_getaddrinfo(host, port, *args, **kwargs)
+            mairui_dns_hit[0] = True
+            w.stamp = dt.datetime.combine(w.day, deadline_time, bench.BEIJING)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 0, "", ("127.0.0.1", 443))]
+
+        def guard_socket(*args, **kwargs):
+            if mairui_dns_hit[0]:
+                pytest.fail("must not open socket after wire_deadline")
+            return orig_socket(*args, **kwargs)
+
+        monkeypatch.setattr(egress.socket, "getaddrinfo", slow_dns)
+        monkeypatch.setattr(egress.socket, "socket", guard_socket)
+    else:
+        mark = egress.pacing.mark_wire
+
+        def expire_at_wire(engine, slot):
+            mark(engine, slot)
+            w.stamp = dt.datetime.combine(w.day, deadline_time, bench.BEIJING)
+
+        monkeypatch.setattr(egress.pacing, "mark_wire", expire_at_wire)
+
+    w.heartbeat()
+    if phase == "dns":
+        assert mairui_dns_hit[0] is True
+    assert w.index_hits == []
+    with w.engine.connect() as conn:
+        assert conn.scalar(select(raw_payloads.c.id)) is None
+        statuses = list(conn.scalars(
+            select(ingest_request_log.c.status).where(ingest_request_log.c.requester == bench.KIND)
+        ))
+    assert statuses == ([] if phase == "dns" else ["dropped"])
+
+
+@pytest.mark.parametrize("gap", ["early", "late"])
+@pytest.mark.parametrize("stage", ["header", "body"])
+def test_benchmark_close_slow_drip_past_read_deadline_releases_lease_without_retry(
+    close_slot, monkeypatch, gap, stage,
+):
+    # 会让它失败的错误实现：未传 read_deadline 或 _DeadlineSocket 未在单次高层读内拦截慢滴，
+    # 导致慢滴跨过 17:18:55 / 17:29:55 继续占锁或返回 HTTP 200 / 自动重发。
+    import time
+
+    w = close_slot
+    close_routine(w)
+    w.issue_index()
+    # Pre-seed a verified directory receipt so the wire call hits the real history endpoint.
+    dir_seen = dt.datetime.combine(w.day, dt.time(17, 15, 30), bench.BEIJING)
+    dir_body = [{"dm": BENCHMARK, "jys": "SH", "mc": "沪深300"}]
+    with w.engine.begin() as conn:
+        raw_id = seed_receipt(
+            conn, dir_seen, dir_body, endpoint=LIST_PATH,
+            endpoint_key="index_bars.list", dataset="index_directory",
+            licence_id=w.index_licence,
+        )
+        conn.execute(
+            update(raw_payloads).where(raw_payloads.c.id == raw_id).values(
+                body_hash=index_bars._body_hash(dir_body),
+            )
+        )
+
+    send_at = dt.datetime.combine(
+        w.day, dt.time(17, 18, 29) if gap == "early" else dt.time(17, 29, 34), bench.BEIJING,
+    )
+    read_dl = dt.datetime.combine(
+        w.day, dt.time(17, 18, 55) if gap == "early" else dt.time(17, 29, 55), bench.BEIJING,
+    )
+    drip_anchor = []
+    drip_stop = False
+    server_hits = []
+
+    def slow_server(server_sock):
+        req = _read_http_request(server_sock)
+        server_hits.append(req)
+        try:
+            if stage == "header":
+                raw = (
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    b"Content-Length: 2\r\n\r\n[]"
+                )
+                drip_anchor.append(time.monotonic())
+                for i in range(len(raw)):
+                    if drip_stop:
+                        return
+                    server_sock.sendall(raw[i : i + 1])
+                    time.sleep(0.045)
+            else:
+                body_bytes = b'[{"t":"' + str(w.day).encode() + b'","o":"10","h":"12","l":"10","c":"12"}]'
+                headers = (
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    + f"Content-Length: {len(body_bytes)}\r\n\r\n".encode("ascii")
+                )
+                server_sock.sendall(headers)
+                drip_anchor.append(time.monotonic())
+                for i in range(len(body_bytes)):
+                    if drip_stop:
+                        return
+                    server_sock.sendall(body_bytes[i : i + 1])
+                    time.sleep(0.045)
+        except OSError:
+            return
+
+    def live_clock():
+        if not drip_anchor:
+            return send_at
+        return read_dl - dt.timedelta(seconds=0.22) + dt.timedelta(
+            seconds=time.monotonic() - drip_anchor[0]
+        )
+
+    # Restore real egress.mairui_get (which uses real _https_get + _DeadlineSocket).
+    live_get = egress.mairui_get.func
+    monkeypatch.setattr(egress, "mairui_get", live_get)
+    socks, threads = _patch_https_socketpair(monkeypatch, lambda: slow_server)
+
+    t0 = time.monotonic()
+    try:
+        bench.tick(w.engine, runtime.get_ingest_core(), clock=live_clock)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.0, f"tick hung past read_deadline: {elapsed:.3f}s"
+        assert len(server_hits) == 1
+        assert socks[0].fileno() == -1
+        assert not w.halt.exists()
+
+        # Lease must be released so 17:19:00 B1 / 17:30:00 report acquires single_egress on time.
+        with egress.single_egress(w.engine) as lease:
+            assert lease is not None and lease.held
+
+        with w.engine.connect() as conn:
+            history_raw = conn.execute(
+                select(raw_payloads.c.status).where(
+                    raw_payloads.c.endpoint == index_bars.HISTORY_PATH
+                )
+            ).scalars().all()
+            history_log = conn.execute(
+                select(ingest_request_log.c.status).where(
+                    ingest_request_log.c.requester == bench.KIND,
+                    ingest_request_log.c.endpoint_key == index_bars.ENDPOINT_KEY,
+                )
+            ).scalars().all()
+            bars = conn.scalar(select(func.count()).select_from(index_daily_bar_versions))
+        assert history_raw == ["attempted"]
+        assert history_log == ["queued"]
+        assert bars == 0
+
+        # Zero automatic retry on subsequent ticks (even after 17:45).
+        after_close = dt.datetime.combine(w.day, dt.time(17, 45, 5), bench.BEIJING)
+        bench.tick(w.engine, runtime.get_ingest_core(), clock=lambda: after_close)
+        assert len(server_hits) == 1
+    finally:
+        drip_stop = True
+        for t in threads:
+            t.join(timeout=2.0)
+
+
+def test_index_collector_rejects_naive_deadlines(db, tmp_path):  # noqa: F811
+    # 会让它失败的错误实现：删掉 IndexCollector.__init__ 对 wire_deadline/read_deadline 的 tzinfo 校验。
+    engine, _ = db
+    with engine.begin() as conn:
+        owner, licence = seed_owner(conn)
+    settings = Settings(_env_file=None, app_env="test")
+    core = IngestCore(settings.business.ingest.licences, engine=engine)
+    naive = dt.datetime(2026, 12, 4, 17, 18, 30)
+    with pytest.raises(ValueError, match="index_deadline_must_be_aware"):
+        IndexCollector(
+            engine, core=core, owner=owner, licence_id=licence, secret="synthetic",
+            clock=lambda: dt.datetime.now(dt.UTC), stop=tmp_path / "STOP", halt=tmp_path / "HALT",
+            wire_deadline=naive,
+        )
+    with pytest.raises(ValueError, match="index_deadline_must_be_aware"):
+        IndexCollector(
+            engine, core=core, owner=owner, licence_id=licence, secret="synthetic",
+            clock=lambda: dt.datetime.now(dt.UTC), stop=tmp_path / "STOP", halt=tmp_path / "HALT",
+            read_deadline=naive,
+        )
+
+
+def test_index_bars_backfill_cli_protection_window_and_budget_guards(
+    db, tmp_path, monkeypatch, capsys,  # noqa: F811
+):
+    # 会让它失败的错误实现：放行开市日 17:10-17:45 保护窗，或允许 --max-calls 超过剩余额度，
+    # 或裸调 IndexCollector 跳过 _grant / single_egress / ingest_request_log 扣减。
+    from app.cli import __main__ as cli_main
+    from app.cli import index_bars_backfill as cli_mod
+
+    assert "index-bars-backfill" in cli_main.COMMANDS
+    assert cli_main.main([]) == 2
+    assert "index-bars-backfill" in capsys.readouterr().err
+
+    engine, _ = db
+    closed_day = FIRST + dt.timedelta(days=1)  # Saturday
+    with engine.begin() as conn:
+        owner, licence = seed_owner(conn)
+        other_owner, other_licence = seed_owner(conn)
+        conn.execute(update(user_data_licences).values(tier="diamond"))
+        conn.execute(insert(trading_calendar), [
+            {"date": FIRST, "is_open": True},
+            {"date": closed_day, "is_open": False},
+        ])
+
+    root = tmp_path / "receipts"
+    root.mkdir()
+    monkeypatch.setattr(bench, "ROOT", root)
+    monkeypatch.setattr(daily_lists, "STOP", tmp_path / "STOP")
+    monkeypatch.setattr(daily_lists, "HALT", tmp_path / "HALT")
+    monkeypatch.delenv("MAIRUI_MODE", raising=False)
+    settings = Settings(_env_file=None, app_env="test")
+    monkeypatch.setattr(egress, "get_settings", lambda: settings)
+    cache = Mock()
+    cache.exists.return_value = False
+    monkeypatch.setattr(egress, "_operator_redis", lambda *_: cache)
+    monkeypatch.setattr(runtime, "get_ingest_core", lambda: None)
+
+    opened_credentials = []
+
+    def credential(_engine, lid):
+        opened_credentials.append(lid)
+        return "fictional"
+
+    monkeypatch.setattr(daily_lists, "credential", credential)
+    calls = []
+    send = egress.mairui_get
+    history_paths = {index_bars.HISTORY_PATH.format(code=c): c for c in bench.CODES}
+
+    def wire(path, supplied, query="", *, decimal=False):
+        assert supplied == "fictional" and decimal
+        calls.append((path, query))
+        if path == LIST_PATH:
+            return 200, [{"dm": c, "mc": _SIX_NAMES[c], "jys": c[-2:]} for c in bench.CODES]
+        code = history_paths[path]
+        return 200, [{"t": str(FIRST), "dm": code, **dict.fromkeys("ohlc", "12")}]
+
+    monkeypatch.setattr(
+        egress, "mairui_get",
+        lambda **kw: daily_lists.daily_bars_seam(send, sender=wire, **kw),
+    )
+
+    def write_receipt(u, lid, *, cap=7):
+        p = root / f"{bench.PREFIX}{lid}.json"
+        p.write_text(json.dumps({
+            "kind": bench.KIND, "endpoint": bench.SCOPE,
+            "user_id": str(u), "licence_id": str(lid),
+            "not_before": dt.datetime.combine(FIRST, dt.time(), bench.BEIJING).isoformat(),
+            "expires_at": dt.datetime.combine(
+                FIRST + dt.timedelta(days=5), dt.time(), bench.BEIJING
+            ).isoformat(),
+            "quota_basis": "rate_only", "quota_reference": "fixture",
+            "max_calls_per_licence_day": cap,
+        }))
+        _forge_root_readonly(monkeypatch, p)
+        return p
+
+    def run_cli(argv, at, *, eng=engine):
+        rc = cli_mod.main(argv, engine=eng, settings=settings, clock=lambda: at)
+        return rc, capsys.readouterr().out.strip()
+
+    # 1. Missing grant or cap != 7 rejected with 0 calls.
+    evening = dt.datetime.combine(FIRST, dt.time(19), bench.BEIJING)
+    rc, out = run_cli(["--start", str(FIRST), "--end", str(FIRST)], evening)
+    assert rc == 1 and "refused=index_grant_unavailable" in out
+    bad_p = write_receipt(owner, licence, cap=2)
+    rc, out = run_cli(["--start", str(FIRST), "--end", str(FIRST)], evening)
+    assert rc == 1 and "refused=index_grant_unavailable" in out
+    bad_p.unlink()
+
+    # 2. Valid grant installed; open-day 17:10-17:45 protection window hard-refused (both +08:00 & UTC Z).
+    write_receipt(owner, licence, cap=7)
+    for hhmmss in ((17, 10, 0), (17, 15, 0), (17, 25, 0), (17, 44, 59)):
+        protected_at = dt.datetime.combine(FIRST, dt.time(*hhmmss), bench.BEIJING)
+        rc, out = run_cli(
+            ["--start", str(FIRST), "--end", str(FIRST), "--apply"], protected_at
+        )
+        assert rc == 1 and "refused=protected_close_window" in out
+    utc_protected = dt.datetime.combine(FIRST, dt.time(9, 20, 0), dt.UTC)
+    rc, out = run_cli(["--start", str(FIRST), "--end", str(FIRST), "--apply"], utc_protected)
+    assert rc == 1 and "refused=protected_close_window" in out
+    # Uncovered calendar date inside 17:10-17:45 fails closed.
+    uncovered_at = dt.datetime.combine(FIRST + dt.timedelta(days=2), dt.time(17, 20), bench.BEIJING)
+    rc, out = run_cli(["--start", str(FIRST), "--end", str(FIRST)], uncovered_at)
+    assert rc == 1 and "refused=calendar_uncovered_for_protected_window" in out
+    assert calls == [] and opened_credentials == []
+
+    # 3. Closed day (weekend) at 17:20 and open day at 17:45:00 (+08:00 & UTC Z) pass dry-run with 0 calls.
+    weekend_1720 = dt.datetime.combine(closed_day, dt.time(17, 20), bench.BEIJING)
+    rc, out = run_cli(["--start", str(FIRST), "--end", str(FIRST)], weekend_1720)
+    assert rc == 0 and "mode=dry-run" in out and "remaining=7" in out
+    for open_after in (
+        dt.datetime.combine(FIRST, dt.time(17, 45), bench.BEIJING),
+        dt.datetime.combine(FIRST, dt.time(9, 45), dt.UTC),
+    ):
+        rc, out = run_cli(["--start", str(FIRST), "--end", str(FIRST)], open_after)
+        assert rc == 0 and "mode=dry-run" in out
+    assert calls == [] and opened_credentials == []
+
+    # 4. Invalid args/state guards all refuse with 0 calls.
+    assert run_cli(["--start", str(FIRST), "--end", str(FIRST - dt.timedelta(days=1))], evening)[0] == 1
+    assert run_cli(["--start", str(FIRST), "--end", str(FIRST)], dt.datetime.combine(FIRST, dt.time(14, 30), bench.BEIJING))[0] == 1
+    assert run_cli(["--start", str(FIRST), "--end", str(FIRST), "--max-calls", "0"], evening)[0] == 1
+    assert run_cli(["--start", str(FIRST), "--end", str(FIRST)], dt.datetime(2026, 12, 4, 19, 0))[0] == 1
+    assert run_cli(["--start", str(FIRST), "--end", str(closed_day)], weekend_1720)[0] == 1
+    no_db_cfg = Settings(_env_file=None, app_env="test", database_url=None)
+    assert cli_mod.main(
+        ["--start", str(FIRST), "--end", str(FIRST)],
+        engine=None, settings=no_db_cfg, clock=lambda: evening,
+    ) == 1
+    assert "refused=ingest_environment_unavailable" in capsys.readouterr().out
+    with monkeypatch.context() as mp:
+        mp.setenv("MAIRUI_MODE", "replay")
+        assert run_cli(["--start", str(FIRST), "--end", str(FIRST)], evening)[0] == 1
+    (tmp_path / "STOP").write_text("stop")
+    assert run_cli(["--start", str(FIRST), "--end", str(FIRST)], evening)[0] == 1
+    (tmp_path / "STOP").unlink()
+
+    # Multiple grants without --licence-id refused; with --licence-id accepted.
+    other_p = write_receipt(other_owner, other_licence, cap=7)
+    rc, out = run_cli(["--start", str(FIRST), "--end", str(FIRST)], evening)
+    assert rc == 1 and "refused=multiple_index_grants" in out
+    rc, out = run_cli(
+        ["--start", str(FIRST), "--end", str(FIRST), "--licence-id", str(licence)], evening
+    )
+    assert rc == 0 and "mode=dry-run" in out
+    other_p.unlink()
+    assert calls == [] and opened_credentials == []
+
+    # 5. single_egress busy refuses without sending.
+    with egress.single_egress(engine) as held_lease:
+        assert held_lease is not None
+        rc, out = run_cli(["--start", str(FIRST), "--end", str(FIRST), "--apply"], evening)
+    assert rc == 1 and "refused=index_shared_egress_busy" in out
+    assert calls == []
+
+    # 6. --max-calls may only narrow within grant.cap - used_today (5 used -> remaining 2).
+    _seed_request_log(
+        engine, licence, at=evening - dt.timedelta(minutes=30),
+        rows=[index_bars.ENDPOINT_KEY] * 5, status="done",
+    )
+    rc, out = run_cli(
+        ["--start", str(FIRST), "--end", str(FIRST), "--max-calls", "3", "--apply"], evening
+    )
+    assert rc == 1 and "refused=index_max_calls_exceeds_remaining" in out
+    assert calls == []
+
+    rc, out = run_cli(
+        ["--start", str(FIRST), "--end", str(FIRST), "--max-calls", "2", "--apply"], evening
+    )
+    assert rc == 0 and "mode=apply" in out and "wire_calls=2" in out and "capped=true" in out
+    assert len(calls) == 2
+    assert _log_count(engine) == 7
+
+    # Remaining is now 0 -> apply refused with 0 additional calls.
+    rc, out = run_cli(["--start", str(FIRST), "--end", str(FIRST), "--apply"], evening)
+    assert rc == 1 and "refused=index_daily_quota_exhausted" in out
+    assert len(calls) == 2
+
+    # Non-diamond licence is refused with 0 additional calls.
+    with engine.begin() as conn:
+        conn.execute(
+            update(user_data_licences).where(user_data_licences.c.id == licence).values(tier="free")
+        )
+    rc, out = run_cli(["--start", str(FIRST), "--end", str(FIRST)], evening)
+    assert rc == 1 and "refused=index_licence_not_authorised" in out
+    with engine.begin() as conn:
+        conn.execute(
+            update(user_data_licences)
+            .where(user_data_licences.c.id == licence)
+            .values(tier="diamond")
+        )
+
+    # Trading-hours P2 yield surfaces deferred_reason with 0 calls.
+    next_open = FIRST + dt.timedelta(days=3)
+    with engine.begin() as conn:
+        conn.execute(insert(trading_calendar).values(date=next_open, is_open=True))
+    mid_session = dt.datetime.combine(next_open, dt.time(10, 0), bench.BEIJING)
+    rc, out = run_cli(["--start", str(FIRST), "--end", str(FIRST), "--apply"], mid_session)
+    assert rc == 1 and "refused=higher_priority_pending" in out
+    assert len(calls) == 2
+
+    # Default UTC clock fallback and engine_for/install_guard wiring on engine=None.
+    assert cli_mod.main(
+        ["--start", str(FIRST), "--end", str(FIRST - dt.timedelta(days=1))],
+        engine=engine, settings=settings,
+    ) == 1
+    assert "refused=index_window_invalid" in capsys.readouterr().out
+    guard_hits = []
+    with monkeypatch.context() as mp:
+        mp.setattr(egress, "install_guard", lambda: guard_hits.append("guard"))
+        mp.setattr(cli_mod.ingest, "_probe_halt_directory", lambda: guard_hits.append("halt"))
+        mp.setattr(cli_mod, "engine_for", lambda *_a, **_k: engine)
+        mp.setattr(cli_mod.ingest, "legacy_licence_present", lambda: False)
+        mp.setattr(cli_mod.ingest, "master_key_present", lambda: False)
+        wired_cfg = Settings(
+            _env_file=None, app_env="test",
+            database_url="postgresql+psycopg://fictional@127.0.0.1:64731/fictional",
+        )
+        rc, out = (
+            cli_mod.main(
+                ["--start", str(FIRST), "--end", str(FIRST), "--apply"],
+                engine=None, settings=wired_cfg, clock=lambda: evening,
+            ),
+            capsys.readouterr().out.strip(),
+        )
+    assert guard_hits == ["guard", "halt"]
+    assert rc == 1 and "refused=index_daily_quota_exhausted" in out
+
+    # Clock entering the 17:10-17:45 protection window mid-run stops reservation with 0 calls.
+    step_times = iter([
+        dt.datetime.combine(next_open, dt.time(17, 9, 59), bench.BEIJING),
+        dt.datetime.combine(next_open, dt.time(17, 10, 1), bench.BEIJING),
+        dt.datetime.combine(next_open, dt.time(17, 10, 1), bench.BEIJING),
+        dt.datetime.combine(next_open, dt.time(17, 10, 1), bench.BEIJING),
+    ])
+    last_step = dt.datetime.combine(next_open, dt.time(17, 10, 1), bench.BEIJING)
+    rc = cli_mod.main(
+        ["--start", str(FIRST), "--end", str(FIRST), "--apply"],
+        engine=engine, settings=settings, clock=lambda: next(step_times, last_step),
+    )
+    out = capsys.readouterr().out.strip()
+    assert rc == 1 and "refused=" in out
+    assert len(calls) == 2
+
+    # Unexpected runtime failure is sanitized without leaking credential/DB details.
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            daily_lists, "credential",
+            lambda *_a, **_k: (_ for _ in ()).throw(VaultError("secret-detail")),
+        )
+        rc, out = run_cli(["--start", str(FIRST), "--end", str(FIRST), "--apply"], evening + dt.timedelta(days=3))
+    assert rc == 1 and out == "refused=index_bars_backfill_failed"
+    assert "secret-detail" not in out
+    assert len(calls) == 2
+
+
+def test_index_bars_backfill_cli_60d_warmup_feeds_index_regime_read(
+    db, tmp_path, monkeypatch, capsys,  # noqa: F811
+):
+    from app.cli import __main__ as cli_main
+    from app.reports import index_regime
+    from app.schemas.enums import MarketRegime
+
+    engine, _ = db
+    cal_path = Path(__file__).resolve().parents[3] / "config/trading_calendar.json"
+    open_days = [
+        dt.date.fromisoformat(d)
+        for d in json.loads(cal_path.read_text())["open_days"]
+        if d <= str(FIRST)
+    ][-61:]
+    assert len(open_days) == 61
+    start_day, end_day = open_days[0], open_days[-1]
+    now = dt.datetime.combine(end_day, dt.time(19), bench.BEIJING)
+    cal_seen = dt.datetime.combine(start_day, dt.time(8), bench.BEIJING)
+
+    with engine.begin() as conn:
+        owner, licence = seed_owner(conn)
+        conn.execute(update(user_data_licences).values(tier="diamond"))
+        all_days = [
+            start_day + dt.timedelta(days=n)
+            for n in range((end_day - start_day).days + 1)
+        ]
+        open_set = set(open_days)
+        conn.execute(
+            insert(trading_calendar),
+            [
+                {
+                    "date": d, "is_open": d in open_set,
+                    "source": "reference", "first_seen_at": cal_seen, "fetched_at": cal_seen,
+                }
+                for d in all_days
+            ],
+        )
+
+    root = tmp_path / "receipts"
+    root.mkdir()
+    monkeypatch.setattr(bench, "ROOT", root)
+    monkeypatch.setattr(daily_lists, "STOP", tmp_path / "STOP")
+    monkeypatch.setattr(daily_lists, "HALT", tmp_path / "HALT")
+    monkeypatch.delenv("MAIRUI_MODE", raising=False)
+    settings = Settings(_env_file=None, app_env="test")
+    monkeypatch.setattr(egress, "get_settings", lambda: settings)
+    cache = Mock()
+    cache.exists.return_value = False
+    monkeypatch.setattr(egress, "_operator_redis", lambda *_: cache)
+    monkeypatch.setattr(runtime, "get_ingest_core", lambda: None)
+    monkeypatch.setattr(daily_lists, "credential", lambda *_: "fictional")
+
+    receipt = root / f"{bench.PREFIX}{licence}.json"
+    receipt.write_text(json.dumps({
+        "kind": bench.KIND, "endpoint": bench.SCOPE,
+        "user_id": str(owner), "licence_id": str(licence),
+        "not_before": (now - dt.timedelta(hours=2)).isoformat(),
+        "expires_at": (now + dt.timedelta(hours=2)).isoformat(),
+        "quota_basis": "rate_only", "quota_reference": "fixture",
+        "max_calls_per_licence_day": bench.DAILY_CAP,
+    }))
+    _forge_root_readonly(monkeypatch, receipt)
+
+    # Before backfill, index_regime.read returns no MarketRegime.
+    with engine.connect() as conn:
+        before_regime = index_regime.read(conn, licence, end_day, now)
+    assert before_regime.value is None and before_regime.gap is not None
+
+    calls = []
+    send = egress.mairui_get
+    history_paths = {index_bars.HISTORY_PATH.format(code=c): c for c in bench.CODES}
+
+    def wire(path, supplied, query="", *, decimal=False):
+        assert supplied == "fictional" and decimal
+        calls.append((path, query))
+        if path == LIST_PATH:
+            assert not query
+            return 200, [{"dm": c, "mc": _SIX_NAMES[c], "jys": c[-2:]} for c in bench.CODES]
+        code = history_paths[path]
+        assert query == history_query(start_day, end_day)
+        return 200, [
+            {"t": str(d), "dm": code, **dict.fromkeys("ohlc", str(3000 + i * 5))}
+            for i, d in enumerate(open_days)
+        ]
+
+    monkeypatch.setattr(
+        egress, "mairui_get",
+        lambda **kw: daily_lists.daily_bars_seam(send, sender=wire, **kw),
+    )
+
+    rc = cli_main.COMMANDS["index-bars-backfill"](
+        ["--start", str(start_day), "--end", str(end_day), "--apply"],
+        engine=engine, settings=settings, clock=lambda: now,
+    )
+    out = capsys.readouterr().out.strip()
+    assert rc == 0, out
+    assert "mode=apply" in out and "wire_calls=7" in out and "capped=false" in out
+    assert len(calls) == 7
+
+    # Idempotent replay on the same window sends 0 additional calls.
+    rc_replay = cli_main.COMMANDS["index-bars-backfill"](
+        ["--start", str(start_day), "--end", str(end_day), "--apply"],
+        engine=engine, settings=settings, clock=lambda: now,
+    )
+    out_replay = capsys.readouterr().out.strip()
+    assert rc_replay == 0, out_replay
+    assert "wire_calls=0" in out_replay
+    assert len(calls) == 7
+
+    with engine.connect() as conn:
+        log = ingest_request_log.c
+        req_rows = conn.execute(
+            select(log.requester, log.status, log.endpoint_key).where(log.licence_id == licence)
+        ).all()
+        assert len(req_rows) == 7
+        assert all(r.requester == bench.KIND and r.status == "done" for r in req_rows)
+        projected_at = conn.scalar(
+            select(func.max(raw_payloads.c.index_projected_at)).where(
+                raw_payloads.c.endpoint == index_bars.HISTORY_PATH
+            )
+        )
+        assert projected_at is not None
+        cutoff = max(now, projected_at)
+        regime = index_regime.read(conn, licence, end_day, cutoff)
+
+    assert regime.gap is None
+    assert regime.value == MarketRegime.UPTREND
+    assert regime.sessions == 61 and regime.sessions >= index_regime.MIN_VALID
+    assert regime.available_at is not None
+    assert regime.received_at is not None
+    assert regime.input_hash is not None
