@@ -225,8 +225,8 @@ def load_local_key_table(
     # Check independent evidence against the exact bytes just read.
     try:
         verified = verify_source(raw)
-    except Exception:  # noqa: BLE001 - refuse and suppress verifier diagnostics
-        raise GbbqRefused("local_key_table_unverified") from None
+    except Exception:  # noqa: BLE001 - verifier diagnostics may contain private data
+        verified = False
     if verified is not True:
         raise GbbqRefused("local_key_table_unverified")
     return layout.unpack(raw)

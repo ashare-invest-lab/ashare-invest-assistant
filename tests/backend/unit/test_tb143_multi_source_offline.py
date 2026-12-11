@@ -313,7 +313,7 @@ def test_local_key_table_refuses_unverified_input(tmp_path):
 
     with pytest.raises(GbbqRefused, match=r"^local_key_table_unverified$") as exc:
         gbbq.load_local_key_table(path, verify_source=failing_verifier)
-    assert exc.value.__suppress_context__
+    assert exc.value.__context__ is None
 
 
 def test_load_pytdx_optional_and_fictitious_table(monkeypatch, tmp_path):
