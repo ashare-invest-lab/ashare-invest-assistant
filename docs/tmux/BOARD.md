@@ -547,3 +547,4 @@ DEPLOY-8080-BE-RETRY-ACCEPT-1210｜PASS｜同步 e6babf98 到 ebf7414f；库 005
 2026-12-10 22:57 MST｜ai.2（Kimi）会话轮换｜DONE｜旧会话上下文 54%（550k/1M）且连续跑超 9 小时，已写 handoff/ai2-1210.md（6.0K）并 /exit；在主库用 ~/.kimi-code/bin/kimi --auto（Never Ask）拉起新会话，已发新会话第一句并复核输入框清空。｜handoff/ai2-1210.md
 2026-12-10 22:58 MST｜DAILY-ADJ-S2-T-MAIRUI-PROBE-ENTRY-REVIEW-1210（PR #939@76bb1956）｜需改 3｜ai.0（send id=eda082da）：79 项与停止／上限／重开负例过、0 真调；需改 3——①解析失败回显参数②缺默认 --max-calls 3③手册 d/b 方向写反。已退 ai.4 修后直接普通推 #939（同席重跑）。｜done/DAILY-ADJ-S2-T-MAIRUI-PROBE-ENTRY-1210/review.md、pane/DAILY-ADJ-S2-T-MAIRUI-PROBE-ENTRY-FIX-1210.md
 2026-12-10 22:59 MST｜ai.0 会话轮换准备｜WIP｜ai.0 本会话连续跑超 14 小时，趁等 #939 修复与北京收盘前安排写 handoff/ai0-1210.md 后重启干净会话。
+2026-12-10 23:00 MST｜ai.2（Kimi）新会话就位并接 C3 复核｜WIP｜Kimi（send id=3a207393）已就位；派首单 CI-EFF-C3-PLAN-REVISE-REVIEW-1210 复核 2909c167（重点核 §4.3 混合 30 job P90 vs 每轮最慢片 P90 统计口径）。｜pane/CI-EFF-C3-PLAN-REVISE-REVIEW-1210.md
