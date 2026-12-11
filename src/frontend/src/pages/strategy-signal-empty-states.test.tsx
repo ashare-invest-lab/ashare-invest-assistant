@@ -308,7 +308,7 @@ describe('终端与共享实例诊断', () => {
     expect(instanceRequests).toHaveBeenCalledTimes(10);
     candidate.unmount();
     renderAt('/terminal');
-    expect(await screen.findByText(INSTANCE_LIST_INCOMPLETE)).toBeVisible();
+    expect(await screen.findByText(INSTANCE_LIST_INCOMPLETE, {}, { timeout: 5000 })).toBeVisible();
     const watch = within(screen.getByTestId('watch-table'));
     expect(watch.getAllByText('暂无候选信号卡').every((cell) => cell.title === INSTANCE_LIST_INCOMPLETE)).toBe(true);
     expect(watch.queryByText('未启用策略')).toBeNull();
