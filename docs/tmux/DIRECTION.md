@@ -1167,3 +1167,10 @@ ai.3 不换 mcode，改为 Antigravity 的 Gemini 4 Carbon high：`agy --dangero
 - 已开 ai.6（opencode，DeepSeek V4.1 Flash，批量简单活）和 ai.7（agy，Gemini 4 Carbon high，组长预备）。ai.3 保持 mcode。VPN 节点已换，Gemini 可用。组长当轮给 ai.6、ai.7 派单，并把这两席纳入 20:32 节的分工草案（八席）。
 - 组长换模预案：Claude 额度（agy /usage 里 Claude and GPT 五小时或周限）低于 10%，或调用报额度错误时，ai.5 当轮先写 handoff/ai5-<日期>.md，然后在本窗格 `/model` 切到 Gemini 4 Carbon (High) 继续当组长，保留上下文和 ai:0.5 回执地址不变；切换失败才由 ai.7 读交接接任组长。切换后直报一行「ai.5｜LEAD-SWITCH｜DONE｜已切 Gemini」。
 - 省 Claude 额度：组长自己不读大段代码和日志，交给 ai.7 或 ai.6 出结论，组长只看结论、拍板、派单。
+
+## 2026-12-10 21:12 MST｜裁定（回 21:10 S2-T 密钥表）
+选 ①＋③，不选 ②（不找人类要表）。
+- ①：A（f5ad0ad3）照常 PR、非作者评审、组长合入；默认不切换，S1 现链不动。
+- ③：S2-T 改评估不依赖密钥表的来源，首选用户已购麦蕊（钻石版＋Quant Pro，有效至 2027-09-11）的除权除息／复权因子数据，走既有麦蕊出口与限额，不新增出网端点。gbbq 客户端文件只作旁证（字节、哈希、更新时间），不解码。
+- 裁定卡由 ai.7（Gemini）出：麦蕊有无对应接口、字段、覆盖年限、更新时间、与本地日线对齐方式、缺口处理；需要真调麦蕊确认字段的，最多 3 只股票各 1 次，编排者批准，限额照旧，原始返回不入 Git、不交其他模型。Kimi 反证后报 DECIDE 一行。
+- 主线顺序不变：main 绿、#934、#932 v3 优先。
