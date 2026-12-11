@@ -355,6 +355,7 @@ def _qfq_reader_engine(code: str) -> MagicMock:
     conn.execute.side_effect = [
         SimpleNamespace(scalar_one_or_none=lambda: None),
         SimpleNamespace(first=lambda: SimpleNamespace(code=code, name="合成名")),
+        SimpleNamespace(scalar_one_or_none=lambda: None),
     ]
     engine = MagicMock()
     engine.connect.return_value.__enter__.return_value = conn
@@ -390,7 +391,12 @@ def test_t003_adjust_as_of_null_without_evidence(freq: str) -> None:
     content = OwnedDailyBarsReader(_qfq_reader_engine(SH1), market_rules=None).read(
         uuid.UUID(int=2), SH1, query,
     )
-    assert content == empty_bars(SH1, "合成名", query)
+    expected = empty_bars(SH1, "合成名", query)
+    if freq == "d":
+        expected["gaps"] = [
+            {"key": "bars", "reason": "no_source", "message": "前复权不可用：adjust_licence_unbound"}
+        ]
+    assert content == expected
     assert content["adjust"] == "qfq" and content["items"] == [] and content["pre_close"] is None
     assert content["adjust_as_of"] is None
     assert content["adjust_as_of"] not in {last_t, request_day, NOW.date().isoformat()}

@@ -1,20 +1,33 @@
 """End-to-end C2 production, owned freezing and report price/RSI with fictional bars."""
 
 # ruff: noqa: F811 - imported pytest fixtures
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from typing import Any
+from uuid import UUID, uuid4
 
 import pytest
+from app.db.tables.horizon import horizon_input_versions
+from app.db.tables.licences import user_data_licences
 from app.db.tables.market import daily_bars, securities
+from app.db.tables.realtime import pipeline_runs
+from app.features import horizon_adjust_publication as publication
+from app.marketdata import owned_daily_read
+from app.marketdata.bars_read import BarsQuery, BarsResponse, empty_bars
+from app.marketdata.owned_daily_read import OwnedDailyBarsReader
 from app.reports import dimensions
-from sqlalchemy import Engine, insert, update
+from sqlalchemy import Engine, delete, insert, update
+from starlette.datastructures import QueryParams
 
-from tests.backend.unit.test_daily_adjustment_s1_pg import OPEN_DAYS, START
+from tests.backend.unit.test_daily_adjustment_s1_pg import D1, OPEN_DAYS, START
 from tests.backend.unit.test_horizon_adjust_c3_pg import (
+    BJ,
     BOARD,
     EMPTY,
+    SECOND,
     _build,
     _report,
+    _switch,
     _watched,
 )
 from tests.backend.unit.test_horizon_vendor_c2_pg import (
@@ -124,3 +137,413 @@ def test_zero_event_uses_raw_prices_and_distinguishes_flat_from_volatile_rsi(
                 assert facts["f.rsi14"] is None and gaps["f.rsi14"] == "missing_input_or_warmup"
             else:
                 assert 0 < Decimal(facts["f.rsi14"]) < 100 and "f.rsi14" not in gaps
+
+
+def _qfq_read(
+    engine: Engine,
+    code: str,
+    params: str = "freq=d&adjust=qfq",
+    *,
+    owner: UUID = OWNER,
+) -> dict[str, Any]:
+    res = OwnedDailyBarsReader(engine).read(owner, code, BarsQuery.parse(QueryParams(params)))
+    BarsResponse.model_validate(res)
+    return res
+
+
+def _assert_qfq_fallback(res: dict[str, Any], reason: str) -> None:
+    assert res["adjust"] == "qfq"
+    assert res["items"] == []
+    assert res["pre_close"] is None
+    assert res["adjust_as_of"] is None
+    assert res["next_before"] is None
+    assert res["data_status"] == "unavailable"
+    assert res["data_as_of"] is None
+    assert res["gaps"] == [
+        {"key": "bars", "reason": "no_source", "message": f"前复权不可用：{reason}"}
+    ]
+
+
+def _seed_event_series_through_d1(
+    world: Engine, monkeypatch: pytest.MonkeyPatch,
+) -> UUID:
+    """Seed FRI -> PREV (weekend split/dividend -> 1.25x) -> D1 published S2 version."""
+    _clock(monkeypatch, D1)
+    got = stamp(D1, 16)
+    with world.begin() as conn:
+        conn.execute(delete(daily_bars).where(
+            daily_bars.c.code == CODE,
+            daily_bars.c.trade_date.not_in([FRI, PREV, D1]),
+        ))
+        bars_spec = [
+            (FRI, Decimal("9.80"), Decimal("10.50"), Decimal("9.50"), Decimal("10.00"),
+             Decimal("9.60"), Decimal(1000), Decimal("10000.00")),
+            (PREV, Decimal("8.10"), Decimal("8.60"), Decimal("7.90"), Decimal("8.40"),
+             Decimal("8.00"), Decimal(2000), Decimal("16500.00")),
+            (D1, Decimal("8.50"), Decimal("9.00"), Decimal("8.30"), Decimal("8.80"),
+             Decimal("8.40"), Decimal(3000), Decimal("25800.00")),
+        ]
+        for day, o, h, lo, cl, pc, vol, amt in bars_spec:
+            conn.execute(update(daily_bars).where(
+                daily_bars.c.code == CODE, daily_bars.c.trade_date == day,
+            ).values(
+                open=o, high=h, low=lo, close=cl, pre_close=pc, volume=vol, amount=amt,
+                fetched_at=stamp(day, 15), is_suspended=False,
+            ))
+        package = persist_jnfh(
+            conn, OWNER, LICENCE, CODE, D1, _json([_event(SAT), _event(SUN)]), got,
+        )
+        assert persist_hfq(
+            conn, OWNER, LICENCE, CODE, D1, FRI,
+            _json([_bar(FRI, "10.00"), _bar(PREV, "10.50"), _bar(D1, "11.00")]), got,
+        )
+    return daily.produce_vendor_close(
+        world, owner=OWNER, licence=LICENCE, code=CODE, start=SUN, anchor=D1,
+        package=package, floor=FRI,
+    )
+
+
+def test_owned_daily_qfq_event_pagination_and_suspended_history(
+    world: Engine, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_event_series_through_d1(world, monkeypatch)
+    monkeypatch.setattr(owned_daily_read, "_now", lambda: stamp(D1, 35))
+
+    full = _qfq_read(world, CODE, "freq=d&adjust=qfq&limit=10")
+    assert full["adjust"] == "qfq"
+    assert full["pre_close"] is None
+    assert full["adjust_as_of"] == D1.isoformat()
+    assert full["next_before"] is None
+    assert full["data_status"] == "fresh"
+    assert full["gaps"] == []
+    assert [item["t"] for item in full["items"]] == [FRI.isoformat(), PREV.isoformat(), D1.isoformat()]
+    fri_item, prev_item, d1_item = full["items"]
+    assert Decimal(fri_item["open"]) == Decimal("9.80") / Decimal("1.25")
+    assert Decimal(fri_item["high"]) == Decimal("10.50") / Decimal("1.25")
+    assert Decimal(fri_item["low"]) == Decimal("9.50") / Decimal("1.25")
+    assert Decimal(fri_item["close"]) == Decimal("8.00")
+    assert Decimal(fri_item["pre_close"]) == Decimal("9.60") / Decimal("1.25")
+    assert Decimal(fri_item["volume"]) == Decimal(1000)
+    assert Decimal(fri_item["amount"]) == Decimal("10000.00")
+    assert fri_item["avg_price"] is None and fri_item["is_final"] is True
+    # At ex-date PREV and anchor D1, factor == base (1.25), so raw prices and pre_close hold exact.
+    assert Decimal(prev_item["pre_close"]) == Decimal(fri_item["close"]) == Decimal("8.00")
+    assert Decimal(prev_item["close"]) == Decimal("8.40")
+    assert Decimal(d1_item["pre_close"]) == Decimal(prev_item["close"]) == Decimal("8.40")
+    assert Decimal(d1_item["close"]) == Decimal("8.80")
+    assert Decimal(d1_item["volume"]) == Decimal(3000)
+    assert Decimal(d1_item["amount"]) == Decimal("25800.00")
+
+    # Leftward pagination across ex-date keeps constant anchor, adjust_as_of, and base=f(anchor).
+    p1 = _qfq_read(world, CODE, "freq=d&adjust=qfq&limit=1")
+    assert [i["t"] for i in p1["items"]] == [D1.isoformat()]
+    assert p1["adjust_as_of"] == D1.isoformat()
+    assert p1["next_before"] == D1.isoformat()
+    p2 = _qfq_read(world, CODE, f"freq=d&adjust=qfq&limit=2&before={p1['next_before']}")
+    assert [i["t"] for i in p2["items"]] == [FRI.isoformat(), PREV.isoformat()]
+    assert p2["adjust_as_of"] == p1["adjust_as_of"] == D1.isoformat()
+    assert Decimal(p1["items"][0]["pre_close"]) == Decimal(p2["items"][-1]["close"])
+    assert Decimal(p2["items"][1]["pre_close"]) == Decimal(p2["items"][0]["close"])
+
+    # Historical suspended day (< anchor) stays suspended gap; all-suspended page fails closed.
+    with world.begin() as conn:
+        conn.execute(update(daily_bars).where(
+            daily_bars.c.code == CODE, daily_bars.c.trade_date == PREV,
+        ).values(
+            open=None, high=None, low=None, close=None, volume=None, amount=None, is_suspended=True,
+        ))
+    partial = _qfq_read(world, CODE, "freq=d&adjust=qfq&limit=10")
+    assert [i["t"] for i in partial["items"]] == [FRI.isoformat(), D1.isoformat()]
+    assert partial["adjust_as_of"] == D1.isoformat()
+    assert partial["data_status"] == "partial"
+    assert partial["gaps"] == [
+        {"key": f"bars.{PREV.isoformat()}", "reason": "suspended", "message": "当日停牌"}
+    ]
+    all_susp = _qfq_read(world, CODE, f"freq=d&adjust=qfq&limit=1&before={D1.isoformat()}")
+    _assert_qfq_fallback(all_susp, "adjust_no_bars")
+
+
+def test_owned_daily_qfq_zero_event_exact_values_and_timezones(
+    world: Engine, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clock(monkeypatch)
+    with world.begin() as conn:
+        _watched(conn, EMPTY)
+        conn.execute(update(securities).where(securities.c.code == EMPTY).values(list_date=START))
+        conn.execute(insert(daily_bars), [
+            {
+                "code": EMPTY, "trade_date": day, "open": Decimal("19.50"),
+                "high": Decimal("20.50"), "low": Decimal("19.00"), "close": Decimal("20.00"),
+                "pre_close": Decimal("20.00"), "volume": Decimal(500),
+                "amount": Decimal("10000.00"), "fetched_at": stamp(day, 15),
+                "source": "mairui", "source_licence_id": LICENCE, "is_suspended": False,
+            }
+            for day in OPEN_DAYS
+        ])
+        package = persist_jnfh(conn, OWNER, LICENCE, EMPTY, D2, b"[]", FETCHED)
+        assert persist_hfq(
+            conn, OWNER, LICENCE, EMPTY, D2, START,
+            _json([_bar(day, "40.00", EMPTY) for day in OPEN_DAYS]), FETCHED,
+        )
+    daily.produce_vendor_close(
+        world, owner=OWNER, licence=LICENCE, code=EMPTY, start=START, anchor=D2, package=package,
+    )
+    for now in (stamp(D2, 35), stamp(D2, 35).astimezone(UTC)):
+        monkeypatch.setattr(owned_daily_read, "_now", lambda current=now: current)
+        res = _qfq_read(world, EMPTY, "freq=d&adjust=qfq&limit=5")
+        assert res["adjust"] == "qfq"
+        assert res["adjust_as_of"] == D2.isoformat()
+        assert res["data_status"] == "fresh"
+        assert res["gaps"] == []
+        assert len(res["items"]) == 5
+        for item in res["items"]:
+            assert Decimal(item["close"]) == Decimal("20.00")
+            assert Decimal(item["pre_close"]) == Decimal("20.00")
+            assert Decimal(item["volume"]) == Decimal(500)
+            assert Decimal(item["amount"]) == Decimal("10000.00")
+
+
+def test_owned_daily_qfq_rejects_new_anchor_coverage_splice_and_licence_faults(
+    world: Engine, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_event_series_through_d1(world, monkeypatch)
+
+    # 1) New anchor D2 final none bar arrives before S2 runs -> adjust_not_run (never reuse D1).
+    with world.begin() as conn:
+        conn.execute(insert(daily_bars).values(
+            code=CODE, trade_date=D2, adj_type="none", open=Decimal("8.90"),
+            high=Decimal("9.20"), low=Decimal("8.80"), close=Decimal("9.10"),
+            pre_close=Decimal("8.80"), volume=Decimal(1500), amount=Decimal("13500.00"),
+            fetched_at=stamp(D2, 15), source="mairui", source_licence_id=LICENCE,
+            is_suspended=False,
+        ))
+    monkeypatch.setattr(owned_daily_read, "_now", lambda: stamp(D2, 18))
+    _assert_qfq_fallback(_qfq_read(world, CODE, "freq=d&adjust=qfq&limit=10"), "adjust_not_run")
+
+    # 2a) Historical bar left of coverage_start (FRI) -> refuse unit-factor backfill.
+    with world.begin() as conn:
+        conn.execute(delete(daily_bars).where(
+            daily_bars.c.code == CODE, daily_bars.c.trade_date == D2,
+        ))
+        conn.execute(insert(daily_bars).values(
+            code=CODE, trade_date=START, adj_type="none", open=Decimal("9.00"),
+            high=Decimal("9.50"), low=Decimal("8.90"), close=Decimal("9.20"),
+            pre_close=Decimal("9.10"), volume=Decimal(800), amount=Decimal("7360.00"),
+            fetched_at=stamp(START, 15), source="mairui", source_licence_id=LICENCE,
+            is_suspended=False,
+        ))
+    monkeypatch.setattr(owned_daily_read, "_now", lambda: stamp(D1, 35))
+    _assert_qfq_fallback(_qfq_read(world, CODE, "freq=d&adjust=qfq&limit=10"), "adjust_reader_refused")
+
+    # 2b) Two adjacent published versions (V1 [FRI,D1] + V2 [D1,D2]) overlapping span -> refuse splicing.
+    _clock(monkeypatch, D2)
+    with world.begin() as conn:
+        conn.execute(delete(daily_bars).where(
+            daily_bars.c.code == CODE, daily_bars.c.trade_date == START,
+        ))
+        conn.execute(insert(daily_bars).values(
+            code=CODE, trade_date=D2, adj_type="none", open=Decimal("8.80"),
+            high=Decimal("9.10"), low=Decimal("8.70"), close=Decimal("9.00"),
+            pre_close=Decimal("8.80"), volume=Decimal(1200), amount=Decimal("10800.00"),
+            fetched_at=stamp(D2, 15), source="mairui", source_licence_id=LICENCE,
+            is_suspended=False,
+        ))
+        package2 = persist_jnfh(conn, OWNER, LICENCE, CODE, D2, b"[]", FETCHED)
+        assert persist_hfq(
+            conn, OWNER, LICENCE, CODE, D2, D1,
+            _json([_bar(D1, "11.00"), _bar(D2, "11.25")]), FETCHED,
+        )
+    daily.produce_vendor_close(
+        world, owner=OWNER, licence=LICENCE, code=CODE, start=D1, anchor=D2, package=package2,
+    )
+    now_d2 = stamp(D2, 35)
+    monkeypatch.setattr(owned_daily_read, "_now", lambda: now_d2)
+    # Full span [FRI, D2] crosses V1/V2 boundary -> refused; narrow [D1, D2] covered by V2 -> succeeds.
+    _assert_qfq_fallback(_qfq_read(world, CODE, "freq=d&adjust=qfq&limit=10"), "adjust_reader_refused")
+    narrow = _qfq_read(world, CODE, f"freq=d&adjust=qfq&from={D1.isoformat()}&to={D2.isoformat()}")
+    assert narrow["adjust_as_of"] == D2.isoformat()
+    assert [i["t"] for i in narrow["items"]] == [D1.isoformat(), D2.isoformat()]
+
+    # 3a) Paused licence -> adjust_licence_unbound.
+    with world.begin() as conn:
+        conn.execute(update(user_data_licences).where(
+            user_data_licences.c.id == LICENCE,
+        ).values(paused_until=now_d2 + timedelta(hours=1)))
+    _assert_qfq_fallback(_qfq_read(world, CODE), "adjust_licence_unbound")
+
+    # 3b) Replaced licence (only old LICENCE bars exist) -> adjust_licence_unbound.
+    with world.begin() as conn:
+        _switch(conn)
+    _assert_qfq_fallback(_qfq_read(world, CODE), "adjust_licence_unbound")
+
+    # 3c) Replaced licence (new SECOND bars exist for D2, S2 factor belongs to old LICENCE) -> adjust_licence_unbound.
+    with world.begin() as conn:
+        conn.execute(update(daily_bars).where(
+            daily_bars.c.code == CODE, daily_bars.c.trade_date == D2,
+        ).values(source_licence_id=SECOND))
+    _assert_qfq_fallback(_qfq_read(world, CODE), "adjust_licence_unbound")
+
+    # Watched stock with zero bars at all -> adjust_no_bars.
+    with world.begin() as conn:
+        _watched(conn, BOARD)
+    _assert_qfq_fallback(_qfq_read(world, BOARD), "adjust_no_bars")
+
+
+def test_owned_daily_qfq_rejects_publication_materials_finality_bj_and_other_modes(
+    world: Engine, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _seed_event_series_through_d1(world, monkeypatch)
+    monkeypatch.setattr(owned_daily_read, "_now", lambda: stamp(D1, 35))
+
+    # 4a) Late publication witness receipt (> 17:30) -> adjust_not_run.
+    with world.begin() as conn:
+        conn.execute(update(pipeline_runs).where(
+            pipeline_runs.c.step == publication.PUBLICATION_STEP,
+        ).values(finished_at=stamp(D1, 35)))
+    _assert_qfq_fallback(_qfq_read(world, CODE), "adjust_not_run")
+
+    # 4b) Missing publication witness receipt -> adjust_not_run.
+    with world.begin() as conn:
+        saved = conn.execute(
+            pipeline_runs.select().where(pipeline_runs.c.step == publication.PUBLICATION_STEP)
+        ).mappings().all()
+        conn.execute(delete(pipeline_runs).where(
+            pipeline_runs.c.step == publication.PUBLICATION_STEP,
+        ))
+    _assert_qfq_fallback(_qfq_read(world, CODE), "adjust_not_run")
+
+    # 4c) Restored publication (< 17:30) + unretracted extra ex_rights -> adjust_reader_refused.
+    with world.begin() as conn:
+        for row in saved:
+            conn.execute(insert(pipeline_runs).values(**{**row, "finished_at": stamp(D1, 22)}))
+        existing_event = dict(_versions(conn, "ex_rights")[0])
+        existing_event.update(
+            id=uuid4(),
+            source_key="9" * 64,
+            supersedes_id=None,
+            payload={**existing_event["payload"], "snapshot_sha256": "9" * 64},
+            version_hash="8" * 64,
+        )
+        conn.execute(insert(horizon_input_versions).values(**existing_event))
+    _assert_qfq_fallback(_qfq_read(world, CODE), "adjust_reader_refused")
+    # 4d) Expired/other licence unpublished factor must not mask active licence adjust_reader_refused.
+    with world.begin() as conn:
+        active_factor = dict(_versions(conn, "adjust_factor")[0])
+        active_factor.update(
+            id=uuid4(),
+            licence_id=SECOND,
+            source_key="old-unpublished",
+            supersedes_id=None,
+            version_hash="7" * 64,
+        )
+        conn.execute(insert(horizon_input_versions).values(**active_factor))
+    _assert_qfq_fallback(_qfq_read(world, CODE), "adjust_reader_refused")
+
+    # 5a/5b/5c) Non-final bar (< 17:10), incomplete bar (amount=None), and suspended anchor -> adjust_no_bars.
+    with world.begin() as conn:
+        conn.execute(update(daily_bars).where(
+            daily_bars.c.code == CODE, daily_bars.c.trade_date == PREV,
+        ).values(fetched_at=stamp(PREV, 5)))
+    _assert_qfq_fallback(_qfq_read(world, CODE), "adjust_no_bars")
+    with world.begin() as conn:
+        conn.execute(update(daily_bars).where(
+            daily_bars.c.code == CODE, daily_bars.c.trade_date == PREV,
+        ).values(fetched_at=stamp(PREV, 15), amount=None))
+    _assert_qfq_fallback(_qfq_read(world, CODE), "adjust_no_bars")
+    with world.begin() as conn:
+        conn.execute(update(daily_bars).where(
+            daily_bars.c.code == CODE, daily_bars.c.trade_date == PREV,
+        ).values(amount=Decimal("16500.00")))
+        conn.execute(update(daily_bars).where(
+            daily_bars.c.code == CODE, daily_bars.c.trade_date == D1,
+        ).values(
+            open=None, high=None, low=None, close=None, volume=None, amount=None, is_suspended=True,
+        ))
+    _assert_qfq_fallback(_qfq_read(world, CODE), "adjust_no_bars")
+
+    # 6) .BJ -> adjust_held; 7) freq=w&adjust=qfq and freq=d&adjust=hfq -> unchanged empty_bars.
+    with world.begin() as conn:
+        _watched(conn, BJ)
+        conn.execute(insert(daily_bars).values(
+            code=BJ, trade_date=D1, adj_type="none", open=Decimal("10.00"),
+            high=Decimal("10.50"), low=Decimal("9.80"), close=Decimal("10.20"),
+            pre_close=Decimal("10.00"), volume=Decimal(100), amount=Decimal("1020.00"),
+            fetched_at=stamp(D1, 15), source="mairui", source_licence_id=LICENCE,
+            is_suspended=False,
+        ))
+    _assert_qfq_fallback(_qfq_read(world, BJ), "adjust_held")
+    for params in ("freq=w&adjust=qfq", "freq=d&adjust=hfq"):
+        q = BarsQuery.parse(QueryParams(params))
+        res = _qfq_read(world, CODE, params)
+        assert res == empty_bars(CODE, "Fictional", q)
+        assert res["items"] == [] and res["adjust_as_of"] is None
+
+
+def test_owned_daily_qfq_exact_cross_page_scaling_after_dividend_and_bonus(
+    world: Engine, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """B1 regression: dividend + bonus published chain yields exact cross-page equality without tail drift."""
+    monkeypatch.setattr(owned_daily_read, "_now", lambda: stamp(D2, 35))
+    # Pure unit check: factor/base == 1/2 with repeating Decimal representation must not drift,
+    # and >28-digit terminating decimal (1 / 2^45 = 1 / 35184372088832) must not round under default prec=28.
+    f_prev = Decimal("1.111111111111111111111111111")
+    f_base = Decimal("2.222222222222222222222222222")
+    assert Decimal(owned_daily_read._scale_price(Decimal("9.0000"), f_prev, f_base)) == Decimal("4.5000")
+    assert owned_daily_read._scale_price(Decimal("4.5000"), f_base, f_base) == "4.5000"
+    exact_2_45 = owned_daily_read._scale_price(Decimal("1"), Decimal("1"), Decimal("35184372088832"))
+    assert exact_2_45 == "0.000000000000028421709430404007434844970703125"
+    assert Decimal(exact_2_45) * Decimal("35184372088832") == Decimal("1")
+
+    # Real PG published chain: cash dividend on D1 (10.00 -> 9.00) + 10-for-10 bonus on D2 (9.00 -> 4.50).
+    # HFQ close stays 10.00 across [PREV, D1, D2], giving factor(D1)=10/9 and factor(D2)=20/9 (ratio = 1/2).
+    _clock(monkeypatch)
+    with world.begin() as conn:
+        _watched(conn, EMPTY)
+        conn.execute(update(securities).where(securities.c.code == EMPTY).values(list_date=START))
+        series = [
+            (day, Decimal("4.5000") if day == D2 else Decimal("9.0000") if day == D1 else Decimal("10.0000"))
+            for day in OPEN_DAYS
+        ]
+        conn.execute(insert(daily_bars), [
+            {
+                "code": EMPTY, "trade_date": day, "open": price,
+                "high": price, "low": price, "close": price, "pre_close": price,
+                "volume": Decimal(100), "amount": price * Decimal(100),
+                "fetched_at": stamp(day, 15), "source": "mairui",
+                "source_licence_id": LICENCE, "is_suspended": False,
+            }
+            for day, price in series
+        ])
+        package = persist_jnfh(
+            conn,
+            OWNER,
+            LICENCE,
+            EMPTY,
+            D2,
+            _json([
+                _event(D1, give=0, change=0, send=10),
+                _event(D2, give=10, change=0, send=0),
+            ]),
+            FETCHED,
+        )
+        assert persist_hfq(
+            conn, OWNER, LICENCE, EMPTY, D2, START,
+            _json([_bar(day, "10.0000", EMPTY) for day, _ in series]), FETCHED,
+        )
+    daily.produce_vendor_close(
+        world, owner=OWNER, licence=LICENCE, code=EMPTY, start=START, anchor=D2, package=package,
+    )
+
+    anchor_page = _qfq_read(world, EMPTY, "freq=d&adjust=qfq&limit=1")
+    assert anchor_page["adjust"] == "qfq"
+    assert anchor_page["adjust_as_of"] == D2.isoformat()
+    assert anchor_page["items"][0]["t"] == D2.isoformat()
+    assert anchor_page["items"][0]["pre_close"] == "4.5000"
+    assert anchor_page["next_before"] == D2.isoformat()
+
+    prev_page = _qfq_read(world, EMPTY, f"freq=d&adjust=qfq&limit=1&before={anchor_page['next_before']}")
+    assert prev_page["adjust"] == "qfq"
+    assert prev_page["adjust_as_of"] == D2.isoformat()
+    assert prev_page["items"][0]["t"] == D1.isoformat()
+    assert Decimal(prev_page["items"][0]["close"]) == Decimal(anchor_page["items"][0]["pre_close"])
+    assert prev_page["items"][0]["close"] == "4.5"
