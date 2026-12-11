@@ -116,6 +116,7 @@ def detail(date: dt.date, auth: AuthDep, engine: EngineDep) -> dict[str, Any]:
                     },
                 ]
         body = project_component_clock(body, row.generated_at)
+        body["gaps"] = project_legacy_pipeline_gaps(body.get("gaps", []))
         body["market"] = project_daily_report_market(body["market"])
         return body
 
@@ -267,3 +268,24 @@ def project_component_clock(body: dict[str, Any], generated_at: dt.datetime) -> 
         body["data_as_of"] = None
         body["data_status"] = "unavailable"
     return body
+
+
+def project_legacy_pipeline_gaps(gaps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Read-only projection for archived daily-bar pipeline gaps with legacy strategy copy."""
+    from app.reports.service import LEGACY_STRATEGY_GAP_MESSAGE, pipeline_gap_message
+
+    projected: list[dict[str, Any]] = []
+    for gap in gaps:
+        key = gap.get("key")
+        if (
+            isinstance(key, str)
+            and key.startswith("pipeline.")
+            and gap.get("message") == LEGACY_STRATEGY_GAP_MESSAGE
+        ):
+            issue = key.removeprefix("pipeline.")
+            message = pipeline_gap_message(issue)
+            if message != LEGACY_STRATEGY_GAP_MESSAGE:
+                projected.append({**gap, "message": message})
+                continue
+        projected.append(gap)
+    return projected
