@@ -1216,3 +1216,55 @@ Index(
     financial_report_versions.c.available_from.desc(),
     financial_report_versions.c.revision.desc(),
 )
+
+_FINANCIAL_CAPITAL_KEY = (*_READER_VERSION_OWNER, "issuer_id", "security_class", "change_date")
+financial_capital_versions = Table(
+    "financial_capital_versions",
+    metadata,
+    *_reader_version_evidence("financial_capital_versions", "available_from"),
+    uuid_col("id", nullable=False),
+    txt("code", nullable=False),
+    txt("issuer_id", nullable=False),
+    txt("security_class", nullable=False),
+    day("change_date", nullable=False),
+    day("announce_date", nullable=False),
+    boolean("is_restated", nullable=False),
+    uuid_col("supersedes_id"),
+    boolean("is_initial_backfill", nullable=False),
+    txt("share_unit", nullable=False),
+    PrimaryKeyConstraint(*_FINANCIAL_CAPITAL_KEY, "revision"),
+    UniqueConstraint("id"),
+    UniqueConstraint(
+        *_FINANCIAL_CAPITAL_KEY, "id", name="uq_financial_capital_versions_business_id"
+    ),
+    ForeignKeyConstraint(
+        [*_FINANCIAL_CAPITAL_KEY, "supersedes_id"],
+        [f"market.financial_capital_versions.{key}" for key in (*_FINANCIAL_CAPITAL_KEY, "id")],
+        ondelete="RESTRICT",
+        name="fk_financial_capital_versions_supersedes",
+    ),
+    CheckConstraint(r"code ~ '^[0-9]{6}\.(SH|SZ)$'", name="code"),
+    CheckConstraint("share_unit = 'share'", name="share_unit"),
+    CheckConstraint("jsonb_typeof(payload) = 'object'", name="payload_object"),
+    CheckConstraint("issuer_id <> ''", name="issuer_id_nonempty"),
+    CheckConstraint("security_class <> ''", name="security_class_nonempty"),
+    CheckConstraint("NOT is_restated OR supersedes_id IS NOT NULL", name="restatement_supersedes"),
+    CheckConstraint(
+        "(revision = 1 AND supersedes_id IS NULL) OR "
+        "(revision > 1 AND supersedes_id IS NOT NULL AND supersedes_id <> id)",
+        name="supersedes_chain",
+    ),
+    schema=MARKET,
+)
+Index(
+    "ix_financial_capital_versions_read",
+    financial_capital_versions.c.source,
+    financial_capital_versions.c.source_licence_id,
+    financial_capital_versions.c.code,
+    financial_capital_versions.c.change_date.desc(),
+    financial_capital_versions.c.revision.desc(),
+)
+Index(
+    "ix_financial_capital_versions_receipt",
+    *(financial_capital_versions.c[key] for key in _READER_RECEIPT_KEY),
+)

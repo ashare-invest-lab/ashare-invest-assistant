@@ -1,4 +1,4 @@
-"""One authorised security per invocation: keep the income statement bytes as they came back.
+"""Capture authorised financial disclosures through the shared egress and receipt ledger.
 
 ``capture_income_statement`` is the income-statement request of G-BE-R4-EGRESS (#657@63730de4)
 behind the controlled authorisation file, the pre-send ledger and the shared exit that the
@@ -22,6 +22,9 @@ day's closing protection window, and that window is read again from the first ch
 exit's own last gate. The single-security entry stays what #657 wrote and takes only an
 authorisation that names one ``code``.
 
+Balance, cashflow and capital use independent authorisations and halts. Both of their
+entry points enforce the closing protection window and its absolute read deadline.
+
 Nothing calls this on a schedule. Installing an authorisation and any real request stay with
 the user's own approval.
 """
@@ -42,6 +45,7 @@ from typing import Final
 
 from sqlalchemy import Connection, Engine, delete, func, insert, select, update
 
+from app.db.tables.licences import user_data_licence_status
 from app.db.tables.market import raw_payloads, securities, trading_calendar
 from app.db.tables.ops import ingest_request_log
 from app.ingest import daily_bars, daily_lists, egress
@@ -53,9 +57,10 @@ from app.marketdata.daily_bars import _approved_owners
 from app.marketdata.daily_finality import BEIJING
 from app.marketdata.daily_snapshot import active_licence_id
 from app.marketdata.financial_report_receipts import (
+    DatasetKind,
     IncomeReceiptError,
     Recorded,
-    record_income_receipt,
+    record_financial_receipt,
 )
 
 #: The request as #657 wrote it. The receipt ledger names the same endpoint without the slash.
@@ -100,6 +105,8 @@ _FATAL: Final[frozenset[str]] = frozenset(
         "income_statement_balance_unproven",
         "income_statement_halted",
         "income_statement_protected_window",
+        "uncertain_network_result",
+        "income_statement_halt_persist_failed",
     }
 )
 
@@ -136,6 +143,21 @@ class Scope:
     max_calls: int
     #: The installed file named its securities as a batch of ``codes``, not as one ``code``.
     batch: bool
+    dataset_kind: DatasetKind = "income"
+
+
+def _endpoint(dataset_kind: DatasetKind) -> str:
+    if dataset_kind == "income":
+        return ENDPOINT
+    return financial_report_receipts.endpoint_template_for(dataset_kind) + "/"
+
+
+def _kind(dataset_kind: DatasetKind) -> str:
+    return KIND if dataset_kind == "income" else f"mairui_financial_{dataset_kind}"
+
+
+def _halt_path(dataset_kind: DatasetKind) -> Path:
+    return HALT if dataset_kind == "income" else Path("var") / f"{dataset_kind}_raw.HALT"
 
 
 @dataclass(frozen=True)
@@ -167,9 +189,12 @@ def _uuid(value: str) -> uuid.UUID:
     return uuid.UUID(value)
 
 
-def scope() -> Scope:
+def scope(dataset_kind: DatasetKind = "income") -> Scope:
     """The installed authorisation. Nothing is read outside it; the balance is proven or named."""
-    path = AUTHORIZATION
+    path = (
+        AUTHORIZATION if dataset_kind == "income"
+        else Path("var") / f"{dataset_kind}_raw.auth.json"
+    )
     if not daily_bars._receipt_permission_ok(path):
         raise IncomeStatementError("income_statement_scope_missing", missing=MISSING_ITEMS)
     try:
@@ -184,7 +209,7 @@ def scope() -> Scope:
         if ("code" in d) == ("codes" in d):
             # The security comes as one ``code`` or as a list of ``codes``, never both.
             raise ValueError
-        if d["kind"] != KIND or not all(
+        if d["kind"] != _kind(dataset_kind) or not all(
             isinstance(d[field], str) for field in _BASE_FIELDS - {"kind"}
         ):
             raise ValueError
@@ -207,6 +232,7 @@ def scope() -> Scope:
             dt.datetime.fromisoformat(d["expires_at"]),
             0,
             "codes" in d,
+            dataset_kind,
         )
         if (
             any(not CODE.fullmatch(code) for code in grant.codes)
@@ -219,7 +245,7 @@ def scope() -> Scope:
             raise ValueError
     except (OSError, ValueError, TypeError, AttributeError):
         raise IncomeStatementError("income_statement_scope_invalid") from None
-    if grant.endpoint != ENDPOINT:
+    if grant.endpoint != _endpoint(dataset_kind):
         raise IncomeStatementError("income_statement_endpoint_mismatch")
     balance = d.get("max_calls")
     if type(balance) is not int or balance < 0:
@@ -243,9 +269,9 @@ def _window(grant: Scope, now: dt.datetime) -> None:
         )
 
 
-def _check_halt() -> None:
+def _check_halt(dataset_kind: DatasetKind) -> None:
     # Retain #657's domain STOP/HALT check alongside the shared egress gate.
-    for gate in (daily_lists.STOP, daily_lists.HALT, HALT):
+    for gate in (daily_lists.STOP, daily_lists.HALT, _halt_path(dataset_kind)):
         try:
             gate.lstat()
         except FileNotFoundError:
@@ -269,13 +295,22 @@ def _bound(conn: Connection, grant: Scope, code: str, now: dt.datetime) -> None:
         raise IncomeStatementError("income_statement_owner_mismatch")
     if active_licence_id(conn, grant.user_id, now) != grant.licence_id:
         raise IncomeStatementError("income_statement_licence_mismatch")
+    if grant.dataset_kind != "income":
+        licence = user_data_licence_status.c
+        confirmed = conn.scalar(
+            select(licence.last_verified_at).where(
+                licence.id == grant.licence_id, licence.user_id == grant.user_id,
+            )
+        )
+        if confirmed is None or confirmed > now:
+            raise IncomeStatementError("income_statement_licence_unconfirmed")
 
 
 def _identity(grant: Scope, code: str) -> dict[str, str]:
     return {
         "source": "mairui",
         "dataset": DATASET,
-        "endpoint": ENDPOINT,
+        "endpoint": grant.endpoint,
         "owner": str(grant.user_id),
         "licence": str(grant.licence_id),
         "code": code,
@@ -293,7 +328,7 @@ def _attempts(conn: Connection, grant: Scope) -> int:
         select(func.count())
         .select_from(raw_payloads)
         .where(
-            raw_payloads.c.endpoint == ENDPOINT,
+            raw_payloads.c.endpoint == grant.endpoint,
             raw_payloads.c.body["scope_id"].astext == str(grant.authorization_id),
         )
     )
@@ -314,7 +349,7 @@ def _attempts_for(conn: Connection, grant: Scope, code: str) -> int:
         select(func.count())
         .select_from(raw_payloads)
         .where(
-            raw_payloads.c.endpoint == ENDPOINT,
+            raw_payloads.c.endpoint == grant.endpoint,
             raw_payloads.c.body["scope_id"].astext == str(grant.authorization_id),
             raw_payloads.c.body["request"]["code"].astext == code,
         )
@@ -404,8 +439,13 @@ def _capture(
     """
     now = clock()
     _window(grant, now)
-    _check_halt()
+    _check_halt(grant.dataset_kind)
+    new_dataset = grant.dataset_kind != "income"
+    if new_dataset:
+        egress.check_operator_pause()
     with engine.connect() as conn:
+        if new_dataset:
+            _refuse_protected_window(conn, now)
         # Said before any lease, pacing or admission: an authorisation never sends twice.
         spent(conn)
         _bound(conn, grant, code, now)
@@ -419,12 +459,16 @@ def _capture(
         reserved = False
         reserved_at = now
         unsent = False
+        uncertain = False
         packet: tuple[bytes, dt.datetime] | None = None
 
         def ready() -> None:
             moment = clock()
-            _check_halt()
-            if scope() != grant:
+            _check_halt(grant.dataset_kind)
+            if new_dataset:
+                egress.check_operator_pause()
+            installed = scope(grant.dataset_kind) if new_dataset else scope()
+            if installed != grant:
                 raise IncomeStatementError("income_statement_scope_changed")
             _window(grant, moment)
             if protected:
@@ -444,11 +488,13 @@ def _capture(
                     insert(ingest_request_log).values(
                         id=attempt,
                         requested_at=moment,
-                        requester=KIND,
+                        requester=_kind(grant.dataset_kind),
                         licence_id=grant.licence_id,
                         priority="P1",
                         dataset=DATASET,
-                        endpoint_key=KEY,
+                        endpoint_key=(
+                            f"mairui.financial_report.{grant.dataset_kind}" if new_dataset else KEY
+                        ),
                         symbols_count=1,
                         dedup_key=key,
                         status="queued",
@@ -457,7 +503,7 @@ def _capture(
                 conn.execute(
                     insert(raw_payloads).values(
                         id=marker,
-                        endpoint=ENDPOINT,
+                        endpoint=grant.endpoint,
                         params_hash=key,
                         request_id=attempt,
                         status="attempted",
@@ -492,15 +538,20 @@ def _capture(
             packet = raw, clock()
 
         def activity(phase: str, data: dict[str, object]) -> None:
-            nonlocal unsent
+            nonlocal unsent, uncertain
             if phase == "pre_send":
                 unsent = True
+            if phase == "error" and data.get("token") == "uncertain_network_result":
+                uncertain = True
 
         ready()
         deadline: dt.datetime | None = None
         if protected:
             with engine.connect() as conn:
-                deadline = _protected_deadline(conn, clock())
+                moment = clock()
+                if new_dataset:
+                    _refuse_protected_window(conn, moment)
+                deadline = _protected_deadline(conn, moment)
         try:
             secret = daily_lists.credential(engine, grant.licence_id)
         except Exception:  # noqa: BLE001 - suppress vault and database diagnostics
@@ -514,7 +565,7 @@ def _capture(
                 engine=engine,
                 licence_id=grant.licence_id,
                 user_id=grant.user_id,
-                path=ENDPOINT.format(code=code),
+                path=grant.endpoint.format(code=code),
                 secret=secret,
                 priority=Priority.P1,
                 clock=clock,
@@ -523,6 +574,9 @@ def _capture(
                 preflight=ready,
                 wire_allowed=allowed,
                 wire_deadline=deadline,
+                read_deadline=(
+                    deadline - dt.timedelta(seconds=10) if new_dataset and deadline else None
+                ),
                 on_raw_response=received,
                 on_transport=activity,
                 persist_network_backoff=True,
@@ -535,7 +589,21 @@ def _capture(
                 with engine.connect() as conn:
                     _refuse_protected_window(conn, clock())
             raise
-        except Exception:  # noqa: BLE001 - keep vault, DB, and upstream text off operator output
+        except Exception as exc:  # noqa: BLE001 - keep upstream text off operator output
+            if (
+                new_dataset and reserved and not unsent
+                and (
+                    uncertain or (
+                        isinstance(exc, egress.WireNetworkError)
+                        and str(exc) == "uncertain_network_result"
+                    )
+                )
+            ):
+                if not daily_bars.persist_halt(
+                    _halt_path(grant.dataset_kind), b"uncertain_network_result"
+                ):
+                    raise IncomeStatementError("income_statement_halt_persist_failed") from None
+                raise IncomeStatementError("uncertain_network_result") from None
             if reserved and not unsent:
                 # The request left and its result is unknown: the attempt stays as it is.
                 raise IncomeStatementError("income_statement_result_unknown") from None
@@ -571,8 +639,9 @@ def _capture(
                 try:
                     # One savepoint around the write: released here, or rolled back with it.
                     with conn.begin_nested():
-                        recorded = record_income_receipt(
+                        recorded = record_financial_receipt(
                             conn,
+                            dataset_kind=grant.dataset_kind,
                             licence_id=grant.licence_id,
                             code=code,
                             body=body,
@@ -616,7 +685,12 @@ def _capture(
 
 
 def capture_income_statement(
-    engine: Engine, core: IngestCore, code: str, clock: Callable[[], dt.datetime]
+    engine: Engine,
+    core: IngestCore,
+    code: str,
+    clock: Callable[[], dt.datetime],
+    *,
+    dataset_kind: DatasetKind = "income",
 ) -> Captured:
     """One authorised security, exactly as #657 wrote it: one request, one attempt.
 
@@ -625,7 +699,7 @@ def capture_income_statement(
     :func:`capture_income_statements`, which carries the closing protection window; asking for
     it here sends nothing.
     """
-    grant = scope()
+    grant = scope() if dataset_kind == "income" else scope(dataset_kind)
     if grant.batch:
         raise IncomeStatementError(
             "income_statement_batch_shape_single_entry", codes=len(grant.codes)
@@ -635,11 +709,17 @@ def capture_income_statement(
     return _capture(
         engine, core, grant, code, clock,
         spent=lambda conn: _budget(grant, _attempts(conn, grant)),
+        protected=dataset_kind != "income",
     )
 
 
 def capture_income_statements(
-    engine: Engine, core: IngestCore, codes: Sequence[str], clock: Callable[[], dt.datetime]
+    engine: Engine,
+    core: IngestCore,
+    codes: Sequence[str],
+    clock: Callable[[], dt.datetime],
+    *,
+    dataset_kind: DatasetKind = "income",
 ) -> tuple[Outcome, ...]:
     """Each authorised security once, outside an open day's closing protection window.
 
@@ -648,10 +728,10 @@ def capture_income_statements(
     for it and the batch goes on; a refusal about the authorisation or the shared gates stops it
     as :class:`BatchStoppedError`, which still carries what was captured before the stop.
     """
-    grant = scope()
+    grant = scope() if dataset_kind == "income" else scope(dataset_kind)
     requested = _requested(codes, grant)
     _window(grant, clock())
-    _check_halt()
+    _check_halt(grant.dataset_kind)
     with engine.connect() as conn:
         _refuse_protected_window(conn, clock())
     outcomes: list[Outcome] = []

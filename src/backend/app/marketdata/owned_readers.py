@@ -21,6 +21,7 @@ from sqlalchemy import Connection
 
 from app.marketdata.daily_finality import BEIJING
 from app.marketdata.datasets import Dataset, dataset_identities, unavailable_reason
+from app.marketdata.owned_capital_versions import select_capital_versions as select_capital_versions
 from app.marketdata.owned_financial_versions import select_financial_versions
 from app.marketdata.security_types import GAP_KEYS, dataset_gap_reason
 from app.marketdata.subresource_read import SecurityIdentity
@@ -171,6 +172,11 @@ class FinancialVersion(SourceVersion):
     announce_date: dt.date | None
     is_restated: bool = False
     fetched_at: dt.datetime | None = None
+    currency: str | None = None
+    amount_unit: str | None = None
+    accounting_basis_id: str | None = None
+    consolidation_scope_basis: str | None = None
+    restatement_chain_id: str | None = None
 
 
 class VersionSource[W: ReadWindow, V: SourceVersion](Protocol):
@@ -371,8 +377,13 @@ def _financial_openings(
     if not announces:
         return {}
     day = as_of.astimezone(BEIJING).date()
+    return _openings_from_calendar(announces, day, _calendar_dates(conn, min(announces), day))
+
+
+def _openings_from_calendar(
+    announces: set[dt.date], day: dt.date, calendar: Mapping[dt.date, bool]
+) -> dict[dt.date, dt.datetime]:
     start = min(announces)
-    calendar = _calendar_dates(conn, start, day)
     openings: dict[dt.date, dt.datetime] = {}
     next_open = None
     while day >= start:

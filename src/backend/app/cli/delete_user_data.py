@@ -445,6 +445,7 @@ _NO_TRUNCATE_TABLES: Final = (
     "app.symbol_horizon_assessments",
     "app.trades",
     "app.user_profiles",
+    "market.financial_capital_versions",
     "market.financial_report_versions",
     "market.reader_ingest_batches",
     "market.reader_ingest_receipts",
@@ -453,6 +454,11 @@ _NO_TRUNCATE_TABLES: Final = (
 TRIGGER_ALLOWLIST: Final[frozenset[tuple[str, str, str]]] = frozenset(
     {
         *((t, "trg_no_truncate", "app.reject_truncate") for t in _NO_TRUNCATE_TABLES),
+        (
+            "market.financial_capital_versions",
+            "trg_financial_capital_versions_immutable",
+            "app.reject_mutation",
+        ),
         (
             "market.financial_report_versions",
             "trg_financial_report_versions_immutable",
