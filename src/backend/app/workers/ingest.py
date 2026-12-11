@@ -277,6 +277,7 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
         from app.ingest.daily_bars import MairuiDailyBarsSource
         from app.ingest.daily_bars_consumer import tick as tick_bars
         from app.ingest.daily_bars_consumer import wake_delayed
+        from app.ingest.daily_bars_gapfill import production_gapfill_inputs
         from app.ingest.daily_lists import daily_bars_seam, tick
         from app.ingest.runtime import get_ingest_core, tick_ingest_core
         from app.ingest.verify_licence import tick as tick_verify
@@ -298,6 +299,8 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
         core = get_ingest_core()
         shared_engine = core.engine if core is not None else None
 
+        gapfill = production_gapfill_inputs(settings, client)
+
         def run_daily_bars(engine: Engine) -> None:
             if getattr(settings, "daily_bars_source", "off") == "mairui":
                 daily_bars_seam(
@@ -308,8 +311,18 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
                     paused_check=lambda: bool(client.exists(settings.ingest_paused_key)),
                     yield_history=True,
                     allow_history=_history_can_start(settings, engine),
+                    gapfill=gapfill,
+                    schedule_gapfill=maintenance,
                 )
                 if maintenance:
+                    from app.workers.daily import reconcile_post_close_bar_recovery
+
+                    try:
+                        reconcile_post_close_bar_recovery(
+                            settings, engine, client, now=dt.datetime.now(dt.UTC),
+                        )
+                    except Exception as exc:  # noqa: BLE001 - replay on the next heartbeat.
+                        logging.warning("daily report recovery failed: %s", type(exc).__name__)
                     wake_delayed(engine, client)
                     from app.ingest import (
                         daily_bars,

@@ -6,7 +6,7 @@ import datetime as dt
 import hashlib
 import re
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
@@ -80,7 +80,7 @@ class MultidayBatch:
 
 def held(conn: Connection, now: dt.datetime, halt: Path, paused: Callable[[], bool] | None) -> bool:
     from app.ingest import daily_bars, daily_lists, runtime
-    from app.ingest.daily_bars_routine import ITEMS, routine
+    from app.ingest.daily_bars_routine import personal_close
     from app.ingest.state import Priority
 
     try:
@@ -106,7 +106,7 @@ def held(conn: Connection, now: dt.datetime, halt: Path, paused: Callable[[], bo
         outbox.c.batch_kind == "daily",
         outbox.c.status.in_(("pending", "running")),
     )
-    return any(routine(conn, item) for item in conn.execute(candidates).mappings())
+    return any(personal_close(conn, item) for item in conn.execute(candidates).mappings())
 
 
 def session_digest(days: Sequence[dt.date]) -> str:
@@ -364,8 +364,8 @@ def _failed_wire_matches(
     stats = item["stats"]
     if (
         # A retry page (scope ``retry-…``) is an ordinary one-day page here too.
-        not re.fullmatch(r"(?:retry-)?[0-9a-f]{64}:[0-9a-f]{64}:\d{4}-\d{2}-\d{2}",
-                         stats["multiday"])
+        not re.fullmatch(r"(?:(?:retry|empty)-)?[0-9a-f]{64}:[0-9a-f]{64}:\d{4}-\d{2}-\d{2}",
+                         str(stats.get("multiday", "")))
         or stats.get("codes_filter") != [page[0]] or stats.get("plan") != [list(page)]
         or stats.get("transport_evidence_write_failed") or stats.get("recovery_hard_halt")
         or type(stats.get("reserved")) is not int or stats["reserved"] != 1
@@ -639,7 +639,7 @@ def _retry_intents(conn: Connection, parent: uuid.UUID, code: str) -> list[RowMa
     ).mappings().all())
 
 
-def _expired_unsent(row: RowMapping) -> bool:
+def expired_unsent(row: RowMapping) -> bool:
     """The consumer ended this intent before any reservation: no call was possible (plan 3.2)."""
     reserved = row["stats"].get("reserved")
     return (
@@ -674,7 +674,7 @@ def _retry_guard(conn: Connection, parent: uuid.UUID, code: str) -> list[RowMapp
     if current is not None and current["retry_outbox_id"] not in ids:
         raise DailyBarsPlanError("daily_bars_multiday_retry_registry_mismatch")
     for row in intents:
-        if not _expired_unsent(row):
+        if not expired_unsent(row):
             raise DailyBarsPlanError("daily_bars_multiday_retry_already_registered")
     return intents
 
@@ -747,12 +747,14 @@ def protected(
     conn: Connection, owner: uuid.UUID, day: dt.date, licence: uuid.UUID, batch: MultidayBatch,
     *, codes: Sequence[str] = (), now: dt.datetime | None = None,
     retry: RetryParent | None = None,
+    b1_parents: Mapping[str, frozenset[uuid.UUID]] | None = None,
 ) -> set[str] | None:
     from app.ingest.daily_bars_consumer import HALT_CLEARED, ITEMS, _cleared_listed_prefix
-    from app.ingest.daily_bars_empty import confirmed_empty
+    from app.ingest.daily_bars_empty import confirmed_empty, proven_b1_attempts
+    from app.ingest.daily_market_close import PREFIX
     from app.marketdata.daily_bars_recovery import prior_attempts
 
-    parents = {}
+    parents: dict[str, uuid.UUID | Set[uuid.UUID]] = {}
     uncertain: dict[str, uuid.UUID] = {}
     if batch.retry_failed_page:
         # Only the one named page is left out, and only for the caller that proved it (3.1):
@@ -767,7 +769,14 @@ def protected(
     if batch.recheck_settled_empty:
         if now is None:
             raise DailyBarsPlanError("daily_bars_empty_recheck_clock_missing")
-        parents = confirmed_empty(conn, owner, day, licence, codes, now)
+        if batch.tag.startswith(PREFIX):
+            if b1_parents is None:
+                b1_parents = proven_b1_attempts(
+                    conn, owner=owner, licence=licence, codes=codes, day=day, now=now,
+                )
+            parents.update(b1_parents)
+        else:
+            parents.update(confirmed_empty(conn, owner, day, licence, codes, now))
     if batch.recheck_settled_503:
         if now is None or len(codes) != 1:
             raise DailyBarsPlanError("daily_bars_503_single_call_only")
@@ -778,7 +787,10 @@ def protected(
     result = prior_attempts(
         conn, owner, day, exempt_settled=parents, exempt_uncertain=uncertain or None,
     )
-    if result is not None and (batch.recheck_settled_empty or batch.recheck_settled_503):
+    if result is not None and (
+        (batch.recheck_settled_empty and not batch.tag.startswith(PREFIX))
+        or batch.recheck_settled_503
+    ):
         result.update(set(codes) - parents.keys())
     if result is None or not result:
         return result
@@ -872,8 +884,9 @@ def _retry_send_check(
 
 def check_page(
     conn: Connection, item: RowMapping, days: tuple[dt.date, ...], now: dt.datetime,
-) -> uuid.UUID | None:
+) -> uuid.UUID | Set[uuid.UUID] | None:
     from app.ingest import daily_market_close
+    from app.ingest.daily_bars_empty import proven_b1_attempts
     from app.marketdata.daily_bars_outbox import RETRY_PREFIX, parse_call_cap
 
     stats = item["stats"]
@@ -911,10 +924,17 @@ def check_page(
     binding = (owner, licence, item["receipt_id"], item["receipt_digest"])
     if not allowance(conn, batch, scope, binding):
         raise DailyBarsPlanError("daily_bars_call_cap_reached")
+    b1_parents = (
+        proven_b1_attempts(
+            conn, owner=owner, licence=licence, codes=[code], day=day, now=now,
+            exclude_outbox_id=item["id"],
+        )
+        if batch.recheck_settled_empty and batch.tag.startswith(daily_market_close.PREFIX) else None
+    )
     for target in days:
         excluded = protected(
             conn, owner, target, item["source_licence_id"], batch, codes=[code], now=now,
-            retry=retry_of,
+            retry=retry_of, b1_parents=b1_parents,
         )
         if (
             excluded is not None and code in excluded
@@ -931,12 +951,12 @@ def check_page(
             raise DailyBarsPlanError("daily_bars_unverified_attempt")
         return parent
     # The caller lets this one page through its older-attempt check (plan 3.5, step 5).
-    return retry_of.outbox_id if retry_of is not None else None
+    return retry_of.outbox_id if retry_of is not None else (b1_parents or {}).get(code)
 
 
 def guard_previous(
     conn: Connection, owner: uuid.UUID, page: tuple[str, ...], *,
-    exempt_parent: uuid.UUID | None = None,
+    exempt_parent: uuid.UUID | Set[uuid.UUID] | None = None,
 ) -> None:
     """An older single-day consumer must not replay a charged multiday gap."""
     from app.marketdata.daily_bars_outbox import codes_key
@@ -950,7 +970,8 @@ def guard_previous(
         c.idempotency_key.contains(marker, autoescape=True),
     )
     if exempt_parent is not None:
-        query = query.where(c.id != exempt_parent)
+        ids = (exempt_parent,) if isinstance(exempt_parent, uuid.UUID) else exempt_parent
+        query = query.where(c.id.not_in(ids))
     for key in conn.scalars(query):
         match = re.search(r":([0-9]{4}-[0-9]{2}-[0-9]{2}):limit=", key)
         if match is None or match[1] <= end:

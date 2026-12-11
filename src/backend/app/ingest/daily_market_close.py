@@ -202,13 +202,23 @@ def _group(
     conn: Connection, day: dt.date, tag: str, *, distinguish_expiry: bool = False
 ) -> dict[str, str]:
     o = outbox.c
-    rows = conn.execute(select(o.id, o.status, o.error_code, o.attempted_at, runs.c.status,
-                               runs.c.error, runs.c.stats).join_from(outbox, runs).where(
-        o.trade_date == day, runs.c.stats["call_cap"]["tag"].astext == tag))
+    rows = conn.execute(ITEMS.add_columns(
+        runs.c.status.label("run_status"), runs.c.error.label("run_error"),
+    ).where(o.trade_date == day, runs.c.stats["call_cap"]["tag"].astext == tag)).mappings()
     progress = {}
-    for key, state, error, attempted, run_state, run_error, ledger in rows:
+    for item in rows:
+        state, error, attempted = item["status"], item["error_code"], item["attempted_at"]
+        run_state, run_error, ledger = item["run_status"], item["run_error"], item["stats"]
+        codes = ledger.get("codes_filter")
         if attempted is not None and settled_gap(tag, day, state, error, ledger):
             state = "done"  # Transport settled; preserve the original missing data and failed row.
+        elif (
+            tag.startswith(PREFIX) and attempted is not None and state == run_state == "failed"
+            and error == run_error == "daily_bars_network"
+            and isinstance(codes, list) and len(codes) == 1
+            and multi.exact_unknown_wire(conn, item, (codes[0], str(day), str(day)))
+        ):
+            state = "isolated_network"
         elif (attempted is None and state == run_state == "failed"
               and error == run_error == OVERLAPPING_GAP
               and ledger.get("reserved", 0) == ledger.get("settled", 0) == 0):
@@ -220,7 +230,7 @@ def _group(
             state = "expired_unsent"
         elif run_state in {"failed", "partial"}:
             state = "failed"
-        progress[str(key)] = state
+        progress[str(item["id"])] = state
     return progress
 
 
@@ -350,7 +360,8 @@ def advance(
                     )
                 )
                 return
-            if any(state not in {"done", "expired_unsent"} for state in group.values()):
+            terminal = {"done", "expired_unsent", "isolated_network"}
+            if any(state not in terminal for state in group.values()):
                 return
             if expired:
                 if not previous or tag.endswith(f"-R{local:%Y%m%d}"):
@@ -379,7 +390,9 @@ def advance(
             return
         suffix = f"-R{local:%Y%m%d}" if previous else ""
         batch = multi.MultidayBatch(
-            f"{PREFIX}{day:%Y%m%d}-{offset}{suffix}", PAGE_LIMIT, page_days=1)
+            f"{PREFIX}{day:%Y%m%d}-{offset}{suffix}", PAGE_LIMIT,
+            page_days=1, recheck_settled_empty=not previous,
+        )
         part = pool[offset : offset + PAGE_LIMIT]
         try:
             with conn.begin_nested():
