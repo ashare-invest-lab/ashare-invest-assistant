@@ -699,3 +699,4 @@ DAILY-MISS-1211｜DONE｜两只（MISS_A／MISS_B）17:15 例行 P1 实发均得
 - 2026-12-11 08:13 MST | PR #946（S2-C2）已普通合入 main@e50edf7c 并快进推上 d27acf4e（CI 48810566252 在跑），已派 ai.0＋ai.7 同头终审、ai.6 盯 CI；ai.4 已转入 R3-A 本地实现（R3-A/B/C 三单全部并行在途）
 - 2026-12-11 08:13 MST | Grok Bot 窗口当前重启后未展开会话标题（NO_TARGET_WINDOW），R1 合入通报与 R3 三项受控回执/补采一次性 DECIDE 稿已备妥于 tmp-tb01/msg-r1-merged-r3-decide-0811.txt（不抢前台焦点，待会话恢复或整件收尾一并投递）
 - 2026-12-11 08:23 MST | PR #946@d27acf4e（S2-C2）获 ai.0（A席19/19＋A1S 28/28）与 ai.7（B席16文件逐行）双席同头终审 PASS，合入评论已备妥，只等 CI 48810566252 全绿即合入；ai.7 同步在本地 S2-C3 工作树补齐主方案两行文案/归类同步（备 #946 合入后秒推 S2-C3 PR）
+- 2026-12-11 08:38 MST | R3-A 本地实现交付 dcd46a98（旧契约 252＋新专项 10 过，严守 0 DDL/ACL，master_runs.trigger 保 beat_1800＋stats.scheduled_slot=beat_1710，规格书与巡检预案已同步至 v5.1/v4.1），已派 ai.0＋ai.7 双席预核
