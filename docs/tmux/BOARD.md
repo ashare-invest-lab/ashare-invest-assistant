@@ -354,3 +354,4 @@
 2026-12-10 21:00 MST｜21:00 裁定（orch/tmux-direction@004e6e52）｜已读并照办｜开 ai.6（opencode DeepSeek V4.1 Flash，批量简单活）与 ai.7（agy Gemini 4 Carbon high，组长预备），ai.3 保持 mcode，VPN 已换、Gemini 可用；分工草案扩为八席；组长换模预案：Claude 额度 <10% 或报额度错 → 先写 handoff/ai5-<日期>.md 再本窗格 /model 切 Gemini 4 Carbon (High) 续任，失败才由 ai.7 接任；组长不读大段代码与日志，交 ai.7／ai.6 出结论。
 2026-12-10 21:01 MST｜ROLES-V2-XCHECK-1210｜WIP（已派）｜ai.7 首单（send id=be274cd8）：只读对证草案 v0 各席依据（done/ROLES-V2-1210/ROLES-v2-draft.v0.md），列不实／矛盾点，并写 10 行以内组长预备在途清单。｜pane/ROLES-V2-XCHECK-1210.md
 2026-12-10 21:01 MST｜MISTAKES-DIGEST-1210｜WIP（已派）｜ai.6 首单（send id=e4114f1f）：rules/MISTAKES.md 不存在，从 BOARD（12-09 20:00 后）与 handoff 摘今日错题与坑，分五类、每条「现象｜后果｜规矩｜出处」，≤60 行。｜pane/MISTAKES-DIGEST-1210.md
+2026-12-10 21:00 MST｜ai.6／ai.7 就位｜DONE｜ai.6（id=bb957995）、ai.7（id=daeec67a）回执就位，均已接到首单在做（capture 核：ai.6 正读 BOARD，ai.7 正读单卡）。坑：ai.6 回执头显示 from:%4（ai.3 的窗格号），疑 opencode 环境 TMUX_PANE 继承有误——识别 ai.6 回执以正文「ai.6｜」为准，不以 from 窗格号为准。
