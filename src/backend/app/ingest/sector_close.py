@@ -7,14 +7,20 @@ import hashlib
 import json
 import uuid
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 
+from redis import RedisError
 from sqlalchemy import Connection, Engine, RowMapping, or_, select
+from sqlalchemy.exc import SQLAlchemyError
 
+from app.common.errors import AppError
+from app.config import ConfigError
 from app.db.tables.market import raw_payloads, sector_fund_flows, trading_calendar
 from app.db.tables.ops import ingest_request_log as calls
 from app.db.tables.users import users
 from app.ingest import daily_lists, egress
+from app.ingest.benchmark_close import PROTECTED_END as COLLECT_AFTER
 from app.ingest.core import IngestCore
 from app.ingest.mode import verification_is_offline
 from app.ingest.rate_grant import Grant, read_rate_grant
@@ -60,7 +66,7 @@ def _allowed(conn: Connection, grant: Grant, day: dt.date, now: dt.datetime) -> 
     local = now.astimezone(BEIJING)
     return bool(
         local.date() == day
-        and local.time() >= VENDOR_UPDATE_TIME
+        and local.time() >= COLLECT_AFTER
         and conn.scalar(select(trading_calendar.c.is_open).where(trading_calendar.c.date == day))
         and _owner_allowed(conn, grant, now)
     )
@@ -74,14 +80,26 @@ def _attempts(conn: Connection, grant: Grant, day: dt.date) -> dict[uuid.UUID, R
     start = dt.datetime.combine(day, dt.time(), BEIJING)
     c = calls.c
     rows = conn.execute(
-        select(c.id, c.status, c.requested_at, c.http_status, c.endpoint_key, c.mairui_code).where(
+        select(
+            c.id, c.dedup_key, c.status, c.requested_at,
+            c.http_status, c.endpoint_key, c.mairui_code,
+        ).where(
             c.requester == REQUESTER,
             c.licence_id == grant.licence,
             c.requested_at >= start,
             c.requested_at < start + dt.timedelta(days=1),
+            c.status != "dropped",
         )
     ).mappings()
-    return {row["id"]: row for row in rows}
+    attempts = {}
+    for row in rows:
+        key = row["id"]
+        if row["dedup_key"]:
+            # Keep the original ID for older rows without a usable attempt key.
+            with suppress(ValueError):
+                key = uuid.UUID(row["dedup_key"])
+        attempts[key] = row
+    return attempts
 
 
 def _present(
@@ -112,17 +130,21 @@ def _digest(value: str) -> str:
 
 def _finish(
     conn: Connection,
-    attempt: uuid.UUID,
+    request_id: uuid.UUID,
     started: dt.datetime,
     state: str,
     reason: str,
     finished: dt.datetime,
-    status: int,
+    http_status: int | None,
 ) -> None:
     conn.execute(
         calls.update()
-        .where(calls.c.id == attempt, calls.c.requested_at == started, calls.c.status == "queued")
-        .values(status=state, http_status=status, mairui_code=reason, finished_at=finished)
+        .where(
+            calls.c.id == request_id,
+            calls.c.requested_at == started,
+            calls.c.status == "queued",
+        )
+        .values(status=state, http_status=http_status, mairui_code=reason, finished_at=finished)
     )
 
 
@@ -188,7 +210,7 @@ def _project(
         if reason == "recorded":
             conn.execute(
                 calls.update().where(
-                    calls.c.id == key, calls.c.requested_at == row["requested_at"],
+                    calls.c.id == row["id"], calls.c.requested_at == row["requested_at"],
                     calls.c.status == "failed", calls.c.mairui_code == "wrong_trade_time",
                     calls.c.http_status == 200,
                 ).values(status="done", mairui_code="recorded_after_wrong_trade_time")
@@ -196,7 +218,7 @@ def _project(
         return reason
     _finish(
         conn,
-        key,
+        row["id"],
         row["requested_at"],
         "done" if reason == "recorded" else "failed",
         reason,
@@ -208,7 +230,7 @@ def _project(
 
 def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime]) -> str:
     now = clock().astimezone(BEIJING)
-    if now.time() < VENDOR_UPDATE_TIME or verification_is_offline():
+    if now.time() < COLLECT_AFTER or verification_is_offline():
         return "inactive"
     grant = _grant(now)
     if grant is None or grant.cap > len(ENDPOINTS):
@@ -250,16 +272,20 @@ def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime]) 
             at = clock()
             if daily_lists.HALT.exists() or daily_lists.STOP.exists():
                 raise egress.EgressDenied("halt_present")
+            try:
+                egress.check_operator_pause()
+            except (SQLAlchemyError, RedisError, ConfigError, AppError):
+                raise egress.EgressDenied("shared_limiter_unavailable") from None
             if _grant(at) != grant or verification_is_offline():
                 raise daily_lists.DailyHaltError("sector_scope_changed")
             with engine.connect() as conn:
                 if not _allowed(conn, grant, day, at):
                     raise daily_lists.DailyHaltError("sector_scope_changed")
 
-        started: dt.datetime | None = None
+        claim: tuple[uuid.UUID, dt.datetime] | None = None
 
         def reserve() -> None:
-            nonlocal started
+            nonlocal claim
             check()
             at = clock()
             with engine.begin() as conn:
@@ -271,9 +297,10 @@ def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime]) 
                     or not _allowed(conn, grant, day, at)
                 ):
                     raise daily_lists.DailyHaltError("sector_claim_changed")
+                request_id = uuid.uuid4()
                 conn.execute(
                     calls.insert().values(
-                        id=attempt,
+                        id=request_id,
                         requested_at=at,
                         requester=REQUESTER,
                         priority="P1",
@@ -284,35 +311,49 @@ def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime]) 
                         status="queued",
                     )
                 )
-            started = at  # A committed claim survives a crash or ambiguous transport result.
+            claim = request_id, at  # A committed claim survives an ambiguous transport result.
 
         received: dt.datetime | None = None
+        pre_wire_refused = False
 
         def arrival(_body: object) -> None:
             nonlocal received
             received = clock()
 
+        def mark_pre_wire_refusal() -> None:
+            nonlocal pre_wire_refused
+            pre_wire_refused = True
+
         check()
-        response = egress.mairui_get(
-            engine=engine,
-            lease=lease,
-            core=core,
-            user_id=grant.owner,
-            licence_id=grant.licence,
-            path=ENDPOINTS[kind] + "/",
-            secret=daily_lists.credential(engine, grant.licence),
-            priority=Priority.P1,
-            clock=clock,
-            stop=daily_lists.STOP,
-            halt=daily_lists.HALT,
-            decimal=True,
-            preflight=check,
-            before_send=reserve,
-            on_response=arrival,
-            persist_network_backoff=True,
-        )
-        if started is None or not response.status or received is None:
+        try:
+            response = egress.mairui_get(
+                engine=engine,
+                lease=lease,
+                core=core,
+                user_id=grant.owner,
+                licence_id=grant.licence,
+                path=ENDPOINTS[kind] + "/",
+                secret=daily_lists.credential(engine, grant.licence),
+                priority=Priority.P1,
+                clock=clock,
+                stop=daily_lists.STOP,
+                halt=daily_lists.HALT,
+                decimal=True,
+                preflight=check,
+                before_send=reserve,
+                on_response=arrival,
+                on_pre_send_refusal=mark_pre_wire_refusal,
+                persist_network_backoff=True,
+            )
+        except egress.EgressDenied as exc:
+            if claim is not None and pre_wire_refused:
+                request_id, started = claim
+                with engine.begin() as conn:
+                    _finish(conn, request_id, started, "dropped", exc.code, clock(), None)
+            raise
+        if claim is None or not response.status or received is None:
             return "unresolved"
+        request_id, started = claim
         if (
             response.status != 200
             or response.signal is not Signal.OK
@@ -322,7 +363,7 @@ def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime]) 
                 response.signal.value if response.signal is not Signal.OK else "invalid_response"
             )
             with engine.begin() as conn:
-                _finish(conn, attempt, started, "failed", reason, received, response.status)
+                _finish(conn, request_id, started, "failed", reason, received, response.status)
             return reason
         # Canonical decoded JSON, preserving upstream decimal precision. Never store an error body.
         body = json.dumps(response.body, default=str, ensure_ascii=False, allow_nan=False)
@@ -334,12 +375,12 @@ def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime]) 
                 or received < started
                 or received > at
             ):
-                _finish(conn, attempt, started, "failed", "scope_changed", received, 200)
+                _finish(conn, request_id, started, "failed", "scope_changed", received, 200)
                 return "scope_changed"
             conn.execute(
                 raw_payloads.insert().values(
                     id=attempt,
-                    request_id=attempt,
+                    request_id=request_id,
                     endpoint=ENDPOINTS[kind],
                     params_hash=_digest(str(attempt)),
                     fetched_at=received,
@@ -350,7 +391,7 @@ def tick(engine: Engine, core: IngestCore, *, clock: Callable[[], dt.datetime]) 
             )
             conn.execute(
                 calls.update()
-                .where(calls.c.id == attempt, calls.c.requested_at == started)
+                .where(calls.c.id == request_id, calls.c.requested_at == started)
                 .values(http_status=200)
             )
         with engine.begin() as conn:

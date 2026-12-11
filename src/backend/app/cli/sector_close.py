@@ -26,7 +26,10 @@ def main(argv: list[str]) -> int:
     mode.add_argument("--replay-day", type=dt.date.fromisoformat, help="仅重新投影该日已有回执")
     args = parser.parse_args(argv)
     if not args.run_one and args.replay_day is None:
-        print("预演：上海开市日 15:40 起，行业和概念各最多一次。")
+        print(
+            "上海开市日 15:40 为上游发布与读侧基准。17:45 保护窗结束后起受控收件，"
+            "行业和概念各最多一次，每证每日最多两次。次一开市日核验 8080 实收。"
+        )
         return 0
     try:
         settings = get_settings()
