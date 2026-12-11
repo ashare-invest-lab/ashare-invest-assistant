@@ -305,6 +305,7 @@ tests:
   - {"file": "tests/backend/unit/test_g20_t003_mairui_fq_pg.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "isolated PostgreSQL via isolated_pg", "Alembic upgrade head", "fictional 999991-999995", "fake transport; egress guard"], "unverified": false}
   - {"file": "tests/backend/unit/test_gdata_a1b_adjust_factors.py", "group": "parallel", "keywords": ["synthetic payloads", "metadata and OpenAPI only"], "unverified": false}
   - {"file": "tests/backend/unit/test_horizon_adjust_c1_pg.py", "group": "serial_pg", "keywords": ["isolated PG", "fictional Horizon proofs"], "unverified": false}
+  - {"file": "tests/backend/unit/test_adjustment_evidence.py", "group": "parallel", "keywords": ["fictional codes", "fake egress", "local private files"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_adjustment_s1_pg.py", "group": "serial_pg", "keywords": ["isolated PG", "synthetic GBBQ", "two-session atomic replacement"], "unverified": false}
   - {"file": "tests/backend/unit/test_gdata_a1b_adjust_factors_pg.py", "group": "serial_pg", "keywords": ["local isolated PostgreSQL", "CREATE DATABASE per case", "synthetic versions"], "unverified": false}
   - {"file": "tests/backend/unit/test_gdata_c3_report_close.py", "group": "parallel", "keywords": ["fake Connection and monkeypatch", "synthetic daily bars", "no PG/Redis/network"], "unverified": false}
