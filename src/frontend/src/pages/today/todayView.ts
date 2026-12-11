@@ -127,10 +127,24 @@ export const SEC_RE = /^\d{6}\.(?:SH|SZ|BJ)$/;
 export const USER_INPUT_GAP_TEXT = '有信息待补录。';
 const pushLine = (lines: GapLine[], l: GapLine) => { if (!lines.some((x) => x.text === l.text)) lines.push(l); };
 
+const GLOBAL_STRATEGY_BLOCKER_KEYS = new Set([
+  'pipeline.active_instances_missing',
+  'pipeline.version_unavailable',
+  'pipeline.owned_source_or_card_missing',
+  'pipeline.daily_bars_not_ready',
+  'pipeline.owned_market_cache_adapter_missing',
+  'pipeline.analysis',
+]);
+
+function hasGlobalStrategyBlocker(gaps: Gap[]): boolean {
+  return gaps.some((g) => GLOBAL_STRATEGY_BLOCKER_KEYS.has(g.key) || g.key.startsWith('pipeline.runtime_source_gate'));
+}
+
 /**
  * 把日报 gaps 整理成「数据缺口」区：按证券合并（每只一行，最多 10 只），其余为账户/策略级的通用行。
  * - 未知 pipeline code 一律显示兜底文案，不显示原始 code（参数像证券代码时归到该证券行）；
  * - 已在顶部状态条显示的 S6–S8 不在本区重复；
+ * - 存在全局策略/分析阻断键时，折叠同因派生的裸 stocks.<证券> 重述，单股运行/价格缺口不折叠；
  * - account / account.pnl_day 由账户总览（A1/A2）表达；stocks.<证券>.<维度>.<键>、stocks.change_from_previous、market 等不在 today 页展示；
  * - §2.3 未列出、reason 为 user_input_missing 的非 pipeline 缺口显示「有信息待补录。」去 /portfolio/import（§7 ⑦）；
  * - 与 /today.data_gaps 同 key 的项只由 /today 那一行显示（§7 ⑦，如 cash）；
@@ -142,6 +156,7 @@ export function buildReportGaps(
   const bySec = new Map<string, GapLine[]>();
   const general: GapLine[] = [];
   const toSec = (code: string, l: GapLine) => { const lines = bySec.get(code) ?? []; pushLine(lines, l); bySec.set(code, lines); };
+  const foldBareStocks = hasGlobalStrategyBlocker(gaps);
   for (const g of gaps) {
     if (todayKeys.has(g.key)) continue;
     const p = parsePipelineKey(g.key);
@@ -163,7 +178,10 @@ export function buildReportGaps(
     const price = g.key.match(/^account\.(.+)\.price$/);
     if (price && SEC_RE.test(price[1])) { toSec(price[1], { text: '缺现价，按成本估算。' }); continue; }
     const stock = g.key.match(/^stocks\.(.+)$/);
-    if (stock && SEC_RE.test(stock[1])) { toSec(stock[1], { text: '该股无候选信号。' }); continue; }
+    if (stock && SEC_RE.test(stock[1])) {
+      if (!foldBareStocks) toSec(stock[1], { text: '该股无候选信号。' });
+      continue;
+    }
     // §8 c：stocks.<证券>.<维度>.<键> 且 reason 为 user_input_missing → 该证券行「有信息待补录。」去 /portfolio/import；其他 reason 不显示
     const dim = g.key.match(/^stocks\.(\d{6}\.(?:SH|SZ|BJ))\..+$/);
     if (dim) { if (g.reason === 'user_input_missing') toSec(dim[1], { text: USER_INPUT_GAP_TEXT, route: '/portfolio/import' }); continue; }

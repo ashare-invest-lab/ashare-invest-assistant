@@ -1,3 +1,4 @@
+import type { Gap } from '../../api/types';
 import { DIMENSION } from '../../i18n/labels';
 import { labelOf } from '../../lib/explanations';
 
@@ -69,15 +70,10 @@ const PLANNED_UNVERIFIED_PRODUCER = new Set([
   'news:f.ann_risk_count_10d',
 ]);
 
-// 3B / 3D keys without a live producer yet. Any PR wiring a live producer for one
+// Keys without a live producer yet. Any PR wiring a live producer for one
 // of these keys must remove it here (or emit a runtime issue code) in the same PR.
 const PLANNED_NO_PRODUCER = new Set([
   'sector_market:f.market_regime',
-  'fundamental:f.pe_ttm_pit',
-  'fundamental:f.pb_pit',
-  'fundamental:f.roe_ttm_pit',
-  'fundamental:f.debt_ratio_pit',
-  'fundamental:f.ocf_to_np_ttm_pit',
 ]);
 
 export function isPlannedFeatureGap(
@@ -96,4 +92,12 @@ export function isPlannedFeatureGap(
     return PLANNED_NO_PRODUCER.has(pair);
   }
   return false;
+}
+
+// Remove this predicate in the same PR that ships approved G-02 regime parameters.
+export function isPlannedMarketGap(gap: Gap): boolean {
+  return gap.reason === 'no_source'
+    && gap.key === 'market.regime'
+    && gap.message.includes('F25/G-02')
+    && gap.message.includes('参数未批准');
 }

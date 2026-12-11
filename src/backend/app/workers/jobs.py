@@ -86,11 +86,15 @@ from app.workers.daily import (
     ANALYZE,
     RECOVER,
     REPORT,
+    STRATEGY_EVAL,
+    STRATEGY_EVAL_TIME,
     analysis_task,
     final_failure,
     record_intent,
     recover_task,
     report_task,
+    strategy_eval_enabled,
+    strategy_eval_task,
 )
 
 log = logging.getLogger("app.workers.jobs")
@@ -440,6 +444,7 @@ TASKS: Final[dict[str, Task]] = {
     MAIRUI_SNAPSHOT: mairui_snapshot_task,
     ANALYZE: analysis_task,
     REPORT: report_task,
+    STRATEGY_EVAL: strategy_eval_task,
     RECOVER: recover_task,
     PURGE_COOLDOWNS: purge_expired_cooldowns_task,
     PURGE_IMPORT_ROWS: purge_import_rows_task,
@@ -458,6 +463,7 @@ TASKS: Final[dict[str, Task]] = {
 RETRY_TASKS: Final[dict[str, Callable[[Settings, dict[str, Any], BaseException], None]]] = {
     ANALYZE: final_failure,
     REPORT: final_failure,
+    STRATEGY_EVAL: final_failure,
     SYNC_LISTS: _record_master_failure,
     SYNC_CODE_MAP: _record_master_failure,
     RECONCILE_VENDOR: _record_master_failure,
@@ -470,6 +476,7 @@ LOCKED_TASKS: Final = frozenset(
         TRACKING,
         ANALYZE,
         REPORT,
+        STRATEGY_EVAL,
         RECOVER,
         SYNC_LISTS,
         SYNC_CODE_MAP,
@@ -615,6 +622,16 @@ def slot_jobs(settings: Settings, now: dt.datetime) -> list[tuple[str, str, dict
             plan.append(
                 (CLOSE_RECON, recon_slot, {"trade_date": str(bj.date()), "slot": recon_slot}, True)
             )
+    if strategy_eval_enabled(settings):
+        start = dt.datetime.combine(bj.date(), _hhmm(STRATEGY_EVAL_TIME), BEIJING)
+        if start <= bj < start + dt.timedelta(seconds=SLOT_WINDOW_S):
+            from app.reports.service import covered
+
+            with _engine(settings).connect() as conn:
+                if covered(conn, bj.date()):
+                    plan.append((
+                        STRATEGY_EVAL, STRATEGY_EVAL_TIME, {"trade_date": str(bj.date())}, True,
+                    ))
     out = []
     for task, hhmm, args, on_day in plan:
         start = dt.datetime.combine(bj.date(), _hhmm(hhmm), BEIJING)
@@ -640,8 +657,14 @@ def _push(
 def enqueue_daily_task(
     redis_client: redis.Redis, task: str, *, trade_date: str, user_id: str | None = None,
     post_close_bar_recovery: bool = False,
+    settings: Settings | None = None,
 ) -> str:
-    if task not in {ANALYZE, REPORT}:
+    if task == STRATEGY_EVAL:
+        if not strategy_eval_enabled(settings):
+            raise ValueError("strategy_eval_disabled")
+        if post_close_bar_recovery:
+            raise ValueError("strategy_eval_recovery_not_supported")
+    elif task not in {ANALYZE, REPORT}:
         raise ValueError("unknown_daily_phase")
     args: dict[str, Any] = {"trade_date": trade_date}
     if user_id is not None:
@@ -669,11 +692,12 @@ def beat_slots(
     try:
         slots = slot_jobs(settings, now)
         # §9.1：两份恢复意图均先持久化，REPORT 只由 analyze 完成后推送。
+        strategy_enabled = strategy_eval_enabled(settings)
         for task, _, args in slots:
-            if task in {ANALYZE, REPORT}:
+            if task in {ANALYZE, REPORT} or (task == STRATEGY_EVAL and strategy_enabled):
                 record_intent(settings, task, str(args["trade_date"]))
         for task, slot, args in slots:
-            if task == REPORT:
+            if task == REPORT or (task == STRATEGY_EVAL and not strategy_enabled):
                 continue
             if task == MAIRUI_SNAPSHOT:
                 from app.master.daily_delivery import read_grant, request
@@ -692,13 +716,31 @@ def beat_slots(
                 log.info("beat 钟点排程 %s %s", task, slot)
         due: list[bytes] = r.zrangebyscore(DELAYED_KEY, 0, now.timestamp())  # type: ignore[assignment]
         for raw in due:
+            try:
+                task = str(json.loads(raw).get("task", ""))
+            except (ValueError, AttributeError, TypeError):
+                continue
+            if task == STRATEGY_EVAL and not strategy_enabled:
+                continue
             if r.zrem(DELAYED_KEY, raw):  # 多副本时只有一个能移走
                 r.lpush(QUEUE_KEY, raw)
-                queued.append(str(json.loads(raw).get("task", "")))
+                queued.append(task)
     finally:
         if client is None:
             r.close()
     return queued
+
+
+def _strategy_args_valid(args: object) -> bool:
+    if not isinstance(args, dict) or args.keys() - {"trade_date", "user_id"}:
+        return False
+    try:
+        dt.date.fromisoformat(args["trade_date"])
+        if args.get("user_id") is not None:
+            uuid.UUID(args["user_id"])
+    except (KeyError, ValueError, TypeError, AttributeError):
+        return False
+    return True
 
 
 def worker_tick(settings: Settings, client: redis.Redis | None = None) -> list[tuple[str, str]]:
@@ -716,6 +758,12 @@ def worker_tick(settings: Settings, client: redis.Redis | None = None) -> list[t
             try:
                 body = json.loads(raw)  # type: ignore[arg-type]
                 task = str(body["task"])
+                if task == STRATEGY_EVAL and not strategy_eval_enabled(settings):
+                    done.append((STRATEGY_EVAL, "disabled"))
+                    continue
+                if task == STRATEGY_EVAL and not _strategy_args_valid(body.get("args")):
+                    done.append((STRATEGY_EVAL, "bad_payload"))
+                    continue
                 approved_at = None
                 if task == DAILY_BARS_RECOVER:
                     approved_at = parse_recovery_approved_at(body.get("approved_at"))
@@ -835,6 +883,8 @@ def _after_failure(
     attempt: int,
     exc: BaseException,
 ) -> None:
+    if task == STRATEGY_EVAL and not strategy_eval_enabled(settings):
+        return
     final = RETRY_TASKS.get(task)
     if final is None:
         return
