@@ -1,6 +1,6 @@
 # 本机 S2 通达信客户端回执
 
-适用 `aia-local`。数据来源是本机客户端已下载的 `gbbq`，证明强度为客户端旁证级。发起回执的 Windows 计划任务使用现有 WSL 席位，临时写入容器使用已在运行的 worker 镜像。源码、日历和原料均只读绑定，容器使用 `--network none --pull never`，原料及实际回执留在本机。
+适用 `aia-local`。数据来源是本机客户端已下载的 `gbbq`，证明强度为客户端旁证级。回执由 WSL 内的普通用户 `ys0210` 调度，临时写入容器使用已在运行的 worker 镜像。源码、日历和原料均只读绑定，容器使用 `--network none --pull never`，原料及实际回执留在本机。
 
 ## 改动与回滚
 
@@ -8,17 +8,42 @@
 | --- | --- | --- |
 | 原 Compose | 按运行中 worker 标签固定，顺序为 main-live base、dev、现有成交额叠加 | 原三层后追加 `docker-compose.s2-tdx-client.yml`，只重建 worker。回滚时移除第四层，用原三层只重建 worker。 |
 | 挂载 | `aia-local_aia_receipts:/run/aia/receipts:ro`；无 S2 原料挂载 | 既有卷只增 `s2-tdx-client/`。worker 增加 `aia-local_s2_tdx_client:/run/aia/s2-tdx-client:ro`；回滚随第四层撤掉该挂载和两项路径配置，保留两卷文件。 |
-| 定时器 | 无 `AIA-S2-TDX-Client-Receipt` 注册 | 在 Windows 当前会话注册该任务。回滚先停用并注销同名任务；历史回执和归档仍保留。 |
+| 定时器 | 回执任务未启用 | 用 WSL 用户级定时，初始为禁用。回滚移除启用文件及本任务的 crontab 项，历史回执和归档仍保留。 |
 
-先在 GitHub 保全受审版本。选择北京时间 15:00 后至下一开市前的维护窗口。ai.0 在现有授权的维护入口执行，ai.4 核验。记录原各容器 ID、启动时刻、镜像 ID 和健康读数，只输出这些元数据。核对项目、原叠加文件、相同镜像和本机运行树。维护入口需要能按原 Compose 正常加载凭据；禁止复制密钥、改权限或改用另一套凭据。
+先在 GitHub 保全改动清单、执行步骤和回滚步骤。门禁通过且 ai.4 核验后，ai.0 在北京时间 15:00 后至下一开市前执行。沿用受控维护入口，只临时放行原 `aia-local`、固定的原三层和 S2 层、一次仅限 worker 的重建。使用后立即撤回该放行项，恢复原入口范围。核对项目、原叠加文件、镜像和运行树，只记录容器 ID、启动时刻、镜像 ID 和健康读数。沿用现役凭据和现有权限。
 
 ## 安装
 
 1. 用 `docker inspect aia-local-worker-1` 的字段格式化输出取项目名、工作目录、原 env 文件及原叠加列表，记录 worker 旧镜像 ID 和只读卷。原 Compose 工具采用当前运行树的 `deploy/scripts/compose.sh`，以原标签顺序保留原有外部成交额层，S2 层放最后。保持原项目、镜像、配置和绑定；用 `config --services` 与 `config --hash worker` 核对解析，避免打印完整配置。
-2. 以现役 worker 的本地镜像 ID 初始化。确认选中的已有回执卷、当前确无同名任务和目标原料卷，显式创建具名原料卷 `aia-local_s2_tdx_client`。用一次性 `--network none --pull never --user 0:0` 容器挂已有 `aia-local_aia_receipts`，仅在卷根新增 `s2-tdx-client`（root:root、0755）；无需运行其他服务。写入器使用 `volume-subpath=s2-tdx-client`，因此其计划任务只看到该子目录。它还拿到专用原料卷的写挂载。worker 仍从原回执卷只读，并独占 S2 原料的服务端只读挂载。采用固定的宿主安装路径，校验两个脚本及临时 compose 层与 PR 头一致。
-3. 以原三层加 S2 层执行 `up -d --no-deps --pull never --no-build --force-recreate worker`。根据过滤后的容器元数据复核 worker 新 ID、同镜像、健康与两处只读挂载，其余容器 ID 与启动时刻逐一维持原样。重建或核验失败时停用新任务，按原三层回滚 worker，查健康后停报。
-4. 用 [Windows 任务模板](../scripts/s2-tdx-client-task.xml) 生成本机 XML，再执行 `schtasks.exe /Create /TN AIA-S2-TDX-Client-Receipt /XML <绝对 Windows 路径>`。在 XML 解析器里填写现有交互登录用户 SID、Windows `wsl.exe` 绝对路径和参数 `-d <现役发行版> --exec /bin/bash <已安装脚本> <本机 gbbq 文件> <本机交易日历 JSON>`；参数用 Windows 命令行规则转义，保留原始 WSL 路径。起点用下一次时段的 ISO 时间 `YYYY-MM-DDT09:00:00Z`。登记时默认停用，绑定校验通过后用 `schtasks.exe /Change /TN AIA-S2-TDX-Client-Receipt /ENABLE` 启用。每天 09:00 UTC（17:00 北京）起、每分钟一次、15 分钟重复周期，避免随丹佛夏令时移动。使用 `IgnoreNew`，任务最迟 2 分钟终止，允许错过后尝试启动；写入器只在北京交易日 17:00–17:15 之间写入，当日截止后无需补派生。休市或日历无覆盖时停写，日历到期前按既有可信盘历更新。
-5. 发布当天只跑合成验收。此前的手工回执留档，既有 S1 和用户派生保持原入口。生产写入由下一次符合窗口的计划任务开始。
+2. 以现役 worker 的本地镜像 ID 初始化。核对已有回执卷、S2 专用子目录和 `aia-local_s2_tdx_client` 原料卷。回滚已保留的卷和目录经名称、权限核对后可复用。只创建缺失的原料卷或子目录。用一次性 `--network none --pull never --user 0:0` 容器挂已有 `aia-local_aia_receipts`，仅在卷根初始化 `s2-tdx-client`（root:root、0755）。写入器以 `volume-subpath=s2-tdx-client` 访问该子目录，并取得专用原料卷的写挂载。worker 保留原回执卷只读挂载，并独占 S2 原料的服务端只读挂载。采用固定的宿主安装路径，校验写入器、调度包装器及临时 Compose 层与 PR 头一致。
+3. 通过受控入口以原三层加 S2 层执行 `up -d --no-deps --pull never --no-build --force-recreate worker`。根据过滤后的容器元数据复核 worker 新 ID、同镜像、健康与两处只读挂载，其余容器 ID 与启动时刻逐一维持原样。重建或核验失败时先停用定时入口，按原三层回滚 worker，查健康并报 BLOCKED。
+4. 安装调度脚本到与回执写入脚本相同的固定目录。按下节先保持禁用。已有手工回执留档，既有 S1 和用户派生保持原入口。验收使用合成输入，生产写入从下一次符合窗口的定时调用开始。
+
+## WSL 用户级定时
+
+在 `ys0210` 的普通 WSL 会话选择宿主端入口。用户 systemd 总线不可用，采用 [用户 crontab 模板](../scripts/s2-tdx-client.crontab)。它的任务行初始被注释，状态目录里也没有 `enabled`。调度包装器按北京时间 17:00（含）至 17:15（不含）每分钟至多调用一次同一回执脚本。写入器另核交易日和截止时间。两个入口共用用户锁及当分钟标记，避免重叠调用。休市或日历无覆盖停写，主机错过时段后不补跑。
+
+启用前将 `client`、`calendar` 设为本机的绝对 WSL 路径。以下命令仅在门禁与现场核验通过后执行。
+
+```bash
+state="$HOME/.local/state/aia-s2-tdx-client"
+runner=/usr/local/lib/aia-s2-receipt-1210/s2-tdx-client-schedule.sh
+client='/absolute/client/gbbq'
+calendar='/absolute/trading_calendar.json'
+install -d -m 0700 "$state"
+test -f "$client" && test -f "$calendar" && touch "$state/enabled"
+```
+
+- 已有 cron 进程时，用 `crontab -e` 添加模板行、填实路径并只取消该行的注释。保留该用户的其他任务。
+- cron 未运行时，保留该行的注释，由同一用户在稳定的 home 目录启动本任务的等待进程。以下 tmux 使用独立 socket，只托管这一项。WSL 停机后在下一交易时段前按同一命令复起。此入口无需启动系统 cron，亦不修改系统服务。
+
+```bash
+tmux -L aia-s2-tdx new-session -d -s s2-tdx-client -c "$HOME" \
+  /bin/bash -c 'exec /bin/bash "$1" --watch "$2" "$3" "$4" >>"$2/receipt.log" 2>&1' \
+  _ "$runner" "$state" "$client" "$calendar"
+```
+
+停用先执行 `if test -f "$state/enabled"; then mv -- "$state/enabled" "$state/disabled"; fi`，再在 `crontab -e` 中仅注释或删除带 `# aia-s2-tdx-client` 的任务行。等待已进入写入器的单次调用退出，用户等待进程将在下一分钟退出。回滚随后移除 S2 Compose 层并用原三层恢复 worker，保留回执卷、原料卷和历史数据。
 
 ## 回执和核验
 

@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import shutil
+import socket
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -438,10 +440,13 @@ def test_gateway_envelopes_private_no_store(gw_repo: Path, loc: str) -> None:
 
 @pytest.mark.parametrize("rel,line", [(cgl.NGINX_CONF, "  proxy_cache_path /tmp/c keys_zone=c:1m;\n"),
                                       (cgl.LIMITS_PROD, "proxy_cache_path /tmp/c keys_zone=c:1m;\n")])
-def test_proxy_cache_forbidden(gw_repo: Path, rel: str, line: str) -> None:
+def test_proxy_cache_forbidden(gw_repo: Path, rel: str, line: str, monkeypatch: pytest.MonkeyPatch) -> None:
     anchor = "  include /etc/nginx/aia-limits.conf;\n" if rel == cgl.NGINX_CONF else "limit_req_zone $aia_search_key"
     _sub(gw_repo, rel, anchor, line + anchor if rel == cgl.NGINX_CONF else line + anchor)
+    connect = Mock(side_effect=AssertionError("static cache validation must not connect"))
+    monkeypatch.setattr(socket.socket, "connect", connect)
     assert any("不得启用 proxy_cache" in e for e in cgl.check_search(gw_repo))
+    connect.assert_not_called()
 
 
 # ---------- T-A04 ⑥⑦：proxy_connect_timeout ≤ 5s + 502/504 统一错误页（规则 9）----------
