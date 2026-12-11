@@ -8,7 +8,7 @@ import uuid
 from collections.abc import Callable, Iterable, Set
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from redis.exceptions import RedisError
 from sqlalchemy import Connection, Engine, func, or_, select
@@ -20,13 +20,22 @@ from app.db.tables.market import daily_bars, trading_calendar
 from app.db.tables.realtime import pipeline_runs
 from app.ingest import daily_bars as fetcher
 from app.ingest import daily_lists, runtime
+from app.ingest.daily_bars_empty import proven_b1_attempts
 from app.ingest.daily_bars_plan import BACKFILL_LATEST_START, BEIJING
 from app.ingest.egress import single_egress
 from app.marketdata import daily_bars_outbox as intents
 from app.marketdata import daily_bars_recovery as recovery
-from app.marketdata.daily_bars import daily_universe
+from app.marketdata.daily_bars import _approved_owners, daily_universe
 from app.marketdata.daily_bars_recovery import digest, prior_attempts
 from app.marketdata.daily_finality import final_at
+from app.marketdata.daily_snapshot import active_licence_id
+from app.marketdata.local_daily_reference import replaceable_local_day
+from app.master.vendor import licence_available
+
+if TYPE_CHECKING:
+    from redis import Redis
+
+    from app.config import Settings
 
 
 @dataclass(frozen=True, order=True)
@@ -195,7 +204,7 @@ class GapfillInputs:
         classified = self.classify(conn, now, only=cell)
         if classified is None:
             return None
-        return cell in classified[0] and self.outstanding(conn, cell, current)
+        return cell in classified[0] and self.outstanding(conn, cell, current, now=now)
 
     def held(self, halt: Path, now: dt.datetime) -> bool:
         try:
@@ -210,7 +219,8 @@ class GapfillInputs:
         )
 
     def outstanding(
-        self, conn: Connection, cell: DailyGap, current: uuid.UUID | None
+        self, conn: Connection, cell: DailyGap, current: uuid.UUID | None,
+        *, now: dt.datetime | None = None,
     ) -> bool | None:
         """Recheck SE1 and queued/attempted work while holding the shared egress lease."""
         sent = self.requested(conn, cell.owner, cell.day)
@@ -224,12 +234,17 @@ class GapfillInputs:
                 daily_bars.c.code == cell.code,
                 daily_bars.c.trade_date == cell.day,
                 daily_bars.c.adj_type == "none",
+                ~replaceable_local_day(),
             )
             .limit(1)
         )
         if exists is not None:
             return False
-        attempted = prior_attempts(conn, cell.owner, cell.day)
+        parents = proven_b1_attempts(
+            conn, owner=cell.owner, licence=cell.licence, codes=[cell.code], day=cell.day,
+            now=now, exclude_outbox_id=current,
+        ) if now is not None else {}
+        attempted = prior_attempts(conn, cell.owner, cell.day, exempt_settled=parents)
         if attempted is None:
             return None
         if cell.code in attempted:
@@ -281,6 +296,66 @@ class GapfillInputs:
             if not isinstance(codes, list) or cell.code in codes:
                 return False
         return True
+
+
+def production_gapfill_inputs(
+    settings: Settings, redis_client: Redis,
+    *, original: OriginalRequests | None = None,
+) -> GapfillInputs:
+    """Observe today's personal pools using the same licences and finality as the consumer."""
+    def scan(conn: Connection, now: dt.datetime) -> Iterable[Observation]:
+        local = now.astimezone(BEIJING)
+        day = local.date()
+        if not dt.time(19) <= local.time() < BACKFILL_LATEST_START or not conn.scalar(
+            select(trading_calendar.c.is_open).where(trading_calendar.c.date == day)
+        ):
+            return
+        close = dt.datetime.combine(day, dt.time(15), BEIJING)
+        b = daily_bars.c
+        for owner in _approved_owners(conn):
+            grant = fetcher.read_daily_bars_grant(now=now, user_id=owner)
+            if (
+                not intents.valid_grant(grant, owner, now)
+                or grant.licence_id != active_licence_id(conn, owner, now)
+            ):
+                continue
+            codes = daily_universe(conn, owner, day)
+            stored = {
+                row.code: row for row in conn.execute(select(
+                    b.code, b.source, b.source_licence_id, b.fetched_at,
+                    replaceable_local_day().label("replaceable"),
+                ).where(b.code.in_(codes), b.trade_date == day, b.adj_type == "none"))
+            }
+            for code in codes:
+                cell = DailyGap(owner, day, code, grant.licence_id)
+                row = stored.get(code)
+                if row is None:
+                    yield Observation(cell, "missing", "daily_bar_missing")
+                elif row.source == "mairui" and row.source_licence_id == cell.licence:
+                    if row.fetched_at is not None and close <= row.fetched_at < final_at(day):
+                        yield Observation(cell, "early_not_final", "early_bar")
+                else:
+                    yield Observation(
+                        cell, "missing" if row.replaceable else "undetermined",
+                        "daily_bar_missing" if row.replaceable else "daily_row_unreadable",
+                    )
+
+    def requested(conn: Connection, owner: uuid.UUID, day: dt.date) -> Set[str] | None:
+        if day > recovery.DAY:
+            return set()
+        return original(conn, owner, day) if original is not None else None
+
+    def quota(conn: Connection, cell: DailyGap, now: dt.datetime) -> QuotaEvidence | None:
+        if not licence_available(conn, cell.licence, now):
+            return None
+        return QuotaEvidence(
+            day=now.astimezone(BEIJING).date(), licence=cell.licence, rule="rate_only",
+            reference="config/ingest.yaml:licences.tier_per_minute", daily_history_allowed=True,
+        )
+
+    return GapfillInputs(scan, requested, lambda: bool(redis_client.exists(
+        settings.ingest_paused_key,
+    )), quota)
 
 
 def budget(conn: Connection, cell: DailyGap, inputs: GapfillInputs, now: dt.datetime) -> int | None:
@@ -395,7 +470,7 @@ def enqueue_gaps(
             }
             if _pause(conn, scope, now) or not _authorized(conn, scope, grant, now):
                 continue
-            if not inputs.outstanding(conn, cell, None):
+            if not inputs.outstanding(conn, cell, None, now=now):
                 continue
             stamp = fetcher._stamp(clock).astimezone(BEIJING)
             if (

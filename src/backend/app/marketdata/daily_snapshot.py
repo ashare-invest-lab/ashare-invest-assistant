@@ -22,6 +22,7 @@ from app.features.horizon_adjust_identity import horizon_hash_v1
 from app.features.horizon_adjust_publication import report_selection
 from app.features.horizon_zero_events import identifier, stamp
 from app.marketdata.daily_bars import TDX_LOCAL_SOURCE, daily_universe
+from app.marketdata.daily_finality import BACKFILL_LATEST_START, final_at
 from app.marketdata.daily_finality import FINAL_AFTER as FINAL_AFTER
 from app.replay.baseline import manifest_hash
 from app.reports.service import covered
@@ -44,6 +45,31 @@ def _at(day: dt.date, clock: dt.time) -> dt.datetime:
 def report_bar_cutoff(day: dt.date, generated_at: dt.datetime) -> dt.datetime:
     """A delayed report cannot extend the trading day's analysis window."""
     return min(generated_at, _at(day, ANALYZE_AS_OF))
+
+
+def same_day_bar_cutoff(
+    day: dt.date, generated_at: dt.datetime, *, post_close_bar_recovery: bool = False,
+) -> dt.datetime:
+    if post_close_bar_recovery and generated_at.astimezone(BEIJING).date() == day:
+        return min(generated_at, _at(day, BACKFILL_LATEST_START))
+    return report_bar_cutoff(day, generated_at)
+
+
+def visible_final_bar_times(
+    conn: Connection, owner: uuid.UUID, day: dt.date, codes: set[str], now: dt.datetime, *,
+    post_close_bar_recovery: bool = False,
+) -> dict[str, dt.datetime]:
+    if not codes or (licence := active_licence_id(conn, owner, now)) is None:
+        return {}
+    cutoff = same_day_bar_cutoff(day, now, post_close_bar_recovery=post_close_bar_recovery)
+    b = daily_bars.c
+    rows = conn.execute(select(b.code, b.fetched_at).where(
+        b.code.in_(codes), b.trade_date == day, b.adj_type == "none", b.source == "mairui",
+        b.source_licence_id == licence, b.fetched_at >= final_at(day),
+        b.fetched_at <= cutoff,
+        b.is_suspended.is_(False), b.close > 0,
+    ))
+    return dict(rows.all())
 
 
 def _as_str(value: object) -> str | None:
@@ -80,7 +106,8 @@ def _issue_code(issue: str) -> str | None:
 
 
 def daily_bars_ready(
-    conn: Connection, owner: uuid.UUID, trade_date: dt.date
+    conn: Connection, owner: uuid.UUID, trade_date: dt.date, *,
+    now: dt.datetime | None = None, post_close_bar_recovery: bool = False,
 ) -> tuple[bool, tuple[str, ...]]:
     rows = conn.execute(
         select(pipeline_runs)
@@ -97,6 +124,7 @@ def daily_bars_ready(
         if isinstance(row.stats, dict) and (
             row.stats.get("window_trading_days") is not None
             or row.stats.get("batch_kind") == "backfill"
+            or "b1_retry" in row.stats or "codes_filter" in row.stats
         ):
             continue
         uid = _stats_user(row.stats)
@@ -116,6 +144,16 @@ def daily_bars_ready(
         code = _issue_code(issue)
         if code in universe:
             carried.append(issue)
+    if now is not None:
+        missing = {
+            issue[len(_MISSING_PREFIX):] for issue in carried if issue.startswith(_MISSING_PREFIX)
+        }
+        repaired = visible_final_bar_times(
+            conn, owner, trade_date, missing, now, post_close_bar_recovery=post_close_bar_recovery,
+        )
+        carried = [issue for issue in carried if issue not in {
+            _MISSING_PREFIX + code for code in repaired
+        }]
     return True, tuple(sorted(set(carried)))
 
 
@@ -303,7 +341,8 @@ class DailySource:
 
 
 def prepare_owned_snapshot(
-    conn: Connection, owner: uuid.UUID, trade_date: dt.date, *, now: dt.datetime | None = None
+    conn: Connection, owner: uuid.UUID, trade_date: dt.date, *, now: dt.datetime | None = None,
+    post_close_bar_recovery: bool = False,
 ) -> tuple[DailySource | None, tuple[str, ...]]:
     is_open = covered(conn, trade_date)
     if not is_open:
@@ -322,6 +361,18 @@ def prepare_owned_snapshot(
     if now is None:
         now = dt.datetime.now(dt.UTC)
     active = active_licence_id(conn, owner, now)
+    day_cutoff = same_day_bar_cutoff(
+        trade_date, now, post_close_bar_recovery=post_close_bar_recovery,
+    )
+
+    def bar_cutoff(row: object) -> dt.datetime:
+        if (
+            post_close_bar_recovery and _col(row, "trade_date") == trade_date
+            and _col(row, "source") == "mairui" and active is not None
+            and _col(row, "source_licence_id") == active
+        ):
+            return day_cutoff
+        return as_of
 
     for code in codes:
         board = boards.get(code)
@@ -353,14 +404,14 @@ def prepare_owned_snapshot(
         if (
             isinstance(fetched, dt.datetime)
             and fetched.tzinfo is not None
-            and fetched > as_of
+            and fetched > bar_cutoff(today)
         ):
             omitted.append({"security_code": code, "issue": f"daily_bars_after_asof:{code}"})
             continue
         bars: list[dict[str, Any]] = []
         gaps: list[dict[str, str]] = []
         for row in rows:
-            if not _col(row, "source") or not _include_historical(row, as_of):
+            if not _col(row, "source") or not _include_historical(row, bar_cutoff(row)):
                 continue
             if _is_placeholder(row):
                 gaps.append(_gap_item(row))
@@ -389,7 +440,7 @@ def prepare_owned_snapshot(
             i for i in instruments
             if i["bars"] and all(
                 r.source == "mairui" and r.source_licence_id == active and r.fetched_at <= cutoff
-                for r in grouped[i["security_code"]] if _include_historical(r, as_of)
+                for r in grouped[i["security_code"]] if _include_historical(r, bar_cutoff(r))
             )
         ]
         freeze(conn, owner, active, licensed, sessions, cutoff, selected=selected)
@@ -454,9 +505,12 @@ def store_owned_snapshot(conn: Connection, owner: uuid.UUID, source: DailySource
 
 
 def build_owned_snapshot(
-    conn: Connection, owner: uuid.UUID, trade_date: dt.date, *, now: dt.datetime | None = None
+    conn: Connection, owner: uuid.UUID, trade_date: dt.date, *, now: dt.datetime | None = None,
+    post_close_bar_recovery: bool = False,
 ) -> tuple[uuid.UUID | None, tuple[str, ...]]:
-    source, issues = prepare_owned_snapshot(conn, owner, trade_date, now=now)
+    source, issues = prepare_owned_snapshot(
+        conn, owner, trade_date, now=now, post_close_bar_recovery=post_close_bar_recovery,
+    )
     if source is None:
         return None, issues
     store_owned_snapshot(conn, owner, source)
