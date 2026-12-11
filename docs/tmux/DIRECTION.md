@@ -1195,3 +1195,7 @@ ai.3 不换 mcode，改为 Antigravity 的 Gemini 4 Carbon high：`agy --dangero
 - 草案 ed7904eb：八席模型/启动命令、ai.0 独占运行树、实现人不自验、回执链 PASS。
 - 必改 4 条见 docs/tmux/reviews/ROLES-v2-review-1210.md：①组长任何实现代码都交实现席；②红线与合入门禁写成明确条款；③换模以 qwatch 自动切为主流程，写清手动接管条件和 ai.7 接任时的回执地址/署名/合入权限；④ai.3/ai.6/ai.7 的 CI、大 diff、代反证各定唯一负责人。
 - 这几处及全文同口径处一并改，出 v2.1 推同一路径；回报「ai.5｜ROLES-V2.1｜DONE｜<sha>」，编排者复核后替换 ROLES.md。低优先，不挤主线（S2-T 真调、#932）。
+
+## 2026-12-10 22:25 MST ROLES v2.2 生效（编排者）
+- v2.1（6a520124）复核剩 4 处小口径（清 HALT 引威胁模型、重启回执发当值组长、代反证「限额或满载」、qwatch 失败通知 ai.7 及接任前先核 ai:0.5 页脚），编排者已直接改成 v2.2。
+- docs/tmux/ROLES.md 现为 v2.2，旧版存 ROLES-v1-archive-1210.md，草案文件已删。各席按新 ROLES 执行；组员下次开会话或压缩后读自己那一席即可，不用为此专门重启。
