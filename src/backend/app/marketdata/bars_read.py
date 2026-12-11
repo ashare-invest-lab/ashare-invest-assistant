@@ -121,7 +121,7 @@ class BarsResponse(BaseModel):
             if missing <= declared:
                 return result
         raise ValueError(
-            "missing volume or amount requires 1m bars, BJ price-only rows, "
+            "volume and amount are nullable only for 1m bars, BJ price-only rows, "
             "or a partial index response with matching no_source gaps"
         )
 
