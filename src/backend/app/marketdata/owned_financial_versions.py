@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import datetime as dt
+import uuid
 from collections import defaultdict
 from collections.abc import Sequence
-from decimal import Decimal, InvalidOperation
-from typing import TYPE_CHECKING
+from decimal import Decimal, InvalidOperation, localcontext
+from typing import TYPE_CHECKING, Any, Final
 
 from sqlalchemy import (
     Boolean,
@@ -25,7 +26,7 @@ from sqlalchemy import (
     table,
 )
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.exc import NoSuchTableError
+from sqlalchemy.exc import NoInspectionAvailable, NoSuchTableError
 
 from app.marketdata.daily_finality import BEIJING
 from app.schemas.enums import ReportPeriod
@@ -97,6 +98,15 @@ _INCOME_ENDPOINTS = tuple(
     for placeholder in ("{code}", "{code.市场}", "{股票代码}")
     for suffix in ("", "/")
 )
+
+#: The daily-report feature derived here, with the unit its catalog entry declares.
+NP_YOY_KEY: Final = "f.np_yoy_latest"
+NP_YOY_UNIT: Final = "pct"
+#: The provenance this feature's PIT rule names; both periods have to be visible.
+NP_YOY_PIT_BASIS: Final = "next_trading_day(plrq) 09:30"
+NP_YOY_CALC_VERSION: Final = "np-yoy-pit-v1"
+#: Significant digits of the ratio; it is never rounded to a shorter scale here.
+_YOY_PRECISION: Final = 28
 
 
 def _profit(row: RowMapping) -> Decimal | None:
@@ -243,7 +253,7 @@ def select_financial_versions(
                 (row["issuer_id"], row["security_class"]), row
             )
 
-    result = []
+    selected: list[tuple[RowMapping, Decimal | None, dt.datetime]] = []
     for versions in periods.values():
         if len(versions) != 1:
             continue
@@ -254,19 +264,168 @@ def select_financial_versions(
             continue
         opening = openings[row["announce_date"]]
         value = _profit(row) if not row["is_restated"] or row["has_predecessor"] else None
+        selected.append((row, value, max(row["reader_available_at"], opening)))
+
+    known = {
+        (row["code"], row["period_end"], row["report_period"]): (value, available_at)
+        for row, value, available_at in selected
+    }
+    result = []
+    for row, value, available_at in selected:
+        values: dict[str, VersionValue] = {"net_profit": VersionValue(value, "yuan")}
+        earlier = _prior_period(known, row)
+        if earlier is not None:
+            prior_value, prior_available_at = earlier
+            if value is not None and prior_value is not None and prior_value > 0:
+                values["net_profit_yoy_pct"] = VersionValue(
+                    _yoy_pct(value, prior_value),
+                    NP_YOY_UNIT,
+                    dependency_available_at=(available_at, prior_available_at),
+                )
         result.append(
             FinancialVersion(
                 code=row["code"],
                 licence_id=row["source_licence_id"],
                 first_seen_at=row["first_seen_at"],
                 fetched_at=row["fetched_at"],
-                available_at=max(row["reader_available_at"], opening),
+                available_at=available_at,
                 version_id=str(row["id"]),
                 period_end=row["period_end"],
                 report_period=ReportPeriod(row["report_period"]),
                 announce_date=row["announce_date"],
                 is_restated=row["is_restated"],
-                values={"net_profit": VersionValue(value, "yuan")},
+                values=values,
             )
         )
     return result
+
+
+def _prior_period(
+    known: dict[tuple[str, dt.date, str], tuple[Decimal | None, dt.datetime]],
+    row: RowMapping,
+) -> tuple[Decimal | None, dt.datetime] | None:
+    """The same security's, same report period's visible version one year earlier."""
+    period_end = row["period_end"]
+    try:
+        prior_end = period_end.replace(year=period_end.year - 1)
+    except ValueError:
+        # 29 February has no same day a year earlier.
+        return None
+    return known.get((row["code"], prior_end, row["report_period"]))
+
+
+def _yoy_pct(current: Decimal, prior: Decimal) -> Decimal:
+    """Year-on-year change in percentage points, from a positive prior period."""
+    with localcontext() as ctx:
+        ctx.prec = _YOY_PRECISION
+        return (current - prior) / prior * Decimal(100)
+
+
+def _text(number: Decimal) -> str:
+    fixed = format(number, "f")
+    return fixed.rstrip("0").rstrip(".") if "." in fixed else fixed
+
+
+def _prior_version(
+    rows: Sequence[FinancialVersion], current: FinancialVersion
+) -> FinancialVersion | None:
+    """The visible version one year earlier that carries the same report period."""
+    try:
+        prior_end = current.period_end.replace(year=current.period_end.year - 1)
+    except ValueError:
+        return None
+    for row in rows:
+        if row.period_end == prior_end and row.report_period == current.report_period:
+            return row
+    return None
+
+
+def _np_yoy_item(
+    current: FinancialVersion, prior: FinancialVersion | None, day: dt.date
+) -> dict[str, Any] | None:
+    """One scalar item with its complete provenance, a null figure included."""
+    current_np = current.values["net_profit"].value
+    value: str | None = None
+    null_reason: str | None = None
+    if current_np is None:
+        null_reason = "current_net_profit_unavailable"
+    elif prior is None:
+        null_reason = "prior_period_unavailable"
+    else:
+        prior_np = prior.values["net_profit"].value
+        if prior_np is None or prior_np <= 0:
+            null_reason = "prior_net_profit_not_positive"
+        else:
+            value = _text(_yoy_pct(current_np, prior_np))
+    announce = current.announce_date
+    first_seen = current.first_seen_at
+    available = current.available_at
+    if prior is not None:
+        if prior.announce_date is not None and (
+            announce is None or prior.announce_date > announce
+        ):
+            announce = prior.announce_date
+        first_seen = max(first_seen, prior.first_seen_at)
+        available = max(available, prior.available_at)
+    if announce is None:
+        # The reader never yields a version without its announcement day.
+        return None
+    basis: dict[str, Any] = {
+        "period": current.period_end.isoformat(),
+        "plrq": announce.isoformat(),
+        "versions": [current.version_id] + ([prior.version_id] if prior is not None else []),
+        "pit_basis": NP_YOY_PIT_BASIS,
+        "calc_version": NP_YOY_CALC_VERSION,
+        "first_seen_at": first_seen.isoformat(),
+        "available_from": available.isoformat(),
+    }
+    if null_reason is not None:
+        basis["null_reason"] = null_reason
+    return {
+        "feature_key": NP_YOY_KEY,
+        "key": NP_YOY_KEY,
+        "unit": NP_YOY_UNIT,
+        "value": value,
+        "date": day.isoformat(),
+        "available_at": available.isoformat(),
+        "basis": basis,
+    }
+
+
+def latest_np_yoy_scalars(
+    conn: Connection,
+    owner: uuid.UUID,
+    licence_id: uuid.UUID | None,
+    codes: Sequence[str],
+    *,
+    as_of: dt.datetime,
+) -> dict[str, list[dict[str, Any]]]:
+    """The owner's latest visible net-profit year-on-year figure for each security.
+
+    Every item carries the seven provenance keys financial_pit verifies, also when the figure
+    itself is null: a missing or non-positive prior period is then disclosed as an upstream
+    null reason instead of an unproven receipt.
+    """
+    from app.marketdata.owned_readers import FinancialWindow, ReadScope
+
+    if licence_id is None or not codes:
+        return {}
+    scope = ReadScope(owner, licence_id, as_of)
+    try:
+        versions = select_financial_versions(
+            conn, scope, tuple(codes), as_of=as_of, window=FinancialWindow()
+        )
+    except NoInspectionAvailable:
+        # A connection that cannot be inspected reads nothing, as a missing table does.
+        return {}
+    grouped: dict[str, list[FinancialVersion]] = {}
+    for version in versions:
+        grouped.setdefault(version.code, []).append(version)
+    day = as_of.astimezone(BEIJING).date()
+    scalars: dict[str, list[dict[str, Any]]] = {}
+    for code, rows in grouped.items():
+        current = max(rows, key=lambda row: row.period_end)
+        item = _np_yoy_item(current, _prior_version(rows, current), day)
+        if item is not None:
+            scalars[code] = [item]
+    return scalars
