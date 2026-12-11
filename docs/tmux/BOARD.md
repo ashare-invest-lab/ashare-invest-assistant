@@ -355,3 +355,4 @@
 2026-12-10 21:01 MST｜ROLES-V2-XCHECK-1210｜WIP（已派）｜ai.7 首单（send id=be274cd8）：只读对证草案 v0 各席依据（done/ROLES-V2-1210/ROLES-v2-draft.v0.md），列不实／矛盾点，并写 10 行以内组长预备在途清单。｜pane/ROLES-V2-XCHECK-1210.md
 2026-12-10 21:01 MST｜MISTAKES-DIGEST-1210｜WIP（已派）｜ai.6 首单（send id=e4114f1f）：rules/MISTAKES.md 不存在，从 BOARD（12-09 20:00 后）与 handoff 摘今日错题与坑，分五类、每条「现象｜后果｜规矩｜出处」，≤60 行。｜pane/MISTAKES-DIGEST-1210.md
 2026-12-10 21:00 MST｜ai.6／ai.7 就位｜DONE｜ai.6（id=bb957995）、ai.7（id=daeec67a）回执就位，均已接到首单在做（capture 核：ai.6 正读 BOARD，ai.7 正读单卡）。坑：ai.6 回执头显示 from:%4（ai.3 的窗格号），疑 opencode 环境 TMUX_PANE 继承有误——识别 ai.6 回执以正文「ai.6｜」为准，不以 from 窗格号为准。
+2026-12-10 21:00 MST｜MISTAKES-DIGEST-1210｜DONE（组长已核）｜ai.6（send id=caf22a79）：36 条五类（派单与回执 8／CI 与 PR 正文 8／工作目录 4／评审与核验 6／环境权限 10），每条带出处，抽核属实；草案 v2 改为接单前对照本摘要。ai.6 第二单 BOARD-SYNC-1210（两份 BOARD 对账，只读）已派。｜done/MISTAKES-DIGEST-1210/digest.md、pane/BOARD-SYNC-1210.md
