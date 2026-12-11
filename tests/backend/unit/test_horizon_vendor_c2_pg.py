@@ -53,7 +53,7 @@ PREV = D1 - timedelta(days=1)
 FRI = PREV - timedelta(days=3)
 SAT = FRI + timedelta(days=1)
 SUN = SAT + timedelta(days=1)
-NOW = stamp(D2)
+NOW = stamp(D2, 21)
 FETCHED = stamp(D2, 16)
 r = raw_payloads.c
 v = af.versions.c
@@ -92,8 +92,8 @@ def _bar(day: date, close: str = "40", code: str = CODE, **extra: object) -> dic
 
 
 def _clock(monkeypatch: pytest.MonkeyPatch, anchor: date = D2) -> None:
-    monkeypatch.setattr(af, "_persisted_at", lambda _: stamp(anchor))
-    monkeypatch.setattr(publication, "_seen_committed_at", lambda _: stamp(anchor, 21))
+    monkeypatch.setattr(af, "_persisted_at", lambda _: stamp(anchor, 21))
+    monkeypatch.setattr(publication, "_seen_committed_at", lambda _: stamp(anchor, 22))
 
 
 def _persist_zero(engine: Engine, days: tuple[date, ...] = (PREV, D1, D2)) -> Any:
