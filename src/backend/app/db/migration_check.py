@@ -205,6 +205,26 @@ def _require_empty_index_projection_visibility(conn: Connection | None) -> None:
         )
 
 
+def _require_empty_financial_capital(conn: Connection | None) -> None:
+    if conn is None or not conn.in_transaction():
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0060: online migration transaction required"
+        )
+    try:
+        conn.execute(text("LOCK TABLE market.financial_capital_versions IN ACCESS EXCLUSIVE MODE"))
+        safe = conn.execute(text(
+            "SELECT current_setting('transaction_isolation') = 'read committed' "
+            "AND NOT row_security_active('market.financial_capital_versions') "
+            "AND NOT EXISTS (SELECT 1 FROM market.financial_capital_versions)"
+        )).scalar_one()
+    except SQLAlchemyError:
+        raise MigrationLineageError("UNSAFE_DOWNGRADE_0060: capital check failed") from None
+    if safe is not True:
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0060: capital versions are not provably empty; keep 0060"
+        )
+
+
 def require_safe_downgrade(conn: Connection | None, steps: Iterable[MigrationStep]) -> None:
     """Guard the entire resolved plan before any DDL, even for a one-shot iterable."""
     removed = {
@@ -216,6 +236,8 @@ def require_safe_downgrade(conn: Connection | None, steps: Iterable[MigrationSte
         _require_empty_index_projection_visibility(conn)
     if "0056" in removed:
         _require_empty_financial_versions(conn)
+    if "0060" in removed:
+        _require_empty_financial_capital(conn)
     if "0055" in removed:
         _require_empty_index_bars(conn)
     if "0054" in removed:

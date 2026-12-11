@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 from collections.abc import Callable
+from typing import cast
 
 from sqlalchemy import Engine
 
@@ -12,6 +13,7 @@ from app.config import Settings
 from app.db.engine import engine_for
 from app.ingest import egress, income_statement_raw, runtime
 from app.ingest.core import IngestCore
+from app.marketdata.financial_report_receipts import DatasetKind
 from app.workers import ingest
 
 
@@ -33,13 +35,16 @@ def _line(captured: income_statement_raw.Captured) -> str:
 
 
 def _batch(
-    engine: Engine, core: IngestCore, listed: str, moment: Callable[[], dt.datetime]
+    engine: Engine, core: IngestCore, listed: str, moment: Callable[[], dt.datetime],
+    *, dataset_kind: DatasetKind,
 ) -> int:
     """capture --codes C1,C2,...: one line per requested security, refusals named."""
     codes = [code.strip() for code in listed.split(",") if code.strip()]
     stopped: income_statement_raw.IncomeStatementError | None = None
     try:
-        outcomes = income_statement_raw.capture_income_statements(engine, core, codes, moment)
+        outcomes = income_statement_raw.capture_income_statements(
+            engine, core, codes, moment, dataset_kind=dataset_kind,
+        )
     except income_statement_raw.BatchStoppedError as exc:
         # What the batch captured before the stop is still reported, then the refusal.
         outcomes, stopped = exc.outcomes, exc
@@ -72,11 +77,14 @@ def main(
     """
     parser = argparse.ArgumentParser(prog="income-statement-raw", allow_abbrev=False)
     parser.add_argument("action", choices=("capture",))
+    parser.add_argument("--dataset", choices=("income", "balance", "cashflow", "capital"),
+                        default="income")
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--code")
     target.add_argument("--codes")
     args, unknown = parser.parse_known_args(argv)
     moment = clock or _clock
+    dataset_kind = cast(DatasetKind, args.dataset)
     try:
         if unknown:
             raise income_statement_raw.IncomeStatementError(
@@ -97,13 +105,15 @@ def main(
             cfg=cfg.business.ingest.licences, engine=engine
         )
         if args.codes is not None:
-            return _batch(engine, core, args.codes, moment)
+            return _batch(engine, core, args.codes, moment, dataset_kind=dataset_kind)
         if args.code is None:
             # Unreachable: the group above requires one of the two.
             raise income_statement_raw.IncomeStatementError(
                 "income_statement_argument_not_accepted"
             )
-        captured = income_statement_raw.capture_income_statement(engine, core, args.code, moment)
+        captured = income_statement_raw.capture_income_statement(
+            engine, core, args.code, moment, dataset_kind=dataset_kind,
+        )
         print(_line(captured))
         return 0
     except income_statement_raw.IncomeStatementError as exc:

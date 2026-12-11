@@ -1,4 +1,4 @@
-"""Owner-scoped income statement receipts: record what one licence actually received.
+"""Append-only receipts of the financial disclosures received under one licence.
 
 One response of the HS income statement endpoint is one piece of evidence.
 :func:`record_income_receipt` stores it under the licence that obtained it, append-only: one
@@ -21,12 +21,13 @@ import re
 import uuid
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Any, Final, cast
+from typing import Any, Final, Literal, cast
 
-from sqlalchemy import Connection, select
+from sqlalchemy import Connection, func, select
 
 from app.db.tables.licences import user_data_licences
 from app.db.tables.market import (
+    financial_capital_versions,
     financial_report_versions,
     reader_ingest_batches,
     reader_ingest_receipts,
@@ -36,13 +37,36 @@ from app.schemas.enums import ReportPeriod
 
 SOURCE: Final = "mairui"
 DATASET: Final = "financial_report"
+type ReportType = Literal["income", "balance", "cashflow"]
+type DatasetKind = Literal["income", "balance", "cashflow", "capital"]
+
+REPORT_VALUE_FIELDS: Final[dict[ReportType, tuple[tuple[str, str], ...]]] = {
+    "income": (("net_profit", "gsmgsyzzdjlr"),),
+    "balance": (
+        ("parent_equity", "gsmgdqsyhj"),
+        ("total_liabilities", "fzhj"),
+        ("total_assets", "zczj"),
+    ),
+    "cashflow": (("ocf_subtotal", "jyhdcsdxjlxj"), ("ocf_net", "jyhdcsdxjlje")),
+}
+CAPITAL_FIELD: Final = "zgb"
+
+
+def endpoint_template_for(dataset_kind: DatasetKind) -> str:
+    return f"/hsstock/financial/{dataset_kind}/{{code}}"
+
+
+def receipt_endpoints(dataset_kind: DatasetKind) -> frozenset[str]:
+    return frozenset(
+        f"/hsstock/financial/{dataset_kind}/{placeholder}{suffix}"
+        for placeholder in ("{code}", "{code.市场}", "{股票代码}")
+        for suffix in ("", "/")
+    )
+
+
 ENDPOINT_TEMPLATE: Final = "/hsstock/financial/income/{code}"
 #: The income statement templates a receipt may name; the formal reader accepts exactly these.
-INCOME_ENDPOINTS: Final[frozenset[str]] = frozenset(
-    "/hsstock/financial/income/" + placeholder + suffix
-    for placeholder in ("{code}", "{code.市场}", "{股票代码}")
-    for suffix in ("", "/")
-)
+INCOME_ENDPOINTS: Final = receipt_endpoints("income")
 NORMALIZATION: Final = "income-v1"
 #: The source names no issuer and no share class, so the identity is its own subject.
 ISSUER_PREFIX: Final = "hsstock:"
@@ -87,6 +111,14 @@ class IncomeVersion:
 
 
 @dataclass(frozen=True)
+class CapitalVersion:
+    change_date: dt.date
+    announce_date: dt.date
+    revision: int
+    version_id: uuid.UUID
+
+
+@dataclass(frozen=True)
 class Recorded:
     """What one call left behind; both ids are None when nothing was written."""
 
@@ -95,7 +127,16 @@ class Recorded:
     inserted: int
     revised: int
     unchanged: int
-    versions: tuple[IncomeVersion, ...] = ()
+    versions: tuple[IncomeVersion | CapitalVersion, ...] = ()
+
+
+@dataclass(frozen=True)
+class _Disclosure:
+    effective_date: dt.date
+    announce_date: dt.date
+    tracked: tuple[Decimal | None, ...]
+    position: int
+    payload: dict[str, Any]
 
 
 @dataclass(frozen=True)
@@ -103,7 +144,7 @@ class _Latest:
     version_id: uuid.UUID
     revision: int
     announce_date: dt.date
-    parent_net_profit: Decimal | None
+    tracked: tuple[Decimal | None, ...]
 
 
 def _text(value: object) -> str | None:
@@ -130,10 +171,10 @@ def _date(value: object, field: str) -> dt.date | None:
         raise IncomeReceiptError(f"{field}_not_a_date") from exc
 
 
-def _amount(value: object) -> Decimal | None:
-    """The year-to-date parent net profit as sent; blank, ``-`` and null all mean missing."""
+def _amount(value: object, field: str = "parent_net_profit") -> Decimal | None:
+    """Blank, ``-`` and null all mean missing."""
     if isinstance(value, bool):
-        raise IncomeReceiptError("parent_net_profit_not_numeric")
+        raise IncomeReceiptError(f"{field}_not_numeric")
     if isinstance(value, int | Decimal):
         return Decimal(value)
     # The JSON parser turns every number into digits; its NaN and Infinity arrive as text.
@@ -141,7 +182,7 @@ def _amount(value: object) -> Decimal | None:
     if text is None:
         return None
     if not _NUMBER.fullmatch(text):
-        raise IncomeReceiptError("parent_net_profit_not_numeric")
+        raise IncomeReceiptError(f"{field}_not_numeric")
     return Decimal(text)
 
 
@@ -209,9 +250,53 @@ def parse_income_receipt(body: str | bytes) -> tuple[IncomeRow, ...]:
     return tuple(ordered)
 
 
-def _stored_profit(text: str | None) -> Decimal | None:
-    """The stored amount. This writer stores decimal digits or nothing; anything else fails."""
-    return None if text is None else Decimal(text)
+def _disclosures(
+    body: bytes, dataset_kind: DatasetKind, fields: tuple[str, ...]
+) -> tuple[_Disclosure, ...]:
+    if dataset_kind == "income":
+        return tuple(
+            _Disclosure(row.period_end, row.announce_date, (row.parent_net_profit,),
+                        row.position, row.payload)
+            for row in parse_income_receipt(body)
+        )
+    try:
+        parsed = json.loads(body, parse_float=Decimal)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise IncomeReceiptError("receipt_not_json") from exc
+    capital = dataset_kind == "capital"
+    date_field = "bdrq" if capital else PERIOD_END
+    disclosures: dict[tuple[dt.date, dt.date], _Disclosure] = {}
+    for position, item in enumerate(_rows(parsed)):
+        effective = _date(item.get(date_field), date_field)
+        if effective is None:
+            raise IncomeReceiptError(f"{date_field}_missing")
+        if not capital and (effective.month, effective.day) not in REPORT_PERIODS:
+            raise IncomeReceiptError("period_end_not_a_quarter_end")
+        announce = _date(item.get(ANNOUNCE_DATE), ANNOUNCE_DATE)
+        if announce is None:
+            if capital:
+                raise IncomeReceiptError("plrq_missing")
+            continue
+        if not capital and announce <= effective:
+            continue
+        tracked = tuple(_amount(item.get(field), field) for field in fields)
+        if capital and tracked[0] is not None and tracked[0] <= 0:
+            raise IncomeReceiptError("zgb_not_positive")
+        key = effective, announce
+        previous = disclosures.get(key)
+        if previous is not None:
+            if previous.tracked != tracked:
+                raise IncomeReceiptError("conflicting_rows_for_one_period")
+            continue
+        payload: dict[str, str | None] = {
+            date_field: effective.isoformat(), ANNOUNCE_DATE: announce.isoformat(),
+        }
+        payload.update({
+            field: None if value is None else format(value, "f")
+            for field, value in zip(fields, tracked, strict=True)
+        })
+        disclosures[key] = _Disclosure(effective, announce, tracked, position, payload)
+    return tuple(disclosures[key] for key in sorted(disclosures))
 
 
 def _request_key_conflict(
@@ -255,18 +340,43 @@ def record_income_receipt(
     body: str | bytes,
     endpoint_template: str = ENDPOINT_TEMPLATE,
 ) -> Recorded:
-    """Append the disclosed periods of one received response under ``licence_id``.
+    """Append an income response using the existing caller and endpoint contract."""
+    return record_financial_receipt(
+        conn,
+        dataset_kind="income",
+        licence_id=licence_id,
+        code=code,
+        requested_at=requested_at,
+        received_at=received_at,
+        ingested_at=ingested_at,
+        body=body,
+        endpoint_template=endpoint_template,
+    )
 
-    The three moments are the caller's evidence: the request was sent, the response arrived
-    under this licence, and the rows were ingested. The endpoint takes no period parameter, so
-    the ledger window of the request is its own Beijing day; a second, different response for
-    the same licence, template, code and day is refused rather than guessed at. The ledger's own
-    request key stays the final guard.
-    """
+
+def record_financial_receipt(
+    conn: Connection,
+    *,
+    dataset_kind: DatasetKind,
+    licence_id: uuid.UUID,
+    code: str,
+    requested_at: dt.datetime,
+    received_at: dt.datetime,
+    ingested_at: dt.datetime,
+    body: str | bytes,
+    endpoint_template: str | None = None,
+) -> Recorded:
+    """Append one receipt and its revisions together in the caller's transaction."""
     if not _CODE.fullmatch(code):
         raise IncomeReceiptError("code_not_a_sh_or_sz_stock")
-    if endpoint_template not in INCOME_ENDPOINTS:
-        raise IncomeReceiptError("endpoint_template_not_income")
+    canonical = endpoint_template_for(dataset_kind)
+    if endpoint_template is None:
+        endpoint_template = canonical
+    if endpoint_template not in receipt_endpoints(dataset_kind):
+        raise IncomeReceiptError(f"endpoint_template_not_{dataset_kind}")
+    # New endpoints have one identity even if the caller used a recognized template alias.
+    if dataset_kind != "income":
+        endpoint_template = canonical
     moments = (
         ("requested_at", requested_at),
         ("received_at", received_at),
@@ -281,87 +391,100 @@ def record_income_receipt(
     if conn.execute(select(licence.id).where(licence.id == licence_id)).first() is None:
         raise IncomeReceiptError("licence_unknown")
 
+    capital = dataset_kind == "capital"
+    fields = (CAPITAL_FIELD,) if dataset_kind == "capital" else tuple(
+        raw_field for _, raw_field in REPORT_VALUE_FIELDS[dataset_kind]
+    )
     raw = body.encode("utf-8") if isinstance(body, str) else bytes(body)
+    rows = _disclosures(raw, dataset_kind, fields)
     raw_hash = hashlib.sha256(raw).hexdigest()
-    # A whole-response replay is identified by content, owner and security before anything is
-    # written, so the same response received twice leaves one receipt.
-    receipt_id = uuid.uuid5(uuid.NAMESPACE_URL, f"financial_income:{licence_id}:{code}:{raw_hash}")
+    identity = f"financial_{dataset_kind}:{licence_id}:{code}"
+    receipt_id = uuid.uuid5(uuid.NAMESPACE_URL, f"{identity}:{raw_hash}")
+    # Serialise revision selection and the first capital batch within this business scope.
+    conn.execute(select(func.pg_advisory_xact_lock(func.hashtextextended(identity, 0))))
     receipt = reader_ingest_receipts.c
+    owned_receipts = (
+        receipt.source == SOURCE,
+        receipt.source_licence_id == licence_id,
+        receipt.dataset == DATASET,
+    )
     replay = conn.execute(
-        select(receipt.batch_id)
-        .where(
-            receipt.source == SOURCE,
-            receipt.source_licence_id == licence_id,
-            receipt.dataset == DATASET,
-            receipt.receipt_id == receipt_id,
-        )
-        .limit(1)
+        select(receipt.batch_id).where(*owned_receipts, receipt.receipt_id == receipt_id)
     ).first()
-    rows = parse_income_receipt(raw)
     if replay is not None:
         return Recorded(replay.batch_id, receipt_id, 0, 0, len(rows))
+
+    day = requested_at.astimezone(BEIJING).date()
+    if dataset_kind != "income" and _request_key_conflict(
+        conn, licence_id=licence_id, endpoint_template=endpoint_template,
+        code=code, day=day, receipt_id=receipt_id,
+    ):
+        raise IncomeReceiptError("receipt_request_already_recorded")
     if not rows:
         return Recorded(None, None, 0, 0, 0)
 
-    version = financial_report_versions.c
-    history = conn.execute(
+    table = financial_capital_versions if capital else financial_report_versions
+    version = table.c
+    business_date = version.change_date if capital else version.period_end
+    issuer = ISSUER_PREFIX + code
+    history_query = (
         select(
-            version.id,
-            version.period_end,
-            version.announce_date,
-            version.revision,
-            version.payload[PARENT_NET_PROFIT].astext,
+            version.id, business_date, version.announce_date, version.revision,
+            *(version.payload[field].astext for field in fields),
         )
         .where(
             version.source == SOURCE,
             version.source_licence_id == licence_id,
-            version.code == code,
-            version.report_type == "income",
-            version.period_end.in_(sorted({row.period_end for row in rows})),
+            version.issuer_id == issuer,
+            version.security_class == SECURITY_CLASS,
+            business_date.in_(sorted({row.effective_date for row in rows})),
         )
-        .order_by(version.period_end, version.revision)
-    ).all()
+        .order_by(business_date, version.revision)
+    )
+    if not capital:
+        history_query = history_query.where(version.report_type == dataset_kind)
     latest: dict[dt.date, _Latest] = {}
-    for stored in history:
-        latest[stored.period_end] = _Latest(
-            stored.id, stored.revision, stored.announce_date, _stored_profit(stored[4])
+    for stored in conn.execute(history_query):
+        latest[stored[1]] = _Latest(
+            stored.id, stored.revision, stored.announce_date,
+            tuple(_amount(value, field) for field, value in zip(fields, stored[4:], strict=True)),
         )
 
-    planned: list[tuple[IncomeRow, int, uuid.UUID, uuid.UUID | None]] = []
+    planned: list[tuple[_Disclosure, int, uuid.UUID, _Latest | None]] = []
     inserted = revised = unchanged = 0
     for row in rows:
-        known = latest.get(row.period_end)
-        already = known is not None and (
+        known = latest.get(row.effective_date)
+        if known is not None and (
             row.announce_date < known.announce_date
-            or (
-                row.announce_date == known.announce_date
-                and row.parent_net_profit == known.parent_net_profit
-            )
-        )
-        if already:
+            or (row.announce_date == known.announce_date and row.tracked == known.tracked)
+        ):
             unchanged += 1
             continue
         revision = known.revision + 1 if known else 1
         version_id = uuid.uuid4()
-        planned.append((row, revision, version_id, known.version_id if known else None))
+        planned.append((row, revision, version_id, known))
         inserted += known is None
         revised += known is not None
-        latest[row.period_end] = _Latest(
-            version_id, revision, row.announce_date, row.parent_net_profit
-        )
+        latest[row.effective_date] = _Latest(version_id, revision, row.announce_date, row.tracked)
     if not planned:
         return Recorded(None, None, 0, 0, unchanged)
 
-    day = requested_at.astimezone(BEIJING).date()
-    if _request_key_conflict(
-        conn,
-        licence_id=licence_id,
-        endpoint_template=endpoint_template,
-        code=code,
-        day=day,
-        receipt_id=receipt_id,
+    if dataset_kind == "income" and _request_key_conflict(
+        conn, licence_id=licence_id, endpoint_template=endpoint_template,
+        code=code, day=day, receipt_id=receipt_id,
     ):
         raise IncomeReceiptError("receipt_request_already_recorded")
+    first_capital_batch = capital and conn.execute(
+        select(receipt.receipt_id)
+        .where(
+            *owned_receipts,
+            receipt.subject == code,
+            receipt.endpoint_template.in_(receipt_endpoints("capital")),
+            receipt.committed_at.is_not(None),
+        )
+        .limit(1)
+    ).first() is None
+
     batch_id = uuid.uuid4()
     ledger = {
         "source": SOURCE,
@@ -382,46 +505,60 @@ def record_income_receipt(
             received_at=received_at,
             result="ok",
             raw_hash=raw_hash,
-            normalization_version=NORMALIZATION,
+            normalization_version=f"{dataset_kind}-v1",
             committed_at=ingested_at,
         )
     )
-    written: list[IncomeVersion] = []
-    for row, revision, version_id, supersedes_id in planned:
-        conn.execute(
-            financial_report_versions.insert().values(
-                source=SOURCE,
-                source_licence_id=licence_id,
-                revision=revision,
-                payload=row.payload,
-                payload_hash=hashlib.sha256(
-                    json.dumps(
-                        row.payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")
-                    ).encode("utf-8")
-                ).hexdigest(),
-                first_seen_at=received_at,
-                fetched_at=received_at,
-                ingested_at=ingested_at,
-                available_from=ingested_at,
-                source_published_at=None,
-                batch_id=batch_id,
-                receipt_id=receipt_id,
-                observation_key=(
-                    f"{code}:{row.period_end.isoformat()}:{raw_hash}:{row.position}"
-                ),
-                id=version_id,
-                code=code,
-                issuer_id=ISSUER_PREFIX + code,
-                security_class=SECURITY_CLASS,
-                report_type="income",
-                report_period=REPORT_PERIODS[(row.period_end.month, row.period_end.day)],
-                period_end=row.period_end,
-                announce_date=row.announce_date,
-                is_restated=supersedes_id is not None,
-                supersedes_id=supersedes_id,
+    written: list[IncomeVersion | CapitalVersion] = []
+    for row, revision, version_id, known in planned:
+        evidence = {
+            "source": SOURCE,
+            "source_licence_id": licence_id,
+            "revision": revision,
+            "payload": row.payload,
+            "payload_hash": hashlib.sha256(
+                json.dumps(row.payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                .encode("utf-8")
+            ).hexdigest(),
+            "first_seen_at": received_at,
+            "fetched_at": received_at,
+            "ingested_at": ingested_at,
+            "available_from": ingested_at,
+            "source_published_at": None,
+            "batch_id": batch_id,
+            "receipt_id": receipt_id,
+            "observation_key": f"{code}:{row.effective_date.isoformat()}:{raw_hash}:{row.position}",
+            "id": version_id,
+            "code": code,
+            "issuer_id": issuer,
+            "security_class": SECURITY_CLASS,
+            "announce_date": row.announce_date,
+            "is_restated": known is not None and row.tracked != known.tracked,
+            "supersedes_id": known.version_id if known else None,
+        }
+        if capital:
+            conn.execute(table.insert().values(
+                **evidence,
+                change_date=row.effective_date,
+                is_initial_backfill=first_capital_batch and row.announce_date < day,
+                share_unit="share",
+            ))
+            written.append(
+                CapitalVersion(row.effective_date, row.announce_date, revision, version_id)
+            )
+        else:
+            conn.execute(table.insert().values(
+                **evidence,
+                report_type=dataset_kind,
+                report_period=REPORT_PERIODS[(row.effective_date.month, row.effective_date.day)],
+                period_end=row.effective_date,
                 currency=CURRENCY,
                 amount_unit=AMOUNT_UNIT,
+                accounting_basis_id=None,
+                consolidation_scope_basis=None,
+                restatement_chain_id=None,
+            ))
+            written.append(
+                IncomeVersion(row.effective_date, row.announce_date, revision, version_id)
             )
-        )
-        written.append(IncomeVersion(row.period_end, row.announce_date, revision, version_id))
     return Recorded(batch_id, receipt_id, inserted, revised, unchanged, tuple(written))

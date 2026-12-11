@@ -27,8 +27,14 @@ from sqlalchemy import (
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.exc import NoInspectionAvailable, NoSuchTableError
+from sqlalchemy.sql import ColumnElement, FromClause
 
 from app.marketdata.daily_finality import BEIJING
+from app.marketdata.financial_report_receipts import (
+    REPORT_VALUE_FIELDS,
+    ReportType,
+    receipt_endpoints,
+)
 from app.schemas.enums import ReportPeriod
 
 if TYPE_CHECKING:
@@ -58,6 +64,9 @@ _VERSIONS = table(
     column("supersedes_id", Uuid()),
     column("currency"),
     column("amount_unit"),
+    column("accounting_basis_id"),
+    column("consolidation_scope_basis"),
+    column("restatement_chain_id"),
     column("payload", JSONB()),
     schema="market",
 )
@@ -92,13 +101,6 @@ _BATCHES = table(
     schema="market",
 )
 
-# T-R18 F22 and feature_spec §7A.0 identify the HS income template and field.
-_INCOME_ENDPOINTS = tuple(
-    "/hsstock/financial/income/" + placeholder + suffix
-    for placeholder in ("{code}", "{code.市场}", "{股票代码}")
-    for suffix in ("", "/")
-)
-
 #: The daily-report feature derived here, with the unit its catalog entry declares.
 NP_YOY_KEY: Final = "f.np_yoy_latest"
 NP_YOY_UNIT: Final = "pct"
@@ -109,17 +111,46 @@ NP_YOY_CALC_VERSION: Final = "np-yoy-pit-v1"
 _YOY_PRECISION: Final = 28
 
 
-def _profit(row: RowMapping) -> Decimal | None:
-    # The write contract verifies only the cumulative parent net profit mapping.
-    # A new version with unknown units must clear the older value.
-    raw = row["net_profit"]
-    if row["currency"] != "CNY" or row["amount_unit"] != "yuan" or raw is None:
+def disclosure_amount(raw: str | None) -> Decimal | None:
+    if raw is None:
         return None
     try:
         value = Decimal(raw)
     except InvalidOperation:
         return None
     return value if value.is_finite() else None
+
+
+def financial_receipt_valid(
+    version: FromClause,
+    receipt: FromClause,
+    batch: FromClause,
+    endpoints: frozenset[str],
+) -> ColumnElement[bool]:
+    v, r, b = version.c, receipt.c, batch.c
+    return and_(
+        r.dataset == "financial_report",
+        r.result == "ok",
+        r.subject == v.code,
+        v.code.op("~")(r"^[0-9]{6}\.(SH|SZ)$"),
+        r.endpoint_template.in_(endpoints),
+        r.raw_hash.op("~")("^[0-9A-Fa-f]{64}$"),
+        b.dataset == r.dataset,
+        b.registered_at <= r.requested_at,
+        r.requested_at <= r.received_at,
+        r.received_at == v.fetched_at,
+        r.committed_at >= r.received_at,
+        b.window_start <= r.window_start,
+        r.window_start <= r.window_end,
+        r.window_end <= b.window_end,
+    )
+
+
+def version_chain_valid(row: RowMapping) -> bool:
+    return bool(
+        (row["revision"] == 1 and row["supersedes_id"] is None and not row["is_restated"])
+        or (row["revision"] > 1 and row["has_predecessor"])
+    )
 
 
 def select_financial_versions(
@@ -129,6 +160,7 @@ def select_financial_versions(
     *,
     as_of: dt.datetime,
     window: FinancialWindow,
+    report_type: ReportType = "income",
 ) -> Sequence[FinancialVersion]:
     from app.marketdata.owned_readers import FinancialVersion, VersionValue, _financial_openings
 
@@ -164,27 +196,21 @@ def select_financial_versions(
             version.fetched_at,
             version.revision,
             version.is_restated,
+            version.supersedes_id,
             version.currency,
             version.amount_unit,
-            version.payload["gsmgsyzzdjlr"].astext.label("net_profit"),
-            and_(
-                receipt.dataset == "financial_report",
-                receipt.result == "ok",
-                receipt.subject == version.code,
-                version.code.op("~")(r"^[0-9]{6}\.(SH|SZ)$"),
-                receipt.endpoint_template.in_(_INCOME_ENDPOINTS),
-                receipt.raw_hash.op("~")("^[0-9A-Fa-f]{64}$"),
-                batch.dataset == receipt.dataset,
-                batch.registered_at <= receipt.requested_at,
-                receipt.requested_at <= receipt.received_at,
-                batch.window_start <= receipt.window_start,
-                receipt.window_start <= receipt.window_end,
-                receipt.window_end <= batch.window_end,
-            ).label("income_receipt"),
+            version.accounting_basis_id,
+            version.consolidation_scope_basis,
+            version.restatement_chain_id,
+            *(version.payload[field].astext.label(name)
+              for name, field in REPORT_VALUE_FIELDS[report_type]),
+            financial_receipt_valid(
+                _VERSIONS, _RECEIPTS, _BATCHES, receipt_endpoints(report_type)
+            ).label("valid_receipt"),
             available,
         )
         .select_from(
-            _VERSIONS.join(
+            _VERSIONS.outerjoin(
                 _RECEIPTS,
                 and_(
                     receipt.source == version.source,
@@ -211,7 +237,7 @@ def select_financial_versions(
                     prior.security_class == version.security_class,
                     prior.report_type == version.report_type,
                     prior.period_end == version.period_end,
-                    prior.revision < version.revision,
+                    prior.revision == version.revision - 1,
                 ),
             )
         )
@@ -219,7 +245,7 @@ def select_financial_versions(
             version.source == "mairui",
             version.source_licence_id == scope.licence_id,
             version.code.in_(securities),
-            version.report_type == "income",
+            version.report_type == report_type,
             version.report_period.in_(window.periods or tuple(ReportPeriod)),
             version.period_end <= min(window.period_end or local_day, local_day),
             version.period_end < version.announce_date,
@@ -233,48 +259,54 @@ def select_financial_versions(
                 version.source_published_at.is_(None),
                 version.source_published_at <= version.available_from,
             ),
-            receipt.received_at == version.fetched_at,
-            receipt.committed_at >= receipt.received_at,
-            receipt.committed_at <= as_of,
-            # Missing chain evidence does not permit fallback to a superseded value.
-            version.is_restated.is_not(None),
+            available <= as_of,
         )
         .add_columns(prior.id.is_not(None).label("has_predecessor"))
         .order_by(version.available_from.desc(), version.revision.desc())
     )
     rows = conn.execute(stmt).mappings().all()
     openings = _financial_openings(conn, {row["announce_date"] for row in rows}, as_of)
-    # Keep the first eligible revision per identity after enforcing the announcement gate.
+    # Keep the highest eligible revision per identity in disclosure availability order.
     periods: dict[tuple[str, dt.date], dict[tuple[str, str], RowMapping]] = defaultdict(dict)
     for row in rows:
         opening = openings.get(row["announce_date"])
         if opening is not None and opening <= as_of:
-            periods[row["code"], row["period_end"]].setdefault(
-                (row["issuer_id"], row["security_class"]), row
-            )
+            versions = periods[row["code"], row["period_end"]]
+            identity = row["issuer_id"], row["security_class"]
+            previous = versions.get(identity)
+            if previous is None or row["revision"] > previous["revision"]:
+                versions[identity] = row
 
-    selected: list[tuple[RowMapping, Decimal | None, dt.datetime]] = []
+    selected: list[tuple[RowMapping, dict[str, VersionValue], dt.datetime]] = []
     for versions in periods.values():
         if len(versions) != 1:
             continue
         row = next(iter(versions.values()))
-        # Reject after selecting the visible revision, so a bad correction
-        # cannot bring back the superseded amount or disclose its own period.
-        if not row["income_receipt"]:
+        # Reject only after choosing the visible version, so bad evidence cannot revive an old one.
+        if not row["valid_receipt"]:
             continue
-        opening = openings[row["announce_date"]]
-        value = _profit(row) if not row["is_restated"] or row["has_predecessor"] else None
-        selected.append((row, value, max(row["reader_available_at"], opening)))
+        verified = (
+            row["currency"] == "CNY" and row["amount_unit"] == "yuan"
+            and version_chain_valid(row)
+        )
+        values = {
+            key: VersionValue(disclosure_amount(row[key]) if verified else None, "yuan")
+            for key, _ in REPORT_VALUE_FIELDS[report_type]
+        }
+        selected.append(
+            (row, values, max(row["reader_available_at"], openings[row["announce_date"]]))
+        )
 
     known = {
-        (row["code"], row["period_end"], row["report_period"]): (value, available_at)
-        for row, value, available_at in selected
+        (row["code"], row["period_end"], row["report_period"]): (
+            values["net_profit"].value, available_at
+        )
+        for row, values, available_at in selected if report_type == "income"
     }
     result = []
-    for row, value, available_at in selected:
-        values: dict[str, VersionValue] = {"net_profit": VersionValue(value, "yuan")}
-        earlier = _prior_period(known, row)
-        if earlier is not None:
+    for row, values, available_at in selected:
+        if report_type == "income" and (earlier := _prior_period(known, row)) is not None:
+            value = values["net_profit"].value
             prior_value, prior_available_at = earlier
             if value is not None and prior_value is not None and prior_value > 0:
                 values["net_profit_yoy_pct"] = VersionValue(
@@ -294,6 +326,11 @@ def select_financial_versions(
                 report_period=ReportPeriod(row["report_period"]),
                 announce_date=row["announce_date"],
                 is_restated=row["is_restated"],
+                currency=row["currency"],
+                amount_unit=row["amount_unit"],
+                accounting_basis_id=row["accounting_basis_id"],
+                consolidation_scope_basis=row["consolidation_scope_basis"],
+                restatement_chain_id=row["restatement_chain_id"],
                 values=values,
             )
         )
