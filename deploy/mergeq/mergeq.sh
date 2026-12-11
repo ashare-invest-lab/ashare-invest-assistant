@@ -1,5 +1,5 @@
 #!/bin/bash
-# 自动合并队列（编排者 11-14，用户 t1130u：DS 不该干等审合）。每 3 分钟一轮，无模型参与。
+# 自动合并队列（编排者 11-14，用户 t1130u：DS 不该干等审合）。默认每轮等待 60 秒，无模型参与。
 # 条件：当前 head 获白名单「可合入 @短哈希」批准；净增 >800 时记录审查提醒；base=main；每个检查名至少一次 SUCCESS 且无在跑（push 全历史扫描红已裁定豁免）；
 # 11-23 02:58 MST：同名检查里被取消的旧运行，只要有一次成功就不算失败（#468 被卡）。
 # 11-23 09:50 MST：已取消运行留下的未展开矩阵名（like-backend-shard-${{ matrix.shard }}）不计入检查名。
@@ -12,7 +12,7 @@ L="$RT/mergeq.log"
 HB="$RT/mergeq.heartbeat"
 MF="$RT/mergeq.mainfix"
 GH_TIMEOUT="${MQ_GH_TIMEOUT:-90}"
-MQ_SLEEP="${MQ_SLEEP:-180}"
+MQ_SLEEP="${MQ_SLEEP:-60}"
 MQ_ONCE="${MQ_ONCE:-0}"
 WAIT_LOG_MIN="${MQ_WAIT_LOG_MIN:-30}"
 GAP_WARN="${MQ_GAP_WARN:-300}"

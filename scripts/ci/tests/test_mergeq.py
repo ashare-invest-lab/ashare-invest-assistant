@@ -130,6 +130,64 @@ def pr_view_calls(calls: list[str]) -> list[str]:
     return [call for call in calls if call.startswith("pr view 12 ") and "mergeCommit" not in call]
 
 
+@pytest.mark.parametrize(("override", "interval"), [(None, 60), ("7", 7)])
+def test_queue_polls_at_configured_interval_and_rechecks_gates(
+    tmp_path: Path, override: str | None, interval: int
+) -> None:
+    require_tools()
+    runtime, bin_dir, app = (tmp_path / name for name in ("runtime", "bin", "app"))
+    for folder in (runtime, bin_dir, app):
+        folder.mkdir()
+    shutil.copy2(MERGEQ, app / "mergeq.sh")
+    make_gh(bin_dir / "gh-fixture")
+    (runtime / "main-ci").write_text("failure")
+    (runtime / "head").write_text(HEAD_12)
+    (runtime / "approved").write_text(HEAD_12)
+    (bin_dir / "gh").write_text(r"""#!/bin/bash
+export FAKE_MAIN_CI=$(cat "$MQ_RT/main-ci")
+export FAKE_PR_VIEWS=$(jq -n --arg head "$(cat "$MQ_RT/head")" '{"12": {"headRefOid": $head}}')
+exec "$(dirname "$0")/gh-fixture" "$@"
+""")
+    (bin_dir / "sleep").write_text(f"""#!/bin/bash
+printf 'sleep %s\\n' "$1" >>"$MQ_RT/gh-calls"
+case $(grep -c '^sleep ' "$MQ_RT/gh-calls") in
+  1) echo success >"$MQ_RT/main-ci"; echo {HEAD_13} >"$MQ_RT/head" ;;
+  2) echo {HEAD_13} >"$MQ_RT/approved" ;;
+  3) touch "$MQ_RT/mergeq.STOP" ;;
+esac
+""")
+    for command in ("gh", "sleep"):
+        (bin_dir / command).chmod(0o755)
+    (app / "merge-approved.sh").write_text(r"""#!/bin/bash
+head=$(cat "$MQ_RT/head")
+printf 'approval %s %s\n' "$1" "$head" >>"$MQ_RT/gh-calls"
+[ "$head" = "$(cat "$MQ_RT/approved")" ] || exit 1
+printf '%s\n' "$head"
+""")
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "GH_REPO": "test/example",
+           "MQ_RT": str(runtime), "MQ_ONCE": "0", "FAKE_PR_LIST": "12", "FAKE_FILES": "normal"}
+    if override is None:
+        env.pop("MQ_SLEEP", None)
+    else:
+        env["MQ_SLEEP"] = override
+
+    result = run(["bash", str(app / "mergeq.sh")], env, timeout=10)
+    assert result.returncode == 0, result
+    calls = (runtime / "gh-calls").read_text().splitlines()
+    main_reads = [index for index, call in enumerate(calls) if "/commits/main" in call]
+    sleeps = [index for index, call in enumerate(calls) if call.startswith("sleep ")]
+    assert len(main_reads) == len(sleeps) == 3
+    assert main_reads[0] < sleeps[0] < main_reads[1] < sleeps[1] < main_reads[2] < sleeps[2]
+    assert [calls[index] for index in sleeps] == [f"sleep {interval}"] * 3
+    assert len(pr_view_calls(calls)) == 3
+    assert not any(call.startswith(("approval ", "pr merge ")) for call in calls[:sleeps[0]])
+    gate = f"approval 12 {HEAD_13}"
+    assert [call for call in calls[sleeps[0]:sleeps[1]] if call.startswith(("approval ", "pr merge "))] == [gate]
+    assert [call for call in calls[sleeps[1]:] if call.startswith(("approval ", "pr merge "))] == [
+        gate, f"pr merge 12 -R test/example --merge --match-head-commit {HEAD_13}",
+    ]
+
+
 def test_timeout_and_heartbeat_and_flock(tmp_path: Path) -> None:
     require_tools()
     bindir, rt = tmp_path / "bin", tmp_path / "runtime"

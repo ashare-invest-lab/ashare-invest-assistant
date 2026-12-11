@@ -42,6 +42,17 @@
       },
       "reason": "test_a11_04_concurrent_posts_only_one_201 只在发请求前同步，查重与插入的交错决定 409 来自预查还是 PostgreSQL 部分唯一索引冲突，造成异常处理语句覆盖波动。run 46232088201 执行了这五行，run 46230033835 与 46234745696 均未执行。",
       "review_by": "2026-12-15"
+    },
+    {
+      "path": "src/backend/app/ingest/rate_grant.py",
+      "lines": [
+        51
+      ],
+      "anchors": {
+        "51": "return None"
+      },
+      "reason": "历史分钟线测试重建已撤销的合成回执后，原夹具仍按旧 inode 伪造 fstat 元数据。固定 d7d9a53e 本地复验，复用 inode 时不命中第 51 行，分配新 inode 时命中。run 48657623819 的分片 5 命中，run 48670780406、48667349968、48671566954 未命中。",
+      "review_by": "2026-12-15"
     }
   ]
 }
