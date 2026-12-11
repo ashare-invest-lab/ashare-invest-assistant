@@ -120,8 +120,8 @@ def _tdx(source: Payload, evidence: Payload, audit: Payload, proof: ZeroProof) -
     )
 
 
-def _mairui(source: Payload, evidence: Payload, proof: ZeroProof, licence: UUID | None) -> None:
-    att, anchor = proof.attestation, proof.anchor
+def _mairui(source: Payload, audit: Payload, proof: ZeroProof, licence: UUID | None) -> None:
+    att, anchor, evidence = proof.attestation, proof.anchor, proof.evidence
     need(
         source.keys() == MAIRUI_FIELDS | {"source", "records_verified"}
         and hex_digest(source["package_sha256"])
@@ -133,6 +133,7 @@ def _mairui(source: Payload, evidence: Payload, proof: ZeroProof, licence: UUID 
     identifier(source["jnfh_raw_payload_id"])
     need(
         all(source[k] == evidence.get(k) for k in MAIRUI_FIELDS)
+        and audit.get("source_receipt") == horizon_hash_v1(evidence)
         and evidence.get("coverage_start") == proof.start.isoformat()
         and evidence.get("coverage_end") == anchor.isoformat(),
         "zero_events_inconsistent",
@@ -173,6 +174,7 @@ def _mairui(source: Payload, evidence: Payload, proof: ZeroProof, licence: UUID 
             datetime.combine(anchor, earliest, BEIJING) <= stamp(att[key]) < end,
             "zero_events_attestation",
         )
+    need(att["attestation_sha256"] == attestation_digest(proof), "zero_events_attestation")
 
 
 def attestation_digest(proof: ZeroProof) -> str:
@@ -230,5 +232,5 @@ def zero_events(payload: Payload, licence: UUID | None) -> ZeroProof | None:
     if tag == TDX:
         _tdx(source, evidence, audit, proof)
     else:
-        _mairui(source, evidence, proof, licence)
+        _mairui(source, audit, proof, licence)
     return proof

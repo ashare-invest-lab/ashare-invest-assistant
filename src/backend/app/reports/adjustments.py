@@ -13,7 +13,7 @@ from app.db.tables.horizon import horizon_input_versions
 from app.features import horizon_adjust_factors as af
 from app.features.horizon_adjust_identity import MAIRUI
 from app.features.horizon_adjust_identity import version_intact as _intact
-from app.features.horizon_adjust_publication import report_selection
+from app.features.horizon_adjust_publication import ReportCandidate, report_selection
 from app.features.horizon_zero_events import zero_events
 from app.marketdata.daily_snapshot import active_licence_id, report_bar_cutoff
 
@@ -105,21 +105,21 @@ def _ended(row: RowMapping, anchor: date, cutoff: datetime) -> bool:
 def _eligible(
     conn: Connection, owner: UUID, licence: UUID, raw: af.Payload,
     days: list[date], cutoff: datetime, *,
-    selected: Sequence[RowMapping] | None = None, allowed_ids: Collection[UUID] | None = None,
+    selected: Sequence[ReportCandidate] | None = None, allowed_ids: Collection[UUID] | None = None,
 ) -> RowMapping | None:
     code = raw["security_code"]
     if selected is None:
         selected, _ = report_selection(conn, owner, licence, {code}, days[-1], cutoff,
                                        allowed_ids=allowed_ids)
     heads = [
-        r for r in selected
-        if r.code == code and not _ended(r, days[-1], cutoff)
-        and af._overlaps(r, str(days[0]), str(days[-1]))
+        candidate for candidate in selected
+        if candidate.row.code == code and not _ended(candidate.row, days[-1], cutoff)
+        and af._overlaps(candidate.row, str(days[0]), str(days[-1]))
     ]
     # Do not splice different cumulative series, even if their coverage is adjacent.
-    if len(heads) != 1:
+    if len(heads) != 1 or heads[0].branches != 1:
         return None
-    row = heads[0]
+    row = heads[0].row
     if row.data_date > days[-1] or not _intact(row):
         return None
     af.validate_payload(row.payload, row.transform_version)
@@ -159,7 +159,7 @@ def _eligible(
 
 def _capture(
     conn: Connection, owner: UUID, licence: UUID, raw: af.Payload,
-    days: list[date], cutoff: datetime, *, selected: Sequence[RowMapping],
+    days: list[date], cutoff: datetime, *, selected: Sequence[ReportCandidate],
 ) -> None:
     row = _eligible(conn, owner, licence, raw, days, cutoff, selected=selected)
     if row is None:
@@ -182,7 +182,7 @@ def _capture(
 
 def freeze(
     conn: Connection, owner: UUID, licence: UUID, instruments: list[af.Payload],
-    sessions: list[str], cutoff: datetime, *, selected: Sequence[RowMapping] | None = None,
+    sessions: list[str], cutoff: datetime, *, selected: Sequence[ReportCandidate] | None = None,
 ) -> None:
     if not instruments or not sessions:
         return
@@ -191,9 +191,9 @@ def freeze(
         selected, _ = report_selection(
             conn, owner, licence, {i["security_code"] for i in instruments}, days[-1], cutoff,
         )
-    by_code: dict[str, list[RowMapping]] = {}
-    for row in selected:
-        by_code.setdefault(row.code, []).append(row)
+    by_code: dict[str, list[ReportCandidate]] = {}
+    for candidate in selected:
+        by_code.setdefault(candidate.row.code, []).append(candidate)
     capture_errors = 0
     for raw in instruments:
         candidates = by_code.get(raw["security_code"])

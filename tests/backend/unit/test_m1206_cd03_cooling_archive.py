@@ -5560,8 +5560,20 @@ def test_daily_scope_expands_before_first_dml(
     if source == "wrong_purpose":
         from app.common.errors import AppError, ErrorCode
 
+        # The owned snapshot ID includes the evaluation cutoff. Both builds must
+        # identify the same snapshot before the worker validates its purpose.
+        snapshot_at = _bj(2, 17, 30)
+
+        class SnapshotClock(dt.datetime):
+            @classmethod
+            def now(cls, tz: dt.tzinfo | None = None) -> dt.datetime:
+                return snapshot_at.astimezone(tz) if tz else snapshot_at.replace(tzinfo=None)
+
+        monkeypatch.setattr(daily, "dt", SimpleNamespace(datetime=SnapshotClock, UTC=dt.UTC))
         with batch.world.engine.begin() as conn:
-            prepared, _ = daily.prepare_owned_snapshot(conn, batch.user, BASE.date())
+            prepared, _ = daily.prepare_owned_snapshot(
+                conn, batch.user, BASE.date(), now=snapshot_at
+            )
             assert prepared is not None
             conn.execute(
                 insert(data_snapshots).values(
@@ -5569,6 +5581,7 @@ def test_daily_scope_expands_before_first_dml(
                     user_id=batch.user,
                     purpose="alert",
                     items=prepared.items,
+                    known_events=prepared.known_events,
                     hash=prepared.hash,
                     created_at=BASE,
                 )
