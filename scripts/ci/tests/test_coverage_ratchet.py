@@ -265,19 +265,21 @@ def _assert_pull_request_types(path):
     workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
     triggers = workflow.get("on", workflow.get(True))
     pull_request = triggers["pull_request"]
-    assert set(pull_request["types"]) == {"opened", "synchronize", "reopened", "edited"}
+    assert set(pull_request["types"]) == {"opened", "synchronize", "reopened"}
 
 
-def test_pull_request_trigger_reruns_on_base_edit_and_mutation_fails(tmp_path):
-    workflow_path = Path(__file__).resolve().parents[3] / ".github/workflows/ci.yml"
+@pytest.mark.parametrize("filename", ["ci.yml", "secret-scan.yml"])
+def test_pull_request_triggers_exclude_edited_and_reject_its_return(tmp_path, filename):
+    workflow_path = Path(__file__).resolve().parents[3] / ".github/workflows" / filename
     _assert_pull_request_types(workflow_path)
 
-    mutated = workflow_path.read_text(encoding="utf-8").replace(
-        "types: [opened, synchronize, reopened, edited]",
+    original = workflow_path.read_text(encoding="utf-8")
+    mutated = original.replace(
         "types: [opened, synchronize, reopened]",
+        "types: [opened, synchronize, reopened, edited]",
     )
-    assert mutated != workflow_path.read_text(encoding="utf-8")
-    mutated_path = tmp_path / "ci.yml"
+    assert mutated != original
+    mutated_path = tmp_path / filename
     mutated_path.write_text(mutated, encoding="utf-8")
     with pytest.raises(AssertionError):
         _assert_pull_request_types(mutated_path)
