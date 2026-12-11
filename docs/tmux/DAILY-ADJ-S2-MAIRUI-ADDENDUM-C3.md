@@ -1,6 +1,7 @@
-# DAILY-ADJ-S2-MAIRUI-ADDENDUM-C3｜S2 麦蕊双证源分段实施补篇（下篇：C3 分类＋测试矩阵＋待真调常数）｜v3.1
+# DAILY-ADJ-S2-MAIRUI-ADDENDUM-C3｜S2 麦蕊双证源分段实施补篇（下篇：C3 分类＋测试矩阵＋待真调常数）｜v3.2
 
-- 抬头：v3.1｜主笔：`ai.4`（在 ai.7 的 v2 上修订）｜待非作者复审：`ai.0`（实证）、`ai.2`（Kimi）
+- 抬头：v3.2｜主笔：`ai.4`（在 ai.7 的 v2 上修订）｜待非作者复审：`ai.0`（实证）、`ai.2`（Kimi）
+- v3.2（2026-12-11，`ai.1` 按 `ai.2` 对 C3 初版 `4982f732` 的必改 1）：§1.2 顺位 7 补入 C2 产出的 10 个证明类拒因；其余条款未改。
 - 配套上篇与基线：见 [`DAILY-ADJ-S2-MAIRUI-ADDENDUM.md`](./DAILY-ADJ-S2-MAIRUI-ADDENDUM.md)，基线 `origin/main@42622b5f`＋`#939@18718422`。沿用上篇的单用户许可、假桩和虚构码限制。
 
 ---
@@ -28,7 +29,7 @@
 | **4** | 同次候选集含同 owner、同证、同码、`kind="adjust_factor"`、`data_date=day` 的合格行，快照却无 `report_adjustment`。优先于同日稍晚重试拒产；物理提交迟到、无发布证据或后续快照才见到的版本不参与。无快照时才走上篇共用资格查询。 | **`adjust_reader_refused`（读者拒冻）** |
 | **5** | 同 `eval_licence` 最新合法终态回执记 `zero_event_after_retraction`（撤回写入所在北京交易日禁转） | `adjust_held`（按设计保留） |
 | **6** | 同 `eval_licence` 回执记 `reference_bar_required`、`mairui_hfq_bars_incomplete`、`mairui_hfq_licence_conflict`、`mairui_upstream_timeout_db` → **`adjust_no_bars`**（缺口②⑥）；记 `window_calendar_incomplete`、`reference_calendar_missing` → **`adjust_calendar_incomplete`** | `adjust_no_bars` ／ `adjust_calendar_incomplete`（没有行情） |
-| **7** | 同 `eval_licence` 回执（含同证批级阻断）记 `mairui_jnfh_missing`、`mairui_jnfh_malformed`、`mairui_jnfh_unimplemented_in_window`、`mairui_jnfh_coverage_short`（缺口④）、`mairui_single_day_window_refused`、`mairui_reconcile_mismatch`（缺口③⑤）、`mairui_hfq_malformed`、`mairui_upstream_timeout_jnfh`、`mairui_egress_busy`、`mairui_rate_or_pause_denied`、`halt_present`（缺口⑥）、`event_head_conflict` | `adjust_proof_missing`（证明缺失） |
+| **7** | 同 `eval_licence` 回执（含同证批级阻断）记 `mairui_jnfh_missing`、`mairui_jnfh_malformed`、`mairui_jnfh_unimplemented_in_window`、`mairui_jnfh_coverage_short`（缺口④）、`mairui_single_day_window_refused`、`mairui_reconcile_mismatch`（缺口③⑤）、`mairui_hfq_malformed`、`mairui_upstream_timeout_jnfh`、`mairui_egress_busy`、`mairui_rate_or_pause_denied`、`halt_present`（缺口⑥）、`event_head_conflict`；以及 C2 产出的其余证明类拒因 `reference_head_conflict`、`snapshot_out_of_order`、`zero_event_observation_receipt_mismatch`、`zero_event_db_receipt_mismatch`、`zero_event_ruling_missing`、`zero_event_ruling_stale`、`zero_event_ruling_mismatch`、`unverified_jnfh_dependency`，和按 `event_head_conflict`／`mairui_egress_busy` 同类口径归此的 `zero_event_active_head`、`mairui_hfq_material_busy`（均不得兜底为 `adjust_not_run`） | `adjust_proof_missing`（证明缺失） |
 | **8** | 其余：开关关闭、无匹配 `eval_licence` 且 `<= eval_cutoff` 的终态回执、回执记 `derivation_outside_cutoff`、`cap_overflow_deferred` 或全局 `daily_adjustment_batch_failed` | `adjust_not_run`（功能或调度未做） |
 
 ---
