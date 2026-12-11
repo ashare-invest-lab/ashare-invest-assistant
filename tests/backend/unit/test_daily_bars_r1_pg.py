@@ -4,9 +4,12 @@ import datetime as dt
 import json
 import uuid
 from functools import partial
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from app.db.tables.daily_bars import outbox
+from app.db.tables.licences import mairui_egress_limits, user_data_licences
 from app.db.tables.market import daily_bars, quotes_snapshot
 from app.db.tables.ops import ingest_request_log
 from app.db.tables.realtime import daily_reports, pipeline_runs
@@ -165,7 +168,7 @@ def test_slot_deadline_and_lease_handoff(market_close, monkeypatch, boundary):  
             assert lease is None
 
     def synthetic_https(_path, _secret, _query, *, decimal, at_wire, on_response,
-                        on_raw_response):
+                        on_raw_response, before_connect):
         phases.append("connect")
         if boundary == "slow_connect":
             w.stamp = at(w, 17, 20, 30)
@@ -209,6 +212,109 @@ def test_slot_deadline_and_lease_handoff(market_close, monkeypatch, boundary):  
         assert daily_bars_ready(conn, OWNER, w.day)[0]
     with egress.single_egress(w.engine) as lease:
         assert lease is not None
+
+
+def test_dns_crossing_b1_cutoff_forbids_socket_creation(market_close, monkeypatch):  # noqa: F811
+    w = market_close
+    stage_empty(w, CODES[:1])
+    w.stamp = at(w, 17, 19)
+    assert enqueue_slot(w) == 1
+    w.stamp = at(w, 17, 20, 29)
+    limit = mairui_egress_limits.c
+    with w.engine.connect() as conn:
+        before = conn.execute(select(limit.scope, limit.http_attempts, limit.quota_units)).all()
+
+    def resolve(*args, **kwargs):
+        assert w.stamp == at(w, 17, 20, 29)
+        w.stamp = at(w, 17, 20, 30)
+        return [(2, 1, 0, "", ("192.0.2.1", 443))]
+
+    dns = Mock(side_effect=resolve)
+    socket_factory = Mock(side_effect=AssertionError("outside B1 window"))
+    tls_factory = Mock(side_effect=AssertionError("outside B1 window"))
+    monkeypatch.setattr(egress, "socket", SimpleNamespace(
+        AF_INET=2, SOCK_STREAM=1, getaddrinfo=dns, socket=socket_factory,
+    ))
+    monkeypatch.setattr(egress, "ssl", SimpleNamespace(create_default_context=tls_factory))
+    monkeypatch.setattr(egress, "mairui_get", egress.mairui_get.func)
+    w.heartbeat()
+
+    dns.assert_called_once()
+    socket_factory.assert_not_called()
+    tls_factory.assert_not_called()
+    row, = slot_rows(w)
+    assert row.status == "failed" and row.error_code == "daily_bars_batch_expired"
+    assert row.attempted_at is None and row.stats.get("reserved", 0) == 0
+    assert requests_for(w, CODES[0]) == [("done", "P1")]
+    with w.engine.connect() as conn:
+        after = conn.execute(select(limit.scope, limit.http_attempts, limit.quota_units)).all()
+        assert sorted(before) == sorted(after)
+        assert all(row == (None, False) for row in conn.execute(select(
+            limit.token, limit.wire_charged,
+        )))
+        assert not routine_close_pending(conn, w.stamp)
+    with egress.single_egress(w.engine) as lease:
+        assert lease is not None
+
+
+def test_b1_licence_backoff_does_not_create_generic_wake(market_close, monkeypatch):  # noqa: F811
+    w = market_close
+    stage_empty(w, CODES[:2])
+    w.stamp = at(w, 17, 19)
+    assert enqueue_slot(w) == 2
+    w.heartbeat()
+    assert sorted(row.status for row in slot_rows(w)) == ["done", "pending"]
+    assert len(w.calls) == 3
+    w.stamp = at(w, 17, 19, 5)
+    retry_at = at(w, 17, 19, 35)
+    with w.engine.begin() as conn:
+        conn.execute(update(user_data_licences).where(
+            user_data_licences.c.id == LICENCE,
+        ).values(paused_until=retry_at))
+    consumer.wake_delayed(w.engine, w.client, clock=lambda: w.stamp, stop=w.stop, halt=w.halt)
+    assert w.client.zcard(jobs.DELAYED_KEY) == 0
+    w.stamp = at(w, 17, 19, 36)
+    monkeypatch.setattr(jobs, "slot_jobs", lambda *_: [])
+    assert jobs.beat_slots(w.settings, w.client, w.stamp) == []
+    assert jobs.worker_tick(w.settings, w.client) == []
+    with w.engine.connect() as conn:
+        assert conn.scalar(select(func.count()).select_from(outbox).where(
+            outbox.c.idempotency_key.contains(":daily:1:codes="),
+        )) == 0
+    for _ in range(2):
+        w.heartbeat()
+    assert [row.status for row in slot_rows(w)] == ["done", "done"]
+    assert all(requests_for(w, code) == [("done", "P1"), ("done", "P1")] for code in CODES[:2])
+
+
+def test_operator_pause_holds_enqueued_b1_until_expiry(market_close):  # noqa: F811
+    w = market_close
+    stage_empty(w, CODES[:1])
+    w.stamp = at(w, 17, 19)
+    assert enqueue_slot(w) == 1
+    w.calls.clear()
+    w.stamp = at(w, 17, 19, 30)
+    args = {
+        "grant_reader": lambda _: w.grant,
+        "clock": lambda: w.stamp,
+        "stop": w.stop,
+        "halt": w.halt,
+        "paused_check": lambda: True,
+        "transport": fetcher.MairuiDailyBarsSource(secret_loader=lambda *_: "fictional"),
+    }
+    row, = slot_rows(w)
+    assert consumer.process(w.engine, row.id, **args) == "delayed"
+    tick_args = {key: value for key, value in args.items() if key not in {"clock", "stop", "halt"}}
+    assert consumer.tick(w.engine, **tick_args) == 0
+    assert slot_rows(w)[0].status == "pending"
+    assert not w.calls
+    w.stamp = at(w, 17, 20, 30)
+    assert consumer.tick(w.engine, **tick_args) == 1
+    row, = slot_rows(w)
+    assert row.status == "failed" and row.error_code == "daily_bars_batch_expired"
+    assert row.attempted_at is None
+    assert row.stats.get("reserved", 0) == row.stats.get("settled", 0) == 0
+    assert not w.calls
 
 
 def test_listed_isolates_only_proven_wire_and_keeps_other_pages(market_close, monkeypatch):  # noqa: F811
@@ -486,3 +592,26 @@ def test_only_same_day_bar_crosses_ordinary_report_cutoff(prior_report):
         assert recovered.known_events["eval_cutoff"] == at(w, 17, 30).astimezone(
             dt.UTC,
         ).isoformat(timespec="microseconds")
+
+
+def test_after_asof_gap_participates_in_report_recovery(prior_report, monkeypatch):
+    w = prior_report
+    routine_time = at(w, 17, 30)
+    prefix = f"daily_bars_after_asof:{CODES[0]}"
+    with w.engine.begin() as conn:
+        conn.execute(insert(pipeline_runs).values(
+            kind="daily_batch", step="tb76.daily_analysis", run_date=w.day,
+            status="partial", started_at=routine_time, finished_at=routine_time + dt.timedelta(seconds=1),
+            stats={"users": {str(OWNER): {"issues": [prefix]}}},
+        ))
+        build(conn, OWNER, w.day, routine_time + dt.timedelta(seconds=1))
+        report = latest(conn, OWNER, w.day)
+        assert any(gap["key"] == f"pipeline.{prefix}" for gap in report.gaps)
+        assert not report.summary["daily_bars_complete"]
+    commit_bar(w)
+    with monkeypatch.context() as fixture:
+        fixture.setattr(daily, "latest", lambda *_: SimpleNamespace(gaps=report.gaps, body={}))
+        with w.engine.connect() as conn:
+            assert daily._recovery_watermark(conn, OWNER, w.day, w.stamp) == (
+                w.stamp.astimezone(dt.UTC).isoformat()
+            )

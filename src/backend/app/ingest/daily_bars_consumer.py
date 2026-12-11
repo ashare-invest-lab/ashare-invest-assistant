@@ -195,6 +195,13 @@ def _pause(
     return max((value for value in deadlines if value and value > now), default=None)
 
 
+def _operator_paused(paused_check: Callable[[], bool] | None) -> bool:
+    try:
+        return paused_check is not None and paused_check()
+    except (OSError, redis.RedisError):
+        return True
+
+
 def _authorized(conn: Connection, item: IntentRow, grant: object, now: dt.datetime) -> bool:
     if not valid_grant(grant, cast(uuid.UUID, item["user_id"]), now):
         return False
@@ -522,7 +529,10 @@ def process(
             cutoff = _cutoff(item, conn)
             if max(now, paused or now) >= cutoff:
                 return _finish_with_issue(conn, item, "daily_bars_batch_expired", now)
-            if paused or (multiday and multi.held(conn, now, halt, paused_check)):
+            if (
+                paused or (b1_retry and _operator_paused(paused_check))
+                or (multiday and multi.held(conn, now, halt, paused_check))
+            ):
                 return "delayed"
             if batch_budget(item["batch_kind"]).kind == "unset":
                 return "disabled"
@@ -759,6 +769,9 @@ def process(
                 if approval is not None:
                     check_recovery_send(conn, current, grant, now, additional=1)
                 if b1_retry:
+                    if _operator_paused(paused_check):
+                        window_deferred = True
+                        raise HistoryWindowDeferredError()
                     assert current_page is not None  # noqa: S101 - send selects the page.
                     code = current_page[0]
                     if len(b1_parents(conn, [code], now).get(code, ())) != 1:
@@ -836,8 +849,10 @@ def process(
                         del audit["plan"][audit["reserved"] - 1]
                         release_unsent_reservation(conn)
                         raise
-                if (auto and gapfill is not None and gapfill.held(halt, fetcher._stamp(clock))) or (
-                    multiday and multi.held(conn, fetcher._stamp(clock), halt, paused_check)
+                if (
+                    (b1_retry and _operator_paused(paused_check))
+                    or (auto and gapfill is not None and gapfill.held(halt, fetcher._stamp(clock)))
+                    or (multiday and multi.held(conn, fetcher._stamp(clock), halt, paused_check))
                 ):
                     release_unsent_reservation(conn)
                     window_deferred = True
@@ -855,7 +870,7 @@ def process(
                     if now >= cutoff:
                         raise DailyBarsPlanError("daily_bars_batch_expired")
                 except (DailyBarsPlanError, UpstreamHaltError):
-                    if call_cap is not None:
+                    if call_cap is not None or b1_retry:
                         del audit["plan"][audit["reserved"] - 1]
                         release_unsent_reservation(conn)
                     raise
@@ -1099,7 +1114,7 @@ def process(
             conn.execute(run_update.values(status="running" if outcome == "pending" else status,
                                            stats=stats, error=error,
                                            finished_at=None if outcome == "pending" else clock()))
-            if not auto and not cap_finished and "recovery" not in audit and quota_resume:
+            if not (auto or b1_retry or cap_finished) and "recovery" not in audit and quota_resume:
                 resume_pending = window_deferred or any(
                     ready_for_window(
                         conn, code, item["source_licence_id"], days,
@@ -1262,7 +1277,10 @@ def _resume(
                 .order_by(outbox.c.created_at, outbox.c.batch_seq, outbox.c.id)
                 .with_for_update(of=outbox)).mappings()
             for item in candidates:
-                if "multiday" in item["stats"] or _needs_recovery_reapproval(item):
+                if (
+                    {"multiday", "b1_retry"} & item["stats"].keys()
+                    or _needs_recovery_reapproval(item)
+                ):
                     continue
                 if "recovery" in item["stats"]:
                     _finish_with_issue(
@@ -1363,8 +1381,9 @@ def wake_delayed(
         for item in items:
             if _needs_recovery_reapproval(item):
                 continue
-            # Automatic cells are polled by the consumer. A generic Redis wake loses their scope.
-            if item["stats"].get("auto_gapfill") or "multiday" in item["stats"]:
+            # The consumer polls these intents directly. A generic wake loses their scope.
+            stats = item["stats"]
+            if stats.get("auto_gapfill") or {"multiday", "b1_retry"} & stats.keys():
                 continue
             if item["error_code"] == RESUME_PENDING and _superseded_listed_resume(conn, item):
                 continue
@@ -1831,10 +1850,7 @@ def enqueue_personal_b1_retry(
     scoped_halt = halt_file(halt, True)
     if not B1_START <= now.time() < B1_DEADLINE or stop.exists() or scoped_halt.exists():
         return 0
-    try:
-        if paused_check is not None and paused_check():
-            return 0
-    except (OSError, redis.RedisError):
+    if _operator_paused(paused_check):
         return 0
     count = 0
     with single_egress(engine) as lease, engine.begin() as conn:
@@ -1929,7 +1945,8 @@ def next_daily_work(
         now = fetcher._stamp(clock)
         paused = _pause(conn, item, now)
         if max(now, paused or now) < _cutoff(item, conn) and (
-            paused or delayed_until(conn, now, item["batch_kind"], item["window_trading_days"])
+            paused or (is_b1_1719(item) and _operator_paused(paused_check))
+            or delayed_until(conn, now, item["batch_kind"], item["window_trading_days"])
         ):
             continue
         return item, scope

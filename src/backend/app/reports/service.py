@@ -29,6 +29,8 @@ from app.schemas.enums import GapReason
 from app.suggestions.service import summary
 
 COMPLETE = ("ready", "partial")
+DAILY_BAR_ISSUE_PREFIXES = ("daily_bars_missing:", "daily_bars_after_asof:")
+DAILY_BAR_GAP_PREFIXES = tuple("pipeline." + prefix for prefix in DAILY_BAR_ISSUE_PREFIXES)
 
 
 def canonical(value: Any) -> str:  # noqa: ANN401
@@ -221,13 +223,15 @@ def build(
     else:
         issues = own_analysis.get("issues", [])
         if post_close_bar_recovery:
-            repairable = ("daily_bars_missing:", "daily_bars_after_asof:")
             repaired = visible_final_bar_times(
                 conn, user_id, date,
-                {issue.partition(":")[2] for issue in issues if issue.startswith(repairable)},
+                {
+                    issue.partition(":")[2] for issue in issues
+                    if issue.startswith(DAILY_BAR_ISSUE_PREFIXES)
+                },
                 now, post_close_bar_recovery=True,
             )
-            cleared = {prefix + code for code in repaired for prefix in repairable}
+            cleared = {prefix + code for code in repaired for prefix in DAILY_BAR_ISSUE_PREFIXES}
             issues = [issue for issue in issues if issue not in cleared]
         gaps.extend(
             _gap("pipeline." + issue, "策略装配缺口；未填造置信度、止损或正式卡批准。")
@@ -720,7 +724,7 @@ def build(
                 "post_close_bar_recovery": post_close_bar_recovery,
                 "bar_cutoff": bar_cutoff.isoformat(),
                 "daily_bars_complete": not any(
-                    gap["key"].startswith("pipeline.daily_bars_missing:") for gap in gaps
+                    gap["key"].startswith(DAILY_BAR_GAP_PREFIXES) for gap in gaps
                 ),
                 "supersedes_revision": previous.revision if previous else None,
             },
