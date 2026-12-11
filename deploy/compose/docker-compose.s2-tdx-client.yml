@@ -1,0 +1,16 @@
+# Explicit opt-in layer for the local worker only.
+services:
+  worker:
+    environment:
+      AIA_S2_TDX_CLIENT_RECEIPT_DIR: /run/aia/receipts/s2-tdx-client
+      AIA_S2_TDX_CLIENT_SNAPSHOT_DIR: /run/aia/s2-tdx-client
+    volumes:
+      - type: volume
+        source: s2_tdx_client
+        target: /run/aia/s2-tdx-client
+        read_only: true
+
+volumes:
+  s2_tdx_client:
+    external: true
+    name: ${AIA_VOLUME_PREFIX:?use the original compose project}_s2_tdx_client
