@@ -478,3 +478,5 @@ DEPLOY-8080-BE-RETRY-ACCEPT-1210｜PASS｜同步 e6babf98 到 ebf7414f；库 005
 2026-12-10 21:30 MST｜DAILY-ADJ-S2-T-MAIRUI-CARD-V2-1210｜WIP（已派）｜ai.7（send id=c302b4a6）：按 Kimi 必改 6 出卡 v2（≤100 行、对照表、单用户自用前提、配额按全系统），依赖真调项标「待真调」。｜pane/DAILY-ADJ-S2-T-MAIRUI-CARD-V2-1210.md
 2026-12-10 21:30 MST｜DAILY-ADJ-S2-T-MAIRUI-PROBE-1210｜已备卡（排 ai.0 #936 与 SYNC8080-1210D 之后）｜3 次请求不重试，经既有出口与限额，先核 HALT／余量；只出状态码、字段名、行数、日期范围、空值与小数位计数，不出真实代码／数值／原始返回，原始返回只留本机受保护目录。｜pane/DAILY-ADJ-S2-T-MAIRUI-PROBE-1210.md
 2026-12-10 21:30 MST｜AGENTS-MAIRUI-DELEGATE-1210｜已备卡（排 ai.1 #932 v4 之后、C3 之前）｜git grep 出全部「真调麦蕊须人类本人批准」条文最小改「编排者代批」，其余红线不动；docs-only PR，Kimi 口径审计。｜pane/AGENTS-MAIRUI-DELEGATE-1210.md
+2026-12-10 21:27 MST｜CI-EFF-C1B-MERGEMAIN-1210（PR #934@77aee574）｜同头全绿｜26 个检查名 25 过／1 跳过／0 红；待 ai.0 复审新头后组长合入（排 ai.0 #936 盯 CI 之后，优先于 8080 同步）。#933@4c64aaca、#936@53c957a3 各剩 1 项在跑、0 红。
+2026-12-10 21:28 MST｜DAILY-ADJ-S2-V4-1210（PR #932）｜CI 席放行｜ai.1（send id=8c1a1dbd）：v4 本地 2c13a42f（307b7947 之上一提交），12 条必改逐条并入，945→999 行（净增 54），定时与负结果照 #936@53c957a3，本地门禁过；放行快进推送占 #934 腾出的席位，推后 ai.0＋Kimi 复核。③已在 21:28 节裁为 A，待麦蕊卡 v2 定稿后另改。｜done/DAILY-ADJ-S2-V4-1210/
