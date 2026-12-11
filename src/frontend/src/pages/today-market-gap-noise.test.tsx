@@ -250,7 +250,7 @@ describe('/today NoSignals 五态生命周期与零请求守卫', () => {
     withSignalView.unmount();
 
     server.use(
-      http.get('/api/v1/today', () => HttpResponse.json(mkToday({ daily_report: { date: DATE, status: 'not_generated' } }))),
+      http.get('/api/v1/today', () => HttpResponse.json(mkToday({ daily_report: { date: DATE, status: 'not_yet' } }))),
     );
     mountPage('/today');
     await screen.findByTestId('today-status-bar');
