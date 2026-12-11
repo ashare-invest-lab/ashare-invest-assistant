@@ -686,3 +686,5 @@ DAILY-MISS-1211｜DONE｜两只（MISS_A／MISS_B）17:15 例行 P1 实发均得
 - 2026-12-11 07:03 MST | PR #947 返修新头 b863e2fb 已推（旧 CI 四失败文件本地 524/524 全过＋17:19→17:30 无参消缺通过，run 48797464603 在跑），已派 ai.0＋Kimi 同头差量复核、ai.6 转盯新头 CI；ai.4 在本地 S2-C2 收窄参考日线等待范围剔除两类无效空等
 - 2026-12-11 07:21 MST | PR #947@b863e2fb 获 ai.0（A席117过）＋ai.7（B席）＋Kimi（独立反证）三席同头 PASS，正由 ai.6 拉取 CI 48797464603 终态；ai.4 已写交接完成新会话轮换就位接推 #946
 - 2026-12-11 07:21 MST | OPS-SMALL-BATCH 补齐 dotglob/nullglob 枚举与分钟时钟加戳（harness 13 passed）后开出 Ready PR #949@849b126a；Kimi 正核验 #948@6bc23dcb 与 R3 v2，ai.7 正产出 R3 零分叉施工规格书
+- 2026-12-11 07:28 MST | PR #948@6bc23dcb（EXTERN-STUDY-LAST5-1211，外出学习五问缺口实证回填）26 项检查全绿＋Kimi 复核 PASS，评论「可合入」后已合入 main@ab08a7b9（第 15 单）并清掉对应 worktree
+- 2026-12-11 07:28 MST | PR #949@849b126a（OPS-SMALL-BATCH）获 ai.0 终审实跑 PASS，等 CI 绿即合；PR #947@b863e2fb 五片转绿仅片 3 红，ai.3 正输出精确根因与修法
