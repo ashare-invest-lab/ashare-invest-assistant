@@ -1286,7 +1286,7 @@ ai.3 不换 mcode，改为 Antigravity 的 Gemini 4 Carbon high：`agy --dangero
 8. 每周两个数：每单「开单→合入」耗时与退回次数，组长记 BOARD，编排者每周复核。
 
 ## CI 提速 v2（2026-12-11 09:37 MST，t2528u/t2529u；授权依据 t2459u「照做就是」）
-依据：box /workspace/team/status/CI-SPEED-STUDY-1211.md（40 轮 1141 job 统计＋对照 Home Assistant、Sentry、GitHub 并发文档、xdist）。结论：长尾大头是 main 同组 concurrency 排队（ci.yml 19–22 行：两轮 main 首 job 前分别等 14.8、19.4 分钟；20 轮里 4 轮被取消、没跑全量），不是测试慢；最慢片 P90 30.9 分钟，已达标。
+依据：本分支 docs/tmux/extern/CI-SPEED-STUDY-1211.md（40 轮 1141 job 统计＋对照 Home Assistant、Sentry、GitHub 并发文档、xdist）。结论：长尾大头是 main 同组 concurrency 排队（ci.yml 19–22 行：两轮 main 首 job 前分别等 14.8、19.4 分钟；20 轮里 4 轮被取消、没跑全量），不是测试慢；最慢片 P90 30.9 分钟，已达标。
 服务主线：PR 合入更快，主线单少等。门禁不降（必需检查、非作者评审、普通 merge 不变，main 每次 push 逐次全量）。
 1. CI-V2-A（高档）：main 每次 push 用独立并发组，不再互等、不再被取消；PR 同分支保留 cancel-in-progress。验收：连续 3 次 main push 全部各跑全量；最慢 PR 端到端用 CI 记录对比改前改后。须先核组织 runner 并发额度。Codex L2。
 2. CI-V2-B（高档）：CD03 先迁移一次做模板库，每条用例克隆独立库，隔离不变。验收：418 条全绿，CD03 片耗时实测对比。Codex L3。
