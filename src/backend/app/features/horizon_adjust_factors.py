@@ -263,13 +263,14 @@ def _observation_and_ruling(
 
 def _require_owned_close_scope(
     conn: Connection, owner: UUID, licence: UUID, code: str, data_date: date, now: datetime,
+    *, local_vendor_derivation: bool = False,
 ) -> None:
     from app.marketdata.daily_bars import daily_universe
     from app.marketdata.daily_snapshot import active_licence_id
 
     _require(SH_SZ_CODE.fullmatch(code) and now.astimezone(BEIJING).date() == data_date,
              "adjustment_unsupported_identity")
-    _require(active_licence_id(conn, owner, now) == licence
+    _require(active_licence_id(conn, owner, now, include_paused=local_vendor_derivation) == licence
              and code in daily_universe(conn, owner, data_date), "owned_scope_required")
 
 
@@ -409,8 +410,10 @@ def _store(conn: Connection, user_id: UUID, licence_id: UUID | None, code: str, 
     bounded = mairui or proof is not None
     if bounded:
         _require(computed_at < decision_cutoff(data_date), "derivation_outside_cutoff")
-        _require_owned_close_scope(conn, user_id, cast(UUID, licence_id), code, data_date,
-                                   computed_at)
+        _require_owned_close_scope(
+            conn, user_id, cast(UUID, licence_id), code, data_date, computed_at,
+            local_vendor_derivation=mairui,
+        )
     if proof is not None:
         _check_zero_write(conn, user_id, cast(UUID, licence_id), code, data_date, source_key,
                           source_version, payload, rows, proof, computed_at)
