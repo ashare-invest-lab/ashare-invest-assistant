@@ -11,10 +11,11 @@ const STATUS = { declared: '已声明', verified_doc: '文档核实', verified_l
 const AMOUNT_FACT_PREFIX = AMOUNT + ' = ';
 
 function gapText({ key, reason, message }: Gap): string {
-  const { field, detail } = dimensionGap(key, message);
+  const { field, detail, adjustment } = dimensionGap(key, message);
   const cause = labelOf(GAP_REASON, reason) ?? '未知';
   if (!field) return `${cause}：${message}`;
-  return detail ? `${field}：${detail}（${cause}）` : `${field} · ${cause}：${message}`;
+  const suffix = adjustment ? '' : `（${cause}）`;
+  return detail ? `${field}：${detail}${suffix}` : `${field} · ${cause}：${message}`;
 }
 
 function isAmountIssue(gap: Gap, issue: string): boolean {
