@@ -50,6 +50,7 @@ from tests.backend.unit.test_daily_adjustment_s1_pg import (
     RIGHT_DAY,
     framed,
     pg_world,  # noqa: F401 - pytest fixture
+    produce,
     record,
     snapshot,
     stamp,
@@ -529,6 +530,59 @@ def _witness(conn: Connection, version: UUID, seen: datetime) -> None:
             stats=publication._publication_identity(row),
         )
     )
+
+
+def test_unpublished_mairui_does_not_hide_s1_tdx_from_implicit_reads(
+    world: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    image = snapshot(tmp_path / "gbbq", D2, [record(D2)])
+    tdx = produce(world, monkeypatch, D2, image, start=D1)
+    assert tdx is not None
+    cutoff = stamp(D2, 30)
+    identity = {"user_id": OWNER, "licence_id": LICENCE, "as_of": cutoff}
+    with world.begin() as conn:
+        tdx_sha = _row(conn, tdx).payload["snapshot_sha256"]
+
+        def read(sha: str, version_id: UUID | None = None) -> list[UUID]:
+            result = af.read_adjustment_factors(
+                conn, **identity, code=CODE, dates=DAYS, anchor=D2,
+                snapshot_sha256=sha, version_id=version_id,
+            )
+            return [item["version_id"] for item in result.factors]
+
+        def gate(sha: str) -> list[UUID]:
+            result = af.formal_rerun_gate(
+                conn, **identity, codes=[CODE], window_first_day=D1, T=D2, snapshot_sha256=sha,
+            )
+            return result[CODE]["version_ids"]
+
+        assert read(tdx_sha) == [tdx, tdx]
+        assert gate(tdx_sha) == [tdx]
+        assert _freeze(conn, cutoff)["report_adjustment"]["version_id"] == str(tdx)
+
+        ref = _reference(conn)
+        zero = _mairui_payload(conn)
+        _receipt(conn, zero, ref)
+        unpublished = _write(conn, zero, ref)
+        assert _row(conn, unpublished).supersedes_id == tdx
+        assert read(tdx_sha) == read(tdx_sha, tdx) == [tdx, tdx]
+        assert gate(tdx_sha) == [tdx]
+        assert _freeze(conn, cutoff)["report_adjustment"]["version_id"] == str(tdx)
+
+        event = _licensed_event(conn)
+        payload = _event_factors()
+        mairui_sha = payload["snapshot_sha256"]
+        published = af._store(
+            conn, OWNER, LICENCE, CODE, D2, "cumulative", mairui_sha, TYPE, payload,
+            [_row(conn, event), _reference(conn, D1)], None, produced=True,
+        )
+        assert _row(conn, published).supersedes_id == unpublished
+        assert read(mairui_sha, published) == []
+        _witness(conn, published, stamp(D2, 22))
+        assert read(tdx_sha) == []
+        assert read(mairui_sha) == [published, published]
+        assert gate(mairui_sha) == [published]
+        assert _freeze(conn, cutoff)["report_adjustment"]["version_id"] == str(published)
 
 
 def test_published_lineage_at_report_cutoff(world: Engine, monkeypatch: pytest.MonkeyPatch) -> None:

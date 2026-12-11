@@ -1,13 +1,25 @@
 """Point-in-time publication for single-user licensed Mairui adjustment factors."""
 
 from collections import defaultdict
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta, timezone
 from typing import cast as typed_cast
 from uuid import UUID, uuid5
 
-from sqlalchemy import Connection, Engine, RowMapping, String, and_, any_, cast, func, select, true
+from sqlalchemy import (
+    Connection,
+    Engine,
+    RowMapping,
+    Select,
+    String,
+    and_,
+    any_,
+    cast,
+    func,
+    select,
+    true,
+)
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -164,40 +176,29 @@ def publish_committed(
         )
 
 
-def publication_applies(conn: Connection, row: RowMapping, cutoff: datetime) -> bool:
-    """A direct read cannot bypass publication by supplying a version id."""
-    marked = isinstance(row.payload, dict) and _has_policy(row)
-    stmt = (
+def _receipt_join() -> ColumnElement[bool]:
+    return and_(
+        runs.kind == "daily_batch", runs.step == PUBLICATION_STEP, runs.status == "ok",
+        runs.run_date == c.data_date, runs.stats["version_id"].astext == cast(c.id, String),
+    )
+
+
+def _factor_rows(cutoff: datetime) -> Select[tuple[object, ...]]:
+    return (
         select(
+            versions,
             _mairui_derived().label("mairui"),
             runs.id.label("publication_id"),
             runs.stats.label("publication_stats"),
             runs.finished_at.label("publication_at"),
         )
         .select_from(versions.outerjoin(pipeline_runs, _receipt_join()))
-        .where(c.id == row.id)
+        .where(c.available_at <= cutoff, c.kind == "adjust_factor", c.source == "derived")
     )
-    evidence = conn.execute(stmt).mappings().all()
-    for entry in evidence:
-        if not entry.mairui:
-            return not marked
-        if (
-            marked
-            and entry.publication_id == _publication_id(row.id)
-            and entry.publication_stats == _publication_identity(row)
-            and entry.publication_at is not None
-            and row.available_at <= entry.publication_at <= cutoff
-            and entry.publication_at < decision_cutoff(row.data_date)
-        ):
-            return True
-    return False
 
 
-def _receipt_join() -> ColumnElement[bool]:
-    return and_(
-        runs.kind == "daily_batch", runs.step == PUBLICATION_STEP, runs.status == "ok",
-        runs.run_date == c.data_date, runs.stats["version_id"].astext == cast(c.id, String),
-    )
+def _published(row: RowMapping, cutoff: datetime) -> bool:
+    return _matches_receipt(row, cutoff) if row.mairui else not _has_policy(row)
 
 
 @dataclass(frozen=True)
@@ -238,6 +239,37 @@ def _chain_heads(
     return [ReportCandidate(rows[i], len(heads)) for i in heads]
 
 
+def _published_heads(
+    rows: Iterable[RowMapping], cutoff: datetime,
+    allowed_ids: Collection[UUID] | None = None,
+) -> list[ReportCandidate]:
+    # Owner, kind and source are fixed in both callers. Keep every visible node for edges.
+    groups: dict[tuple[str, UUID | None, date, str], dict[UUID, RowMapping]] = defaultdict(dict)
+    accepted: dict[tuple[str, UUID | None, date, str], set[UUID]] = defaultdict(set)
+    for row in rows:
+        key = (row.code, row.licence_id, row.data_date, row.source_key)
+        groups[key][row.id] = row
+        if (allowed_ids is None or row.id in allowed_ids) and _published(row, cutoff):
+            accepted[key].add(row.id)
+    return [
+        head for key, group in groups.items() for head in _chain_heads(group, accepted[key])
+    ]
+
+
+def read_selection(
+    conn: Connection, owner: UUID, code: str, scope: ColumnElement[bool], cutoff: datetime,
+    version_id: UUID | None,
+) -> list[ReportCandidate]:
+    stmt = _factor_rows(cutoff).where(c.user_id == owner, c.code == code, scope)
+    if version_id is None:
+        return _published_heads(conn.execute(stmt).mappings(), cutoff)
+    # Explicit reads pin an immutable version, including superseded versions.
+    for row in conn.execute(stmt.where(c.id == version_id)).mappings():
+        if _published(row, cutoff):
+            return [ReportCandidate(row, 1)]
+    return []
+
+
 def report_selection(
     conn: Connection,
     owner: UUID,
@@ -264,41 +296,19 @@ def report_selection(
     )
     context = select(batch.scalar_subquery().label("batch_id")).subquery()
     candidates = (
-        select(
-            versions,
-            _mairui_derived().label("mairui"),
-            runs.id.label("publication_id"),
-            runs.stats.label("publication_stats"),
-            runs.finished_at.label("publication_at"),
-        )
-        .select_from(versions.outerjoin(pipeline_runs, _receipt_join()))
+        _factor_rows(cutoff)
         .where(
             c.user_id == owner,
             c.licence_id == licence,
             c.scope == "per_licence",
             c.code.in_(codes),
             c.data_date <= anchor,
-            c.available_at <= cutoff,
-            c.kind == "adjust_factor",
-            c.source == "derived",
         )
         .subquery()
     )
-    groups: dict[tuple[str, date, str], dict[UUID, RowMapping]] = defaultdict(dict)
-    accepted: dict[tuple[str, date, str], set[UUID]] = defaultdict(set)
-    batch_id = None
-    for row in conn.execute(
+    rows = conn.execute(
         select(candidates, context.c.batch_id).select_from(context.outerjoin(candidates, true()))
-    ).mappings():
-        batch_id = row.batch_id
-        if row.id is None:
-            continue
-        key = (row.code, row.data_date, row.source_key)
-        groups[key][row.id] = row
-        if (allowed_ids is None or row.id in allowed_ids) and (
-            _matches_receipt(row, cutoff) if row.mairui else not _has_policy(row)
-        ):
-            accepted[key].add(row.id)
-    return [
-        head for key, group in groups.items() for head in _chain_heads(group, accepted[key])
-    ], batch_id
+    ).mappings().all()
+    return _published_heads((row for row in rows if row.id is not None), cutoff, allowed_ids), (
+        rows[0].batch_id
+    )

@@ -31,8 +31,9 @@ from app.features.horizon_adjust_identity import (
 from app.features.horizon_adjust_identity import horizon_hash_v1 as horizon_hash_v1
 from app.features.horizon_adjust_publication import (
     PUBLICATION_POLICY,
+    ReportCandidate,
     decision_cutoff,
-    publication_applies,
+    read_selection,
 )
 from app.features.horizon_zero_events import ZeroProof, hex_digest, marked, stamp, zero_events
 from app.features.pipeline import prepare
@@ -554,20 +555,9 @@ def _heads(conn: Connection, *criteria: ColumnElement[bool], **logical: object) 
     return list(conn.execute(select(visible, branches).where(~revised)).mappings())
 
 
-def _visible(conn: Connection, user_id: UUID, licence_id: UUID | None, code: str,
-             as_of: datetime, version_id: UUID | None = None) -> list[RowMapping]:
-    criteria = (_scope(licence_id), c.available_at <= _aware(as_of))
-    logical = {"user_id": user_id, "kind": "adjust_factor", "source": "derived", "code": code}
-    if version_id is None:
-        return _heads(conn, *criteria, **logical)
-    stmt = select(versions).filter_by(**logical).where(*criteria, c.id == version_id)
-    return list(conn.execute(stmt).mappings())
-
-
 def _event_visibility(conn: Connection, row: RowMapping) -> dict[date, datetime] | None:
     try:
         validate_payload(row.payload, row.transform_version)
-        _require(row.get("branches", 1) == 1, "version_conflict")
         deps = _dependencies(conn, row.dependency_ids, row.user_id, row.licence_id, row.code)
         _require(_dependency_scope(deps) == row.scope and all(r.available_at <= row.available_at
                  for r in deps), "invalid_dependencies")
@@ -603,7 +593,7 @@ def read_adjustment_factors(conn: Connection, *, user_id: UUID, licence_id: UUID
                             version_id: UUID | None = None, anchor: date | None = None,
                             allow_zero_events: bool = False,
                             ) -> FactorBundle:
-    heads = _visible(conn, user_id, licence_id, code, as_of, version_id)
+    heads = read_selection(conn, user_id, code, _scope(licence_id), _aware(as_of), version_id)
     return _read(conn, heads, dates, as_of, snapshot_sha256, anchor=anchor,
                  allow_zero_events=allow_zero_events)
 
@@ -629,7 +619,7 @@ def _observed_factor(row: RowMapping, day: date, events: dict[date, datetime],
             "version_id": row.id}
 
 
-def _read(conn: Connection, heads: list[RowMapping], dates: Sequence[date], as_of: datetime,
+def _read(conn: Connection, heads: list[ReportCandidate], dates: Sequence[date], as_of: datetime,
           snapshot_sha256: str, *, anchor: date | None,
           cutoffs: dict[date, datetime] | None = None,
           allow_zero_events: bool = False) -> FactorBundle:
@@ -639,23 +629,21 @@ def _read(conn: Connection, heads: list[RowMapping], dates: Sequence[date], as_o
     run_day = as_of.astimezone(BEIJING).date()
     last_day = min(anchor, run_day) if anchor is not None else run_day
     requested = sorted(set(dates))
-    heads = [r for r in heads if requested and isinstance(r.payload, dict)
-             and r.payload.get("snapshot_sha256") == snapshot_sha256
-             and _overlaps(r, requested[0].isoformat(), requested[-1].isoformat())]
+    heads = [head for head in heads if requested and isinstance(head.row.payload, dict)
+             and head.row.payload.get("snapshot_sha256") == snapshot_sha256
+             and _overlaps(head.row, requested[0].isoformat(), requested[-1].isoformat())]
     evidence = {}
-    for row in heads:
-        if marked(row.payload) and not allow_zero_events:
+    for head in heads:
+        row = head.row
+        if head.branches != 1 or (marked(row.payload) and not allow_zero_events):
             continue
         events = _event_visibility(conn, row)
         if events is None:
             continue
-        if (row.payload["integrity_audit"].get("publication_policy") == PUBLICATION_POLICY
-                and not publication_applies(conn, row, as_of)):
-            continue
         evidence[row.id] = events, _issue_dates(row.payload)
     for day in requested:
         d = day.isoformat()
-        candidates = [r for r in heads if _overlaps(r, d, d)]
+        candidates = [head.row for head in heads if _overlaps(head.row, d, d)]
         if len(candidates) == 1 and candidates[0].id in evidence and day <= last_day:
             r = candidates[0]
             events, gap_dates = evidence[r.id]
@@ -737,16 +725,17 @@ def _prepare_bar(rows: Sequence[RowMapping], cutoff: datetime) -> Payload | None
                   "is_final": bool(row.payload.get("persisted_receipt"))}
 
 
-def _window_gaps(conn: Connection, row: RowMapping, licence_id: UUID | None, first: date,
+def _window_gaps(conn: Connection, head: ReportCandidate, licence_id: UUID | None, first: date,
                  end: date, as_of: datetime, sha: str,
                  cutoff: Callable[[date], datetime]) -> set[str]:
+    row = head.row
     validate_payload(row.payload, row.transform_version)
     bars = _window_bars(conn, row, licence_id, first, end, as_of)
     declared = {_day(d) for d in row.payload["trade_dates"]}
     days = sorted({end, *(d for d in declared if first <= d <= end), *bars})
     cutoffs = {d: _aware(cutoff(d)) for d in days}
     # row is the immutable version selected at launch, shared by every session and the anchor.
-    bundle = _read(conn, [row], days, as_of, sha, anchor=end, cutoffs=cutoffs)
+    bundle = _read(conn, [head], days, as_of, sha, anchor=end, cutoffs=cutoffs)
     missing = {g.removeprefix(MISSING + ":") for g in bundle.gaps}
     first_day = first.isoformat()
     if row.payload["coverage_start"] > first_day:
@@ -775,15 +764,15 @@ def formal_rerun_gate(conn: Connection, *, user_id: UUID, licence_id: UUID | Non
     result: dict[str, GateResult] = {}
     first, end = window_first_day.isoformat(), T.isoformat()
     for code in codes:
-        heads = _visible(conn, user_id, licence_id, code, as_of)
-        window = [r for r in heads if _overlaps(r, first, end)]
-        row = window[0] if len(window) == 1 else None
+        heads = read_selection(conn, user_id, code, _scope(licence_id), as_of, None)
+        window = [head for head in heads if _overlaps(head.row, first, end)]
+        row = window[0].row if len(window) == 1 else None
         missing = set()
         if row is None or row.scope == "synthetic" or not window_first_day <= T <= run_day:
             missing.add(first)
         else:
             try:
-                missing = _window_gaps(conn, row, licence_id, window_first_day, T, as_of,
+                missing = _window_gaps(conn, window[0], licence_id, window_first_day, T, as_of,
                                        snapshot_sha256, cutoff)
             except ValueError:
                 missing.add(first)
