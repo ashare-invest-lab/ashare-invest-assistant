@@ -870,7 +870,7 @@ def test_bad_code_response_does_not_discard_earlier_or_later_facts(
         enabled=lambda: True,
         clock=lambda: batch._at(D2, 16, 0),
         pause=lambda _: None,
-        source_factory=_source_factory(send),
+        source_factory=_source_factory(send, expected=Priority.P2),
     )
     assert result.outcomes == {
         codes[0]: "jnfh_ready",
