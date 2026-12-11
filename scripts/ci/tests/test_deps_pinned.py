@@ -41,16 +41,11 @@ def test_workflows_declare_merge_group_checks_requested():
         assert events["merge_group"] == {"types": ["checks_requested"]}, path.name
 
 
-def test_queue_concurrency_is_isolated_and_never_cancelled():
+def test_workflows_do_not_add_concurrency_below_the_ci_workflow():
     for path in WORKFLOWS:
         workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
-        for scope in [workflow, *workflow["jobs"].values()]:
-            if "concurrency" not in scope:
-                continue
-            concurrency = scope["concurrency"]
-            assert "github.event_name" in concurrency["group"], path.name
-            assert "github.event_name == 'merge_group' && github.run_id" in concurrency["group"], path.name
-            assert concurrency["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}", path.name
+        assert ("concurrency" in workflow) is (path.name == "ci.yml"), path.name
+        assert all("concurrency" not in job for job in workflow["jobs"].values()), path.name
 
 
 def test_pre_commit_pins_same_version():
