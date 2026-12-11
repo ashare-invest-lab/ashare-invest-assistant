@@ -480,3 +480,5 @@ DEPLOY-8080-BE-RETRY-ACCEPT-1210｜PASS｜同步 e6babf98 到 ebf7414f；库 005
 2026-12-10 21:30 MST｜AGENTS-MAIRUI-DELEGATE-1210｜已备卡（排 ai.1 #932 v4 之后、C3 之前）｜git grep 出全部「真调麦蕊须人类本人批准」条文最小改「编排者代批」，其余红线不动；docs-only PR，Kimi 口径审计。｜pane/AGENTS-MAIRUI-DELEGATE-1210.md
 2026-12-10 21:27 MST｜CI-EFF-C1B-MERGEMAIN-1210（PR #934@77aee574）｜同头全绿｜26 个检查名 25 过／1 跳过／0 红；待 ai.0 复审新头后组长合入（排 ai.0 #936 盯 CI 之后，优先于 8080 同步）。#933@4c64aaca、#936@53c957a3 各剩 1 项在跑、0 红。
 2026-12-10 21:28 MST｜DAILY-ADJ-S2-V4-1210（PR #932）｜CI 席放行｜ai.1（send id=8c1a1dbd）：v4 本地 2c13a42f（307b7947 之上一提交），12 条必改逐条并入，945→999 行（净增 54），定时与负结果照 #936@53c957a3，本地门禁过；放行快进推送占 #934 腾出的席位，推后 ai.0＋Kimi 复核。③已在 21:28 节裁为 A，待麦蕊卡 v2 定稿后另改。｜done/DAILY-ADJ-S2-V4-1210/
+2026-12-10 21:28 MST｜CI-EFF-C1B-MERGEMAIN-1210（PR #934@77aee574）｜DONE（同头双绿）｜ai.4（send id=fbccc44b）：主 48709484852／范围 48709484922，棘轮通过，正文未改。ai.4 转 DECODER-A-PR（已排）。
+2026-12-10 21:29 MST｜CI-EFF-C1B-REREVIEW-1210（PR #934）｜WIP（已派）｜ai.0 忙 #936，改派 Kimi 只读复审新头（send id=7dea074e；bridge 报 STUCK，capture 见已接单在做）：核双亲、合并只带入 #935 两文件、C1B 三文件差量不变、同头全绿；PASS 后组长合入。｜pane/CI-EFF-C1B-REREVIEW-1210.md
