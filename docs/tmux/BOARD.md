@@ -630,3 +630,4 @@ DAILY-MISS-1211｜DONE｜两只（MISS_A／MISS_B）17:15 例行 P1 实发均得
 2026-12-11 03:12 MST｜DAILY-ADJ-S2-C2-FIX1-1211（本地 f5b16a0a）｜DONE→双席复审｜ai.4（send id=2db68586）：五项合一，真出口＋隔离 PG 定点 103 例过、覆盖 54/56、GATE-11／双密扫 0；预扣后拒绝退款、0 HTTP、租约释放，真实 COMMIT 越点首次冻旧头。派 ai.1（新会话，真出口 A 席）＋Kimi（契约 B 席）复审。｜done/DAILY-ADJ-S2-C2-1211/fix1.md、pane/DAILY-ADJ-S2-C2-FIX1-RECHECK-1211.md
 2026-12-11 03:12 MST｜SYNC8080-1211B／#944 复审（ai.0）｜续做｜ai.0 上一轮准备 #944 复审脚本时被 Codex 内容过滤截停，运行树未 merge／restart（忙标记已归档）；已发续做：先完成同步，再复审（中性措辞、临时目录放 .worktrees），再等麦蕊真调令。
 2026-12-11 03:12 MST｜SEAT-ROTATE-AI1｜DONE｜handoff/ai1-1211.md 第四版（02:41）后退出旧会话，cd -P 后在主库重启 Claude，首单接 C2 复审 A 席。
+2026-12-11 03:15 MST｜CI-EFF-C3-COV-SWAP-REVIEW-1211（PR #945@b0c40df2）｜DONE（PASS）｜ai.3（send id=e75faeda）：3 文件 +104/−0，生产代码／nondet／ci.yml／耗时表零差量；14 组合正反序全过；只跑新文件两行均命中，变异确认钉住；tt93、--check（片 0 与 base 逐字同）、GATE-11、密扫 0。需知：新文件未进耗时表致片 1–5 成员重排（非阻断）。待同头 CI 全绿即合入。｜done/CI-EFF-C3-COV-SWAP-1211/review-ai3.md
