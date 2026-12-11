@@ -238,3 +238,58 @@ def frozen_factors(
         return factors
     except (KeyError, ValueError, TypeError, ArithmeticError):
         return []
+
+
+def select_window_qfq_factors(
+    conn: Connection,
+    owner: UUID,
+    lid: UUID,
+    code: str,
+    raw_bars: Sequence[af.Payload],
+    *,
+    first_day: date,
+    anchor: date,
+    cutoff: datetime,
+) -> dict[date, Decimal] | None:
+    """Select one published S2 factor version covering [first_day, anchor] for qfq bar reads."""
+    if not raw_bars or first_day > anchor:
+        return None
+    try:
+        days = sorted({date.fromisoformat(b["trade_date"]) for b in raw_bars})
+        if not days or days[-1] != anchor:
+            return None
+        raw: af.Payload = {"security_code": code, "bars": list(raw_bars)}
+        row = _eligible(conn, owner, lid, raw, days, cutoff)
+        if row is None:
+            return None
+        p = row.payload
+        first_iso, anchor_iso = first_day.isoformat(), anchor.isoformat()
+        if not (p["coverage_start"] <= first_iso <= anchor_iso <= p["coverage_end"]):
+            return None
+        bundle = af.read_adjustment_factors(
+            conn,
+            user_id=owner,
+            licence_id=lid,
+            code=code,
+            dates=days,
+            anchor=anchor,
+            as_of=cutoff,
+            snapshot_sha256=p["snapshot_sha256"],
+            version_id=row.id,
+            allow_zero_events=True,
+        )
+        if bundle.gaps or not bundle.factors:
+            return None
+        if {f["version_id"] for f in bundle.factors} != {row.id}:
+            return None
+        factors: dict[date, Decimal] = {}
+        for item in bundle.factors:
+            val = Decimal(str(item["value"]))
+            if not val.is_finite() or val <= 0:
+                return None
+            factors[date.fromisoformat(item["date"])] = val
+        if set(factors) != set(days) or anchor not in factors:
+            return None
+        return factors
+    except (KeyError, ValueError, TypeError, ArithmeticError):
+        return None
