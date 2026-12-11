@@ -11,6 +11,7 @@ import datetime as dt
 import hashlib
 import hmac
 import http.client
+import io
 import json
 import logging
 import os
@@ -21,7 +22,7 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Buffer, Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from functools import lru_cache
@@ -285,10 +286,86 @@ def _reject_json_constant(_value: str) -> NoReturn:
     raise ValueError("non_finite_json_number")
 
 
+class _DeadlineRawIO(io.RawIOBase):
+    """RawIO adapter so HTTPResponse.fp routes every readinto through _DeadlineSocket."""
+
+    def __init__(self, wrapped: _DeadlineSocket) -> None:
+        self._w = wrapped
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: bytearray | memoryview) -> int:  # type: ignore[override]
+        return self._w.recv_into(b)
+
+
+class _DeadlineSocket:
+    """Socket wrapper enforcing an absolute read deadline on every send/recv call."""
+
+    def __init__(
+        self, sock: socket.socket, read_remaining: Callable[[], float], cap: float = 20.0
+    ) -> None:
+        self._sock = sock
+        self._read_remaining = read_remaining
+        self._cap = cap
+
+    def _prepare(self) -> None:
+        rem = self._read_remaining()
+        if rem <= 0:
+            raise TimeoutError("read_deadline_exceeded")
+        self._sock.settimeout(min(self._cap, rem))
+
+    def _check_after(self) -> None:
+        if self._read_remaining() <= 0:
+            raise TimeoutError("read_deadline_exceeded")
+
+    def sendall(self, data: Buffer, flags: int = 0) -> None:
+        self._prepare()
+        self._sock.sendall(data, flags) if flags else self._sock.sendall(data)
+        self._check_after()
+
+    def recv(self, bufsize: int, flags: int = 0) -> bytes:
+        self._prepare()
+        chunk = self._sock.recv(bufsize, flags) if flags else self._sock.recv(bufsize)
+        self._check_after()
+        return chunk
+
+    def recv_into(self, buffer: bytearray | memoryview, nbytes: int = 0, flags: int = 0) -> int:
+        self._prepare()
+        args = (buffer, nbytes, flags) if flags else ((buffer, nbytes) if nbytes else (buffer,))
+        count = self._sock.recv_into(*args)
+        self._check_after()
+        return count
+
+    def makefile(self, mode: str = "rb", buffering: int = -1) -> io.BufferedReader:
+        if "r" not in mode or "b" not in mode or "w" in mode or "+" in mode:
+            raise ValueError("unsupported_deadline_makefile_mode")
+        raw = _DeadlineRawIO(self)
+        return (
+            io.BufferedReader(raw)
+            if buffering < 0
+            else io.BufferedReader(raw, buffer_size=buffering)
+        )
+
+    def close(self) -> None:
+        self._sock.close()
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._sock, name)
+
+
+def _apply_read_timeout(sock: socket.socket, read_remaining: Callable[[], float]) -> None:
+    rem = read_remaining()
+    if rem <= 0:
+        raise TimeoutError("read_deadline_exceeded")
+    sock.settimeout(min(20.0, rem))
+
+
 def _https_get(
     path: str, secret: str, query: str = "", decimal: bool = False,
     *, before_connect: Callable[[], None] | None = None,
     at_wire: Callable[[], None] | None = None,
+    read_remaining: Callable[[], float] | None = None,
     on_response: Callable[[object], None] | None = None,
     on_raw_response: Callable[[bytes], None] | None = None,
 ) -> tuple[int, object]:
@@ -296,6 +373,7 @@ def _https_get(
     from decimal import Decimal
 
     sending = False
+    raw: socket.socket | None = None
     tls: ssl.SSLSocket | None = None
     try:
         if before_connect is not None:
@@ -315,12 +393,21 @@ def _https_get(
         if sockaddr is None:
             return 0, None
         raw = socket.socket(family, typ, proto)
-        raw.settimeout(20)
+        if read_remaining is not None:
+            _apply_read_timeout(raw, read_remaining)
+        else:
+            raw.settimeout(20)
         raw.connect(sockaddr)
+        if read_remaining is not None:
+            _apply_read_timeout(raw, read_remaining)
         ctx = ssl.create_default_context()
         tls = ctx.wrap_socket(raw, server_hostname=HOST)
         conn = http.client.HTTPSConnection(HOST, timeout=20)
-        conn.sock = tls
+        conn.sock = (
+            cast(ssl.SSLSocket, _DeadlineSocket(tls, read_remaining))
+            if read_remaining is not None
+            else tls
+        )
         if at_wire is not None:
             at_wire()
         sending = True
@@ -381,6 +468,9 @@ def _https_get(
         if tls is not None:
             with suppress(Exception):
                 tls.close()
+        elif raw is not None:
+            with suppress(Exception):
+                raw.close()
 
 
 def _write_halt(halt: Path, payload: bytes = HALT_HARD) -> bool:
@@ -694,6 +784,7 @@ def mairui_get(
     before_send: Callable[[], None] | None = None,
     wire_allowed: Callable[[], bool] | None = None,
     wire_deadline: dt.datetime | None = None,
+    read_deadline: dt.datetime | None = None,
     preflight: Callable[[], None] | None = None,
     on_response: Callable[[object], None] | None = None,
     on_transport: Callable[[str, dict[str, object]], None] | None = None,
@@ -708,9 +799,15 @@ def mairui_get(
     transport backoff so it remains visible after its in-memory core exits.
     """
     if benchmark_close_ready is not None:
+        from app.ingest import benchmark_close
         from app.ingest.index_bars import BENCHMARK, HISTORY_PATH, LIST_PATH
 
-        if path not in {LIST_PATH, HISTORY_PATH.format(code=BENCHMARK)}:
+        allowed_paths = {
+            LIST_PATH,
+            HISTORY_PATH.format(code=BENCHMARK),
+            *(HISTORY_PATH.format(code=code) for code in benchmark_close.CODES),
+        }
+        if path not in allowed_paths:
             benchmark_close_ready = None
 
     def observe_transport(phase: str, data: dict[str, object]) -> None:
@@ -904,9 +1001,17 @@ def mairui_get(
                     charged_before_request = False
 
                 if transport is _https_get:
+                    deadline_options: dict[str, object] = {}
+                    if wire_deadline is not None:
+                        deadline_options["before_connect"] = before_connect
+                    if read_deadline is not None:
+                        read_limit = read_deadline
+                        deadline_options["read_remaining"] = (
+                            lambda: (read_limit - clock()).total_seconds()
+                        )
                     status_code, body = transport(
                         path, secret, query, decimal=decimal, at_wire=at_wire,
-                        **({"before_connect": before_connect} if wire_deadline is not None else {}),
+                        **deadline_options,
                         on_response=None if on_response is None else observe_response,
                         on_raw_response=(
                             None if on_raw_response is None else observe_raw_response

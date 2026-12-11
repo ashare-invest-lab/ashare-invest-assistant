@@ -18,7 +18,6 @@ from app.ingest import daily_lists
 from app.ingest.core import IngestCore
 from app.ingest.daily_bars import KIND as DAILY_BARS_KIND
 from app.ingest.daily_bars import history_query
-from app.ingest.daily_bars_consumer import _routine_close_complete
 from app.ingest.daily_bars_routine import ITEMS, routine, routine_close_pending
 from app.ingest.daily_bars_schedule import benchmark_before_report
 from app.ingest.index_bars import (
@@ -51,6 +50,14 @@ DAILY_CAP = 7
 SCOPE = ",".join((LIST_PATH, *(HISTORY_PATH.format(code=code) for code in CODES)))
 PREFIX = "index-benchmark-close-"
 CLOSE = dt.time(17, 10)
+PROTECTED_START = dt.time(17, 10)
+PROTECTED_END = dt.time(17, 45)
+EARLY_GAP_START = dt.time(17, 16)
+EARLY_WIRE_DEADLINE = dt.time(17, 18, 30)
+EARLY_READ_DEADLINE = dt.time(17, 18, 55)
+LATE_GAP_START = dt.time(17, 28, 35)
+LATE_WIRE_DEADLINE = dt.time(17, 29, 35)
+LATE_READ_DEADLINE = dt.time(17, 29, 55)
 
 
 def _grant(path: Path, now: dt.datetime) -> Grant | None:
@@ -60,14 +67,10 @@ def _grant(path: Path, now: dt.datetime) -> Grant | None:
     return None
 
 
-def _eligible(conn: Connection, grant: Grant, day: dt.date, at: dt.datetime) -> bool:
-    local = at.astimezone(BEIJING)
+def _licence_authorised(conn: Connection, grant: Grant, at: dt.datetime) -> bool:
     licence = user_data_licence_status.c
     return bool(
-        local.date() == day
-        and local.time() >= CLOSE
-        and not upstream_halted(conn)
-        and conn.scalar(select(trading_calendar.c.is_open).where(trading_calendar.c.date == day))
+        not upstream_halted(conn)
         and conn.scalar(
             select(users.c.id).where(
                 users.c.id == grant.owner,
@@ -78,6 +81,49 @@ def _eligible(conn: Connection, grant: Grant, day: dt.date, at: dt.datetime) -> 
         and active_licence_id(conn, grant.owner, at) == grant.licence
         and conn.scalar(select(licence.tier).where(licence.id == grant.licence)) == "diamond"
     )
+
+
+def _eligible(conn: Connection, grant: Grant, day: dt.date, at: dt.datetime) -> bool:
+    local = at.astimezone(BEIJING)
+    return bool(
+        local.date() == day
+        and local.time() >= CLOSE
+        and conn.scalar(select(trading_calendar.c.is_open).where(trading_calendar.c.date == day))
+        and _licence_authorised(conn, grant, at)
+    )
+
+
+def daily_used_endpoints(conn: Connection, grant: Grant, day: dt.date) -> list[str]:
+    lower = dt.datetime.combine(day, dt.time(), BEIJING)
+    log = ingest_request_log.c
+    return list(
+        conn.scalars(
+            select(log.endpoint_key).where(
+                log.requester == KIND,
+                log.licence_id == grant.licence,
+                log.status != "dropped",
+                log.requested_at >= lower,
+                log.requested_at < lower + dt.timedelta(days=1),
+            )
+        )
+    )
+
+
+def _pre_report_deadlines(at: dt.datetime) -> tuple[dt.datetime, dt.datetime] | None:
+    local = at.astimezone(BEIJING)
+    day = local.date()
+    clock_time = local.time()
+    if EARLY_GAP_START <= clock_time < EARLY_WIRE_DEADLINE:
+        return (
+            dt.datetime.combine(day, EARLY_WIRE_DEADLINE, BEIJING),
+            dt.datetime.combine(day, EARLY_READ_DEADLINE, BEIJING),
+        )
+    if LATE_GAP_START <= clock_time < LATE_WIRE_DEADLINE:
+        return (
+            dt.datetime.combine(day, LATE_WIRE_DEADLINE, BEIJING),
+            dt.datetime.combine(day, LATE_READ_DEADLINE, BEIJING),
+        )
+    return None
 
 
 def _has_bar(conn: Connection, grant: Grant, day: dt.date, now: dt.datetime) -> bool:
@@ -108,9 +154,11 @@ def _personal_close_settled(conn: Connection, grant: Grant, day: dt.date, at: dt
             and row["finished_at"] is not None and row["finished_at"] <= at
             and row["run_kind"] == "daily_batch"
             and row["step"] == "daily_bars.fetch" and row["run_date"] == day
+            and row["stats"].get("recovery") is None
+            and row["stats"].get("approval") is None
             for row in batches
         )
-        and _routine_close_complete(conn, batches[0], at)
+        and not routine_close_pending(conn, at)
     )
 
 
@@ -124,22 +172,26 @@ def _collect(
 ) -> bool:
     day = now.astimezone(BEIJING).date()
     calendar = trading_calendar.c
-    early = benchmark_before_report(now)
+    deadlines = _pre_report_deadlines(now)
+    wire_deadline, read_deadline = deadlines if deadlines is not None else (None, None)
 
     def early_ready(conn: Connection, at: dt.datetime) -> bool:
         return (
-            benchmark_before_report(at)
+            deadlines is not None
+            and _pre_report_deadlines(at) == deadlines
             and not core.scheduler.has_pending_before(Priority.P2)
             and _personal_close_settled(conn, grant, day, at)
         )
 
     def authorised(conn: Connection, at: dt.datetime) -> bool:
+        local_time = at.astimezone(BEIJING).time()
+        in_protected = PROTECTED_START <= local_time < PROTECTED_END
         return (
             not verification_is_offline()
             and _grant(path, at) == grant
             and _eligible(conn, grant, day, at)
             and not core.scheduler.has_pending_before(Priority.P2)
-            and (not early or early_ready(conn, at))
+            and (not in_protected or early_ready(conn, at))
             and not routine_close_pending(conn, at)
         )
 
@@ -188,19 +240,7 @@ def _collect(
             return False
         # The shared egress lease encloses this check and the committed reservation.
         # Failed and unknown attempts keep their budget across process restarts.
-        lower = dt.datetime.combine(day, dt.time(), BEIJING)
-        log = ingest_request_log.c
-        used = list(
-            conn.scalars(
-                select(log.endpoint_key).where(
-                    log.requester == KIND,
-                    log.licence_id == grant.licence,
-                    log.status != "dropped",
-                    log.requested_at >= lower,
-                    log.requested_at < lower + dt.timedelta(days=1),
-                )
-            )
-        )
+        used = daily_used_endpoints(conn, grant, day)
         if len(used) >= grant.cap:
             return False
         return endpoint != "index_bars.list" or endpoint not in used
@@ -221,7 +261,9 @@ def _collect(
         halt=daily_lists.HALT,
         allow_reservation=allow,
         wire_allowed=wire_allowed,
-        benchmark_close_ready=early_ready if early else None,
+        wire_deadline=wire_deadline,
+        read_deadline=read_deadline,
+        benchmark_close_ready=early_ready if deadlines is not None else None,
         requester=KIND,
     ).collect(window, authorised_start=start, codes=CODES, reuse_directory=True)
     return bool(batch.wire_calls or batch.deferred_reason)
