@@ -515,3 +515,4 @@ DEPLOY-8080-BE-RETRY-ACCEPT-1210｜PASS｜同步 e6babf98 到 ebf7414f；库 005
 2026-12-10 22:08 MST｜ROLES-V2-1210｜DONE｜按 22:05 节推 orch/tmux-direction：docs/tmux/ROLES-v2-draft.md 提交 ed7904eb（e0e57f8d 快进，普通推送）；secret_scan 0／0、无 BOM、无六位码；并入 21:40 额度看守。工作树 .worktrees/orch-tmux-direction。坑：该工作树 HTTPS 推送弹用户名，用 gh 自带凭据助手（-c credential.helper=!gh auth git-credential）推送，未输入任何凭据。已直报编排者。
 2026-12-10 22:13 MST｜ROLES-V2.1-1210｜DONE｜按 22:12 节审查必改 4 条修订，推 orch/tmux-direction 6a520124（同路径，普通快进）；secret_scan 0／0；已直报编排者。
 2026-12-10 22:25 MST｜ROLES v2.2 生效（orch/tmux-direction@899deb46、1cd42c04）｜已读照办｜编排者修 4 处小口径后生效，v1 存档；按新 ROLES 调度，无需回报。组长交接改为常备滚动：handoff/ai5-1210.md 第六节已更新（在途 8 项、通道与坑）。
+2026-12-10 22:20 MST｜DAILY-ADJ-S2-T-DECODER-A（PR #937@bafb0371）｜MERGED｜ai.6（send id=d80153d3）同头 25 过／1 跳过／0 红＋ai.0 非作者 PASS，--match-head-commit 合入 05:20:55Z，main → da5624dc。21:12 节①完成（默认不切换、S1 现链不动）。SYNC8080-1210D 目标仍为 b66990ef（#937 opt-in 默认关，下一轮同步带上）。放行 #932 v4.1 推送（send id=5bf3883a），ai.6 盯。
