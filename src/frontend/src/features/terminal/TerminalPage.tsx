@@ -1,15 +1,17 @@
 import { labelOf } from '../../lib/explanations';
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type ComponentProps } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { Button, Tooltip } from 'antd';
 import { BorderOuterOutlined, MenuFoldOutlined, MenuUnfoldOutlined, ReloadOutlined, VerticalAlignBottomOutlined } from '@ant-design/icons';
 import { Group, Panel, Separator, useDefaultLayout, useGroupRef, usePanelRef } from 'react-resizable-panels';
 import { useNavigate } from 'react-router';
 import { useSuggestion, useTerminal } from '../../api/queries';
+import { useSignalGapReport, useStrategyInstances } from '../../api/strategyQueries';
 import type { CachedTerminalRow, TerminalScope } from '../../api/types';
 import { ErrorBox } from '../../components/common';
 import { SESSION } from '../../i18n/labels';
 import { fmtTime } from '../../lib/format';
+import { hasSameDayEvalInputGap, summarizeInstances } from '../../lib/signalEmptyState';
 import { terminalSessionNeedsCheck } from '../../lib/terminalSessionCheck';
 import { AccountStrip, WatchTable } from './WatchTable';
 import { ChartPanel } from './ChartPanel';
@@ -27,6 +29,18 @@ export function TerminalPage() {
   const rows = useMemo(() => terminal.data?.rows ?? [], [terminal.data]);
   const current: CachedTerminalRow | undefined = rows.find((r) => r.security_code === selected) ?? rows[0];
   const sug = useSuggestion(current?.suggestion?.id);
+  const needsInstances = terminal.isSuccess && !terminal.isPlaceholderData && rows.some((row) => !row.suggestion);
+  const instances = useStrategyInstances(needsInstances);
+  const instanceSummary = needsInstances && instances.isSuccess ? summarizeInstances(instances.data) : undefined;
+  const panel = {
+    row: current,
+    suggestion: sug.data,
+    loading: sug.isLoading,
+    error: sug.error,
+    terminalError: terminal.isError,
+    instanceError: needsInstances && instances.isError,
+    instanceSummary,
+  };
 
   const h = useDefaultLayout({ id: LAYOUT_H_ID, storage: localStorage });
   const v = useDefaultLayout({ id: LAYOUT_V_ID, storage: localStorage });
@@ -110,6 +124,8 @@ export function TerminalPage() {
                   <WatchTable
                     rows={rows}
                     loading={terminal.isLoading}
+                    terminalError={terminal.isError}
+                    instanceSummary={instanceSummary}
                     scope={scope}
                     onScope={setScope}
                     selected={current?.security_code ?? null}
@@ -138,7 +154,9 @@ export function TerminalPage() {
               <Separator className="rz-sep h" data-testid="sep-right" />
               <Panel id="right" panelRef={rightRef} minSize="16" collapsible collapsedSize="0">
                 <section className="panel right">
-                  <SuggestionPanel row={current} suggestion={sug.data} loading={sug.isLoading} error={sug.error} />
+                  {current && !current.suggestion && instanceSummary && instanceSummary.activeCount > 0 ? (
+                    <SuggestionPanelWithReport {...panel} tradeDate={terminal.data?.trade_date} />
+                  ) : <SuggestionPanel {...panel} />}
                 </section>
               </Panel>
             </Group>
@@ -151,4 +169,10 @@ export function TerminalPage() {
       </div>
     </div>
   );
+}
+
+function SuggestionPanelWithReport({ tradeDate, ...panel }: ComponentProps<typeof SuggestionPanel> & { tradeDate?: string }) {
+  const report = useSignalGapReport(tradeDate);
+  const inputGap = hasSameDayEvalInputGap(report, tradeDate, panel.row?.security_code);
+  return <SuggestionPanel {...panel} inputGapDate={inputGap ? tradeDate : undefined} />;
 }

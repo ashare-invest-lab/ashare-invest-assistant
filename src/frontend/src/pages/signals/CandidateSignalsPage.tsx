@@ -1,10 +1,11 @@
 import { tagOf, labelOf } from '../../lib/explanations';
 import { useMemo } from 'react';
-import { Input, Segmented, Select, Space, Table, Tag, Tooltip } from 'antd';
+import { Button, Input, Segmented, Select, Space, Table, Tag, Tooltip } from 'antd';
 import { Link, useSearchParams } from 'react-router';
 import { ENUMS, type CandidateSignalState, type Horizon } from '../../api/enums';
 import { useToday } from '../../api/queries';
 import { releasedSince, useConflictSignalIds, useReleasedReasons, useSignalList, type SignalFilter } from '../../api/signalQueries';
+import { useSignalGapReport, useStrategyInstances } from '../../api/strategyQueries';
 import type { CandidateSignal, NonExecutableReason } from '../../api/types';
 import { CursorPager } from '../../components/CursorPager';
 import { ActionBadge, ConfidenceTag, ErrorBox } from '../../components/common';
@@ -12,6 +13,10 @@ import { HORIZON, REASON_CODE, SIGNAL_STATE } from '../../i18n/labels';
 import { RELEASED_BY } from '../../i18n/signalLabels';
 import { fmtTime } from '../../lib/format';
 import { parseTab, type SignalsTab } from '../../lib/signals';
+import {
+  hasSameDayEvalInputGap, INPUT_GAP, INSTANCE_LIST_INCOMPLETE, INSTANCE_READ_ERROR, NO_SIGNAL_YET,
+  summarizeInstances, type InstanceSummary,
+} from '../../lib/signalEmptyState';
 import { LifecycleBadge } from './LifecycleBadge';
 
 const STATES = ENUMS.candidate_signal_state as readonly CandidateSignalState[];
@@ -41,12 +46,20 @@ export function CandidateSignalsPage() {
         style={{ marginBottom: 12 }}
         data-testid="signals-tab"
       />
-      {tab === 'released' ? <ReleasedTab /> : <SignalsList sp={sp} setParam={setParam} />}
+      {tab === 'released' ? <ReleasedTab /> : <SignalsList sp={sp} setParam={setParam} clearFilters={() => {
+        const next = new URLSearchParams(sp);
+        for (const key of ['state', 'horizon', 'security_code', 'instance_id']) next.delete(key);
+        setSp(next, { replace: true });
+      }} />}
     </div>
   );
 }
 
-function SignalsList({ sp, setParam }: { sp: URLSearchParams; setParam: (k: string, v: string) => void }) {
+function SignalsList({ sp, setParam, clearFilters }: {
+  sp: URLSearchParams;
+  setParam: (k: string, v: string) => void;
+  clearFilters: () => void;
+}) {
   const f: SignalFilter = {
     state: pick(sp.get('state'), STATES),
     security_code: (sp.get('security_code') ?? '').trim(),
@@ -55,9 +68,44 @@ function SignalsList({ sp, setParam }: { sp: URLSearchParams; setParam: (k: stri
   };
   const list = useSignalList(f);
   const rows = list.items;
+  const hasFilter = Boolean(f.state || f.horizon || f.security_code || f.instance_id);
+  const instances = useStrategyInstances(list.isSuccess && rows.length === 0 && !hasFilter);
   // 方向冲突（v0.2.9 #7）：按服务端的 STRATEGY_CONFLICT 原因判断（服务端对全部信号计算，不受分页影响）
   const loadedIds = useMemo(() => rows.map((r) => r.id), [rows]);
   const conflictIds = useConflictSignalIds(loadedIds);
+  let empty;
+  if (list.isError) {
+    empty = '候选信号列表加载失败，请稍后重试';
+  } else if (list.isPending) {
+    empty = '正在加载候选信号…';
+  } else if (hasFilter) {
+    empty = <>
+      当前筛选条件下没有候选信号
+      <Button type="link" size="small" data-testid="signals-clear-filters" onClick={clearFilters}>清空筛选</Button>
+    </>;
+  } else if (instances.isError) {
+    empty = INSTANCE_READ_ERROR;
+  } else if (instances.isSuccess) {
+    const summary = summarizeInstances(instances.data);
+    if (summary.confirmedZeroActive) {
+      empty = <>
+        <p>当前没有运行中的策略实例，尚未生成候选信号
+          {summary.pausedOrProposedCount > 0 ? `（另有 ${summary.pausedOrProposedCount} 个已暂停或待确认实例）` : ''}
+        </p>
+        <Space wrap>
+          {summary.pausedOrProposedCount > 0 ? <Link to="/strategy-instances">查看我的策略实例 ›</Link> : null}
+          <Link to="/strategies">去策略库 ›</Link>
+          <Link to="/strategy-cards">阅读策略知识卡 ›</Link>
+        </Space>
+      </>;
+    } else if (summary.activeCount > 0) {
+      empty = <ActiveSignalsEmpty summary={summary} />;
+    } else {
+      empty = <>{INSTANCE_LIST_INCOMPLETE} <Link to="/strategy-instances">查看我的策略实例 ›</Link></>;
+    }
+  } else {
+    empty = '正在核对策略实例状态…';
+  }
   return (
     <>
       <Space wrap style={{ marginBottom: 12 }}>
@@ -93,7 +141,7 @@ function SignalsList({ sp, setParam }: { sp: URLSearchParams; setParam: (k: stri
         loading={list.isPending}
         dataSource={rows}
         pagination={false}
-        locale={{ emptyText: '没有符合条件的候选信号' }}
+        locale={{ emptyText: <div data-testid="signals-empty">{empty}</div> }}
         data-testid="signals-table"
         columns={[
           {
@@ -129,6 +177,19 @@ function SignalsList({ sp, setParam }: { sp: URLSearchParams; setParam: (k: stri
       <CursorPager query={list} loaded={rows.length} testId="signals-pager" />
     </>
   );
+}
+
+function ActiveSignalsEmpty({ summary }: { summary: InstanceSummary }) {
+  const today = useToday();
+  const date = today.isSuccess && !today.isPlaceholderData ? today.data.trade_date : undefined;
+  const dailyReport = today.data?.daily_report;
+  const tradeDate = dailyReport?.status === 'ready' && dailyReport.date === date ? date : undefined;
+  const report = useSignalGapReport(tradeDate);
+  const inputGap = hasSameDayEvalInputGap(report, tradeDate);
+  return <>
+    <p>已有 {summary.activeCount}{summary.truncated ? '+' : ''} 个运行中的策略实例，当前暂无命中的候选信号</p>
+    <p>{inputGap ? <>{INPUT_GAP} <Link to={`/daily-reports/${tradeDate}`}>查看当日日报缺口 ›</Link></> : NO_SIGNAL_YET}</p>
+  </>;
 }
 
 /** 今日已解除：GET /non-executable-reasons?status=released&released_since={trade_date}T00:00:00+08:00（released_at 倒序） */

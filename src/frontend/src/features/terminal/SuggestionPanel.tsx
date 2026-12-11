@@ -1,16 +1,29 @@
 import { labelOf, tagOf } from '../../lib/explanations';
 import { RiskFlagView } from '../../components/RiskFlagView';
 import { Button, Tag, Tooltip } from 'antd';
-import { useNavigate } from 'react-router';
+import { Link, useNavigate } from 'react-router';
 import { useCandidateSignals, useSuggestionReasons } from '../../api/queries';
 import type { CachedTerminalRow, CandidateSignal, Suggestion } from '../../api/types';
 import { ActionBadge, ConfidenceTag, ErrorBox, Loading } from '../../components/common';
 import { CardDisclaimer } from '../../components/RiskDisclosure';
 import { ACTION_FULL, ACTION_SHORT, HORIZON, REASON_CODE, SIGNAL_STATE } from '../../i18n/labels';
 
+import { INPUT_GAP, INSTANCE_LIST_INCOMPLETE, INSTANCE_READ_ERROR, NO_SIGNAL_YET, type InstanceSummary } from '../../lib/signalEmptyState';
+
 const shortAction = (a: keyof typeof ACTION_FULL) => (labelOf(ACTION_FULL, a) ?? '未知').replace(/^规则信号：|（候选）$/g, '');
 
-export function SuggestionPanel({ row, suggestion, loading, error }: { row: CachedTerminalRow | undefined; suggestion: Suggestion | undefined; loading: boolean; error: unknown }) {
+export function SuggestionPanel({
+  row, suggestion, loading, error, terminalError, instanceError, instanceSummary, inputGapDate,
+}: {
+  row: CachedTerminalRow | undefined;
+  suggestion: Suggestion | undefined;
+  loading: boolean;
+  error: unknown;
+  terminalError?: boolean;
+  instanceError?: boolean;
+  instanceSummary?: InstanceSummary;
+  inputGapDate?: string;
+}) {
   const navigate = useNavigate();
   const cs = useCandidateSignals(row?.security_code);
   const reasons = useSuggestionReasons(suggestion?.id);
@@ -22,9 +35,34 @@ export function SuggestionPanel({ row, suggestion, loading, error }: { row: Cach
       {suggestion ? <a onClick={() => navigate(`/suggestions/${suggestion.id}`)}>完整详情 ›</a> : null}
     </div>
   );
+  if (!row?.suggestion && terminalError) {
+    return <>{head}<div className="loading-box">终端数据加载失败，无法读取候选信号卡</div></>;
+  }
   if (!row) return head;
-  if (!row.suggestion) return <>{head}<div className="loading-box">暂无候选信号卡</div></>;
-  if (error) return <>{head}<ErrorBox error={error} /></>;
+  if (!row.suggestion) {
+    if (instanceError) return <>{head}<div className="loading-box">{INSTANCE_READ_ERROR}</div></>;
+    if (!instanceSummary) return <>{head}<div className="loading-box">正在核对策略实例状态…</div></>;
+    if (instanceSummary.confirmedZeroActive) {
+      return <>{head}<div className="loading-box" data-testid="suggestion-empty-no-instance">
+        <p>当前没有运行中的策略实例，尚未生成候选信号
+          {instanceSummary.pausedOrProposedCount > 0 ? `（另有 ${instanceSummary.pausedOrProposedCount} 个已暂停或待确认实例）` : ''}
+        </p>
+        {instanceSummary.pausedOrProposedCount > 0 ? <><Link to="/strategy-instances">查看我的策略实例 ›</Link>{' '}</> : null}
+        <Link to="/strategies">去策略库 ›</Link>{' '}
+        <Link to="/strategy-cards">阅读策略知识卡 ›</Link>
+      </div></>;
+    }
+    if (instanceSummary.activeCount > 0) {
+      return <>{head}<div className="loading-box" data-testid="suggestion-empty-no-hit">
+        <p>已有 {instanceSummary.activeCount}{instanceSummary.truncated ? '+' : ''} 个运行中的策略实例，本股暂无候选信号卡</p>
+        <p>{inputGapDate ? <>{INPUT_GAP} <Link to={`/daily-reports/${inputGapDate}`}>查看当日日报缺口 ›</Link></> : NO_SIGNAL_YET}</p>
+      </div></>;
+    }
+    return <>{head}<div className="loading-box">
+      {INSTANCE_LIST_INCOMPLETE} <Link to="/strategy-instances">查看我的策略实例 ›</Link>
+    </div></>;
+  }
+  if (error) return <>{head}<ErrorBox error={error} prefix="候选信号卡加载失败" /></>;
   if (loading || !suggestion) return <>{head}<Loading /></>;
   const sg = suggestion;
   return (

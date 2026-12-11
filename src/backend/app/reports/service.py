@@ -31,6 +31,24 @@ from app.suggestions.service import summary
 COMPLETE = ("ready", "partial")
 DAILY_BAR_ISSUE_PREFIXES = ("daily_bars_missing:", "daily_bars_after_asof:")
 DAILY_BAR_GAP_PREFIXES = tuple("pipeline." + prefix for prefix in DAILY_BAR_ISSUE_PREFIXES)
+LEGACY_STRATEGY_GAP_MESSAGE = "策略装配缺口；未填造置信度、止损或正式卡批准。"
+_DAILY_BAR_GAP_PREFIX_MESSAGES: tuple[tuple[str, str], ...] = (
+    ("daily_bars_missing:", "截止前缺少当日已确认收盘日线。"),
+    ("daily_bars_after_asof:", "当日收盘日线晚于截止时间到达，未纳入本期分析。"),
+    ("daily_bars_not_final:", "截止前当日日线尚未确认为收盘终值，未纳入本期分析。"),
+)
+_DAILY_BAR_NOT_READY_ISSUE = "daily_bars_not_ready"
+_DAILY_BAR_NOT_READY_MESSAGE = "截止前本人当日收盘日线尚未就绪。"
+
+
+def pipeline_gap_message(issue: str) -> str:
+    """Return daily-bar copy for daily-bar issues and keep strategy copy for others."""
+    for prefix, message in _DAILY_BAR_GAP_PREFIX_MESSAGES:
+        if issue.startswith(prefix):
+            return message
+    if issue == _DAILY_BAR_NOT_READY_ISSUE:
+        return _DAILY_BAR_NOT_READY_MESSAGE
+    return LEGACY_STRATEGY_GAP_MESSAGE
 
 
 def canonical(value: Any) -> str:  # noqa: ANN401
@@ -234,12 +252,7 @@ def build(
             cleared = {prefix + code for code in repaired for prefix in DAILY_BAR_ISSUE_PREFIXES}
             issues = [issue for issue in issues if issue not in cleared]
         gaps.extend(
-            _gap(
-                "pipeline." + issue,
-                "当日尚无可用于日报的收盘日线。"
-                if issue.startswith("daily_bars_missing:")
-                else "策略装配缺口；未填造置信度、止损或正式卡批准。",
-            )
+            _gap("pipeline." + issue, pipeline_gap_message(issue))
             for issue in issues
         )
     report_account = None
