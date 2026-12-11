@@ -1,0 +1,3 @@
+# Append to the WSL user's crontab. Leave commented until deployment is approved.
+# Replace client and calendar paths with absolute WSL paths before enabling.
+# * * * * * /bin/bash /usr/local/lib/aia-s2-receipt-1210/s2-tdx-client-schedule.sh --once "$HOME/.local/state/aia-s2-tdx-client" "/absolute/client/gbbq" "/absolute/trading_calendar.json" >> "$HOME/.local/state/aia-s2-tdx-client/receipt.log" 2>&1 # aia-s2-tdx-client

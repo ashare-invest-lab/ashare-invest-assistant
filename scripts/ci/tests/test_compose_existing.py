@@ -29,9 +29,14 @@ set -eu
 cd "$FIXTURE"
 echo "$1" >>calls
 case "$1" in
-  ps) cut -d '|' -f1 rows ;;
+  ps)
+    if [[ "$*" = *'label=com.docker.compose.service=worker'* ]]; then
+      awk -F'|' '$6 == "worker" { print $1 }' rows
+    else
+      cut -d '|' -f1 rows
+    fi ;;
   container)
-    [[ "$2" = inspect && "$3" = --format && "$#" = 12 ]] || exit 98
+    [[ "$2" = inspect && "$3" = --format && "$#" = "$((4 + $(wc -l < rows)))" ]] || exit 98
     [[ "$4" = *'.Mounts'* && "$4" = *'.RW'* && "$4" = *'.Source'* ]] || exit 97
     cat rows
     if [ -e drift ]; then mv drift rows; fi
@@ -40,7 +45,7 @@ case "$1" in
   info)
     if [ -e drift_tag ]; then mv drift_tag backup; fi
     exit "$INFO_RC" ;;
-  image) [[ "$*" = 'image inspect -f {{.Id}} aia-frontend:aia-local' ]] || exit 96
+  image) [[ "$*" = 'image inspect -f {{.Id}} aia-frontend:aia-local' || "$*" = 'image inspect -f {{.Id}} aia-backend:aia-local' ]] || exit 96
     cat backup ;;
   compose) printf '%s\n' "$@" >sent; exit "$COMPOSE_RC" ;;
   *) exit 99 ;;
@@ -507,3 +512,142 @@ def test_explicit_registered_extra_is_counted_once(f):
     result = f.run("--existing-only", *card_proof(f, BACK, phase="forward"), *flags, *BACK)
     assert result.returncode == 0, result.stderr
     assert (f.root / "sent").read_text().splitlines()[7:] == ["-f", str(f.base), "-f", str(f.dev), *flags, *BACK]
+
+
+S2_ACTION = "s2-worker-recreate-1210"
+S2_IMAGE = f"sha256:{101:064x}"
+S2_UP = [*SWAP[:-1], "worker"]
+
+
+@pytest.fixture
+def s2(f):
+    amount = f.root / "amount-evidence-env.compose.yml"
+    d1 = f.root / "d1-override.yml"
+    layer = f.wd / "docker-compose.s2-tdx-client.yml"
+    for path in (amount, d1, layer):
+        path.write_text("# synthetic\n")
+    gate = f.root / "aia-maintenance/s2-worker-1210"
+    gate.parent.mkdir(mode=0o700)
+    gate.mkdir(mode=0o700)
+    script = f.scripts / "compose.sh"
+    # Relocate only the literal production paths and gate owner to this isolated fixture.
+    body = script.read_text()
+    for setting, value in {
+        "s2_root": f.deploy.parent,
+        "s2_amount": amount,
+        "s2_d1": d1,
+        "s2_gate": gate,
+        "s2_gate_uid": os.getuid(),
+    }.items():
+        line = next(line for line in body.splitlines() if line.startswith(f"  {setting}="))
+        body = body.replace(line, f"  {setting}={value}")
+    script.write_text(body)
+    f.env.write_text(f.env.read_text().replace("AIA_VOLUME_PREFIX=original", "AIA_VOLUME_PREFIX=aia-local"))
+    rows = [line.split("|") for line in f.rows.read_text().splitlines()]
+    rows[0][8] += f",{d1},{amount}"
+    rows[1][8] += f",{amount}"
+    rows[1][-1:] = ["volume:false:aia-local_aia_receipts", ""]
+    rows[4][8] += f",{d1}"
+    f.rows.write_text("\n".join("|".join(row).replace(":original_", ":aia-local_") for row in rows) + "\n")
+    return f, gate, amount, layer
+
+
+def s2_ready(gate, phase):
+    permit = gate / f"{phase}.ready"
+    permit.write_text(S2_IMAGE + "\n")
+    permit.chmod(0o400)
+    return permit
+
+
+def s2_proof(f, phase, *, worker="original"):
+    epoch = int(time.time())
+    records = [f"{phase}-v1|{epoch}|s2-worker|aia-local|{S2_IMAGE}"]
+    for i, service in enumerate(SERVICES):
+        if service == "worker" and worker == "missing":
+            records.append("worker|missing|-|-")
+        else:
+            container = 9 if service == "worker" and worker == "replaced" else i
+            records.append(f"{service}|{container:064x}|sha256:{100 + i:064x}|{START}")
+    (f.root / "backup").write_text(S2_IMAGE + "\n")
+    digest = hashlib.sha256(("\n".join(records) + "\n").encode()).hexdigest()
+    return "--existing-only", f"--{phase}-existing", str(epoch), digest
+
+
+def test_s2_worker_recreate_is_fixed_and_one_shot(s2):
+    f, gate, amount, layer = s2
+    s2_ready(gate, "forward")
+    result = f.run(*s2_proof(f, "forward"), S2_ACTION)
+    assert result.returncode == 0, result.stderr
+    assert (f.root / "sent").read_text().splitlines() == [
+        "compose", "-p", "aia-local", "--project-directory", str(f.wd), "--env-file", str(f.env),
+        "-f", str(f.base), "-f", str(f.dev), "-f", str(amount), "-f", str(layer), *S2_UP,
+    ]
+    assert (gate / "forward.used").is_dir()
+    retry = f.run(*s2_proof(f, "forward"), S2_ACTION)
+    assert retry.returncode == 2 and "已消耗" in retry.stderr
+    assert (f.root / "calls").read_text().splitlines().count("compose") == 1
+
+
+@pytest.mark.parametrize("worker", ["original", "replaced", "missing"])
+def test_s2_worker_rollback_only_applies_original_layers(s2, worker):
+    f, gate, amount, layer = s2
+    s2_ready(gate, "restore")
+    proof = s2_proof(f, "restore", worker=worker)
+    denied = f.run(*proof, S2_ACTION)
+    assert denied.returncode == 2 and "未使用" in denied.stderr
+    (gate / "forward.used").mkdir()
+    rows = f.rows.read_text().splitlines()
+    if worker == "replaced":
+        fields = rows[1].split("|")
+        fields[0] = f"{9:064x}"
+        fields[3] = "exited"
+        fields[8] += f",{layer}"
+        fields[-1:] = ["volume:false:aia-local_s2_tdx_client", ""]
+        rows[1] = "|".join(fields)
+    elif worker == "missing":
+        del rows[1]
+    f.rows.write_text("\n".join(rows) + "\n")
+    result = f.run(*proof, S2_ACTION)
+    assert result.returncode == 0, result.stderr
+    assert (f.root / "sent").read_text().splitlines()[7:] == [
+        "-f", str(f.base), "-f", str(f.dev), "-f", str(amount), *S2_UP,
+    ]
+    assert (gate / "restore.used").is_dir()
+    assert f.run(*proof, S2_ACTION).returncode == 2
+    assert (f.root / "calls").read_text().splitlines().count("compose") == 1
+
+
+@pytest.mark.parametrize("case", ["service", "options", "overlay", "mount", "tag", "closed", "absent", "mode"])
+def test_s2_worker_rejects_expanded_scope_or_missing_authorization(s2, case):
+    f, gate, amount, layer = s2
+    proof = s2_proof(f, "forward")
+    permit = s2_ready(gate, "forward") if case != "absent" else None
+    args = [S2_ACTION]
+    if case == "service":
+        args = [*S2_UP[:-1], "ingest"]
+    elif case == "options":
+        args += ["--no-deps", "worker"]
+    elif case == "overlay":
+        args = ["-f", str(layer), S2_ACTION]
+    elif case == "mount":
+        f.rows.write_text(f.rows.read_text().replace("volume:false:aia-local_aia_receipts", "volume:true:aia-local_aia_receipts"))
+    elif case == "tag":
+        (f.root / "backup").write_text(BACK_IMAGE + "\n")
+    elif case == "closed":
+        (gate / "closed").mkdir()
+    elif case == "mode":
+        permit.chmod(0o600)
+    assert f.run(*proof, *args).returncode == 2
+    assert not (f.root / "sent").exists()
+    assert not (gate / "forward.used").exists()
+
+
+def test_s2_worker_docker_failure_consumes_forward_only(s2):
+    f, gate, _, _ = s2
+    s2_ready(gate, "forward")
+    f.vars["COMPOSE_RC"] = "42"
+    proof = s2_proof(f, "forward")
+    assert f.run(*proof, S2_ACTION).returncode == 42
+    assert f.run(*proof, S2_ACTION).returncode == 2
+    assert (gate / "forward.used").is_dir()
+    assert not (gate / "restore.used").exists()
