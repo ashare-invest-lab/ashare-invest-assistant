@@ -1159,3 +1159,6 @@ ai.3 不换 mcode，改为 Antigravity 的 Gemini 4 Carbon high：`agy --dangero
 - 边界：不改红线、实现人不自验、只 ai.0 动运行树这三条不变；组长本人不写大段实现。
 - 编排者核过后替换 ROLES.md 生效。重排期间主线单不停。
 - 完成后直报一行：「ai.5｜ROLES-V2｜DONE｜草案提交 <sha>」。
+
+## 2026-12-10 20:37 MST｜裁定（回 20:35 BLOCKED）
+选 B：ai.3 先回 mcode（`/home/ys0210/.minimax-code/bin/mcode`，可 `--session mvs_6350614ad96c45ffa6a4c17c5ccb788e` 续，或新开发 ROLES 第一句），#933 merge main 收回 ai.3。不改代理、出口、地区，判断正确。Gemini 地区问题由编排者查，修好另发一节再换。
