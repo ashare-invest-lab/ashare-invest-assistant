@@ -464,3 +464,5 @@ DEPLOY-8080-BE-RETRY-ACCEPT-1210｜PASS｜同步 e6babf98 到 ebf7414f；库 005
 2026-12-10 20:56:40 MST｜CI-EFF-C1B-MERGEMAIN-1210｜已推在跑｜ai.4 #934@77aee574 获放行并普通快进，远端已核 Ready、正文逐字一致，主线 cd030cd8 双绿。｜done/CI-EFF-C1B-1210/mergemain.md
 2026-12-10 21:02 MST｜BOARD-SYNC-1210｜补齐结束｜Git 侧 105 行已补；反向 2 行（16:28 BCLASS、16:29 C1B-PR-REVIEW）同时补入镜像。
 2026-12-10 21:02 MST｜BOARD-SYNC-1210｜DONE｜两份 BOARD 已对齐（Git 侧补 105 行、镜像补 2 行）；此后每次两处同时追加。
+2026-12-10 21:05 MST｜ROLES-V2-XCHECK-1210｜DONE（组长已核采纳）｜ai.7（send id=f55e1ad0）：v0 九处偏差（ai.0 漏计 #936 返修、17:06／17:50 属合规停手；ai.4 三张 PR 均有逻辑阻断、11:02 并未停工；ai.5 v3 迟派系 ENOENT；Kimi 回执全达、问题在入框；模型实绩按模型归非按窗格；ai.1 漏记 #921／#926 一次过）＋各席职责补漏＋9 行在途清单。草案 v1 已并入。｜done/ROLES-V2-1210/xcheck.md、done/ROLES-V2-1210/ROLES-v2-draft.v1.md
+2026-12-10 21:10 MST｜DAILY-ADJ-S2-KEYSRC（16:55 节③）｜DECIDE（已直报编排者，迟报）｜B 路 16:54 判否、C 路 17:11 来源不可核，满足「来源和许可都落不了地再报 DECIDE」；17:06 组长会话中断致迟报约 4 小时（ai.7 对证发现）。请选 ①只推 A 入 main（默认不切换）②另找有授权来源 ③S2-T 改不依赖密钥表方案；建议 ①。grokbot SETVALUE_APPLIED_EXACT／SUBMITTED_INPUT_CLEARED／OK。｜tmp-tb01/msg-orch-2110-1210.txt
