@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import bisect
 import json
+import keyword
 import re
 import subprocess
 import sys
@@ -20,27 +21,32 @@ from datetime import datetime
 from pathlib import PurePosixPath
 
 FICTIONAL = {str(n) for n in range(999991, 999996)}
-MARKET_CODE = re.compile(r"(?<![A-Za-z0-9_#])(?:([0-9]{6})\.(?:sh|sz|bj)|(?:sh|sz|bj)([0-9]{6}))(?![A-Za-z0-9_])", re.I)
+MARKET_CODE = re.compile(r"(?<![A-Za-z0-9_#])(?:([0-9]{6})\.(?:sh|sz|bj)|(?:sh|sz|bj)([0-9]{6}))(?![A-Za-z0-9_])", re.IGNORECASE)
 TOKEN = re.compile(
     r"""(?P<comment>\#[^\n]*|//[^\n]*|/\*[\s\S]*?\*/)"""
-    r"""|(?P<string>'''(?:\\.|(?!''')[\s\S])*'''|\"\"\"(?:\\.|(?!\"\"\")[\s\S])*\"\"\""""
-    r"""|'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\])*`)"""
+    r"""|(?P<continuation>\\\n)"""
+    r"""|(?P<string>(?P<prefix>(?<![\w$])(?i:br|rb|fr|rf|b|f|r|u))?"""
+    r"""(?:'''(?:\\[\s\S]|(?!''')[^\\])*'''|\"\"\"(?:\\[\s\S]|(?!\"\"\")[^\\])*\"\"\""""
+    r"""|'(?:\\[\s\S]|[^'\\\n])*'|"(?:\\[\s\S]|[^"\\\n])*"|`(?:\\[\s\S]|[^`\\])*`))"""
     r"""|(?P<name>[A-Za-z_$][\w$]*)|(?P<number>[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9]+)?)"""
     r"""|(?P<punct>===|==|=>|[^\s])"""
 )
 CODE_FIELDS = {"code", "sec", "stock", "ticker", "symbol", "dm", "instrument"}
 TIME_FIELDS = {"date", "datetime", "time", "stamp", "timestamp", "hhmmss", "yymmdd"}
 DELIMITERS = {"(": ")", "[": "]", "{": "}"}
-HEX_ESCAPE = re.compile(r"\\(?:\\|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2}))")
+STRING_ESCAPE = re.compile(r"\\(?:\\|u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2})|([0-7]{1,3})|(\n))")
+FORMAT_NUMBER = re.compile(r"\{\{|\{\s*\(*\s*([0-9](?:_?[0-9]){5})\s*\)*\s*(?:![rsa])?(?::[^{}\n]*)?\}")
+TEMPLATE_NUMBER = re.compile(r"\$\{\s*\(*\s*([0-9](?:_?[0-9]){5})\s*\)*\s*\}")
+JS_GROUP_KEYWORDS = {"return", "throw", "yield", "await", "case", "typeof", "void", "new", "delete", "in", "of"}
 ALLOW = re.compile(
     r"(?:#|//)\s*real-code-allow:\s*(\S+)\s+理由\s*=\s*(\S(?:.*\S)?)\s*$",
-    re.I,
+    re.IGNORECASE,
 )
-PLACEHOLDER = re.compile(r"\b(?:TODO|TBD)\b|待补", re.I)
+PLACEHOLDER = re.compile(r"\b(?:TODO|TBD)\b|待补", re.IGNORECASE)
 NEGATIVE_TITLE = re.compile(
     r"negative|reject|refus|forbid|denied|invalid|missing|fail|never|no_call|"
     r"not_call|zero_call|blocks?|拒绝|拦截|禁止|失败",
-    re.I,
+    re.IGNORECASE,
 )
 NEGATIVE_ASSERTION = re.compile(
     r"\bpytest\s*\.\s*raises\s*\(|\b(?:assertRaises(?:Regex)?|assert_not_called)\s*\(|"
@@ -103,9 +109,17 @@ def allowance(comment: str) -> re.Match[str] | None:
 
 
 def literal(token: re.Match[str]) -> str:
-    value = token[0]
+    value = token[0][len(token["prefix"] or ""):]
     width = 3 if value[0] in ("'", '"') and value.startswith(value[0] * 3) else 1
     return value[width:-width]
+
+
+def decode_escape(match: re.Match[str]) -> str:
+    if hex_digits := match[1] or match[2]:
+        return chr(int(hex_digits, 16))
+    if octal_digits := match[3]:
+        return chr(int(octal_digits, 8))
+    return "" if match[4] else "\\"
 
 
 def field_words(name: str) -> set[str]:
@@ -181,48 +195,96 @@ def bound_fields(tokens: list[re.Match[str]], pairs: dict[int, int], text: str) 
             pending = set()
 
 
+def static_concatenations(
+    text: str, tokens: list[re.Match[str]], pairs: dict[int, int],
+    atoms: dict[int, tuple[int, str]], *, python: bool,
+) -> Iterator[tuple[int, int, str]]:
+    """Fold each bracket's immediate children, innermost first."""
+    for opening, limit in [*pairs.items(), (-1, len(tokens))]:
+        first = opening + 1
+        i = first
+        while i < limit:
+            atom = atoms.get(i)
+            if atom is None:
+                i = pairs.get(i, i) + 1
+                continue
+            start = i
+            i, value = atom
+            parts = [value]
+            while i < limit:
+                explicit = tokens[i][0] == "+"
+                next_atom = i + 1 if explicit else i
+                right = atoms.get(next_atom)
+                if right is None or next_atom >= limit:
+                    break
+                if not explicit and not (
+                    tokens[i - 1].lastgroup == tokens[next_atom].lastgroup == "string"
+                ):
+                    break
+                gap = text[tokens[i - 1].end():tokens[next_atom].start()]
+                multiline = (python and opening >= 0) or (not python and explicit)
+                if not multiline and "\n" in gap.replace("\\\n", ""):
+                    break
+                i, value = right
+                parts.append(value)
+            value = "".join(parts)
+            if len(parts) > 1:
+                yield start, i, value
+            if opening >= 0 and start == first and i == limit and tokens[opening][0] == "(":
+                previous = tokens[opening - 1] if opening else None
+                # Only grouping parentheses can stand in for their contents.
+                if previous is None or (
+                    previous.lastgroup not in {"name", "string", "number"} and previous[0] not in {")", "]"}
+                ) or keyword.iskeyword(previous[0]) or previous[0] in JS_GROUP_KEYWORDS:
+                    atoms[opening] = (limit + 1, value)
+
+
 def introduced_codes(
-    text: str, tokens: list[re.Match[str]], pairs: dict[int, int]
+    path: str, text: str, tokens: list[re.Match[str]], pairs: dict[int, int],
 ) -> Iterator[tuple[int, str]]:
     for market in MARKET_CODE.finditer(text):
         yield market.start(), market[1] or market[2]
 
     fields_by_token = list(bound_fields(tokens, pairs, text))
-    for token, fields in zip(tokens, fields_by_token, strict=True):
+    python = PurePosixPath(path).suffix == ".py"
+    atoms = {}
+    for i, (token, fields) in enumerate(zip(tokens, fields_by_token, strict=True)):
         if token.lastgroup == "string":
-            value = HEX_ESCAPE.sub(
-                lambda m: chr(int(m[1] or m[2], 16)) if m[1] or m[2] else m[0], literal(token)
-            )
+            prefix = (token["prefix"] or "").lower()
+            raw = literal(token)
+            value = raw if "r" in prefix else STRING_ESCAPE.sub(decode_escape, raw)
+            atoms[i] = (i + 1, value)
             code = security_number(value)
             if code and (value != code or not non_security_number(code, fields)):
                 yield token.start(), code
+                for newline in re.finditer("\n", token[0]):
+                    yield token.start() + newline.end(), code
+            if python and "f" in prefix:
+                interpolations = FORMAT_NUMBER.finditer(raw)
+            elif token[0].startswith("`"):
+                interpolations = TEMPLATE_NUMBER.finditer(re.sub(r"\\[\s\S]", "\0\0", raw))
+            else:
+                continue
+            for match in interpolations:
+                if match[1] is None:  # An escaped Python opening brace.
+                    continue
+                code = match[1].replace("_", "")
+                if fields & CODE_FIELDS or (
+                    match.span() == (0, len(raw)) and not non_security_number(code, fields)
+                ):
+                    quote_width = (len(token[0]) - len(prefix) - len(raw)) // 2
+                    yield token.start(), code
+                    yield token.start() + len(prefix) + quote_width + match.start(1), code
         elif token.lastgroup == "number" and fields & CODE_FIELDS:
             value = token[0].replace("_", "")
             if re.fullmatch(r"[0-9]{6}", value):
                 yield token.start(), value
 
-    i = 0
-    while i < len(tokens):
-        if tokens[i].lastgroup != "string":
-            i += 1
-            continue
-        end = i + 1
-        parts = [i]
-        while end < len(tokens):
-            if tokens[end][0] == "+" and end + 1 < len(tokens) and tokens[end + 1].lastgroup == "string":
-                end += 1
-            elif "\n" in text[tokens[parts[-1]].end():tokens[end].start()]:
-                break
-            if tokens[end].lastgroup != "string":
-                break
-            parts.append(end)
-            end += 1
-        if len(parts) > 1:
-            code = security_number("".join(literal(tokens[index]) for index in parts))
-            if code and not non_security_number(code, fields_by_token[i]):
-                for index in parts:
-                    yield tokens[index].start(), code
-        i = end
+    for start, end, value in static_concatenations(text, tokens, pairs, atoms, python=python):
+        code = security_number(value)
+        if code and (value != code or not non_security_number(code, fields_by_token[start])):
+            for index in range(start, end):
+                yield tokens[index].start(), code
 
 
 def python_cases(
@@ -280,7 +342,7 @@ def negative_cases(
     suffix = PurePosixPath(path).suffix
     if suffix not in FRONTEND | {".py"}:
         return set()
-    source_parts = []
+    source_parts: list[str] = []
     offset = 0
     for token in lexemes:
         if token.lastgroup in {"comment", "string"}:
@@ -322,7 +384,7 @@ def scan_hunk(
         starts.append(offset)
         offset += len(line) + 1
     lexemes = list(TOKEN.finditer(text))
-    tokens = [token for token in lexemes if token.lastgroup != "comment"]
+    tokens = [token for token in lexemes if token.lastgroup not in {"comment", "continuation"}]
     pairs = token_pairs(tokens)
     negatives.update(negative_cases(path, header, text, lexemes, tokens, pairs, rows, starts, identities))
 
@@ -330,7 +392,7 @@ def scan_hunk(
         return bisect.bisect_right(starts, position) - 1
 
     comments = {row_index(token.start()): token[0] for token in lexemes if token.lastgroup == "comment"}
-    codes = {(row_index(pos), code) for pos, code in introduced_codes(text, tokens, pairs)}
+    codes = {(row_index(pos), code) for pos, code in introduced_codes(path, text, tokens, pairs)}
     for index, code in sorted(codes):
         line_no, _, added = rows[index]
         if not added or code in FICTIONAL:
@@ -341,7 +403,7 @@ def scan_hunk(
             report.violations.append(f"{path}:{line_no} 测试证券代码超出虚构范围，缺逐行例外或理由")
     for index, comment in comments.items():
         line_no, _, added = rows[index]
-        if added and re.match(r"(?:#|//)\s*real-code-allow:", comment, re.I):
+        if added and re.match(r"(?:#|//)\s*real-code-allow:", comment, re.IGNORECASE):
             report.real_code = True
             marker = allowance(comment)
             if marker is None or security_number(marker[1]) is None:
@@ -432,7 +494,7 @@ def scan_local(target: str, head: str) -> Scan:
     report = Scan()
     for path in filter(test_path, paths):
         patch = git(*args, "--unified=3", "--", path)
-        if re.search(r"^(?:Binary files |GIT binary patch)", patch, re.M):
+        if re.search(r"^(?:Binary files |GIT binary patch)", patch, re.MULTILINE):
             raise ValueError(f"{path} 缺少可扫描的文本差异")
         scan_patch(path, patch, report)
     return report
@@ -441,7 +503,7 @@ def scan_local(target: str, head: str) -> Scan:
 def content_lines(body: str) -> list[str]:
     lines = []
     fence = ""
-    body = re.sub(r"<!--.*?(?:-->|\Z)", "", body, flags=re.S)
+    body = re.sub(r"<!--.*?(?:-->|\Z)", "", body, flags=re.DOTALL)
     for line in body.splitlines():
         match = re.match(r"^\s*(`{3,}|~{3,})", line)
         if match:
@@ -456,7 +518,7 @@ def content_lines(body: str) -> list[str]:
     return lines
 
 
-def precheck(body: str, *, negative_count: int, real_code: bool) -> dict:
+def precheck(body: str, *, negative_count: int, real_code: bool) -> dict[str, str | list[str] | None]:
     if type(negative_count) is not int or negative_count < 0:
         raise ValueError("新增负例计数无效")
     lines = content_lines(body)
@@ -466,25 +528,25 @@ def precheck(body: str, *, negative_count: int, real_code: bool) -> dict:
     def usable(value: str) -> bool:
         return bool(value.strip() and not PLACEHOLDER.search(value))
 
-    seats = re.findall(r"^\s*作者席位\s*[:：]\s*(ai\.[0-7])\s*$", text, re.M)
-    if not seats and not re.search(r"^\s*作者席位\s*[:：]", text, re.M):
+    seats = re.findall(r"^\s*作者席位\s*[:：]\s*(ai\.[0-7])\s*$", text, re.MULTILINE)
+    if not seats and not re.search(r"^\s*作者席位\s*[:：]", text, re.MULTILINE):
         first = next((line for line in lines if line.strip() and not line.startswith("CI 门禁")), "")
         seats = re.findall(r"^\s*(ai\.[0-7])\s*[｜|]", first)
     seat = seats[0] if len(seats) == 1 else None
     if seat is None:
         reasons.append("作者席位缺失或不唯一")
-    target = re.findall(r"^\s*服务主线目标\s*[:：]([^\n]*)$", text, re.M)
+    target = re.findall(r"^\s*服务主线目标\s*[:：]([^\n]*)$", text, re.MULTILINE)
     if len(target) != 1 or not usable(target[0]):
         reasons.append("缺少服务主线目标")
     if real_code:
-        matches = re.findall(r"^\s*真实代码理由\s*[:：]([^\n]*)$", text, re.M)
+        matches = re.findall(r"^\s*真实代码理由\s*[:：]([^\n]*)$", text, re.MULTILINE)
         if len(matches) == 1 and usable(matches[0]):
             real_code_reason = matches[0].strip()
         else:
             reasons.append("测试代码有真实代码例外，缺 PR 真实代码理由")
     headings = [
         i for i, line in enumerate(lines)
-        if re.fullmatch(r"\s*(?:#{1,6}\s+PRECHECK(?:\s*逐项回执)?|PRECHECK\s*逐项回执)\s*[:：]?\s*", line, re.I)
+        if re.fullmatch(r"\s*(?:#{1,6}\s+PRECHECK(?:\s*逐项回执)?|PRECHECK\s*逐项回执)\s*[:：]?\s*", line, re.IGNORECASE)
     ]
     receipts: dict[str, list[str]] = {}
     if len(headings) == 1:
@@ -492,7 +554,7 @@ def precheck(body: str, *, negative_count: int, real_code: bool) -> dict:
         for line in lines[headings[0] + 1:]:
             if re.match(r"^\s*#{1,6}\s", line):
                 break
-            item = re.match(r"^\s*(?:[-*]\s+)?(3a|[1-7])[.)、:：]\s*(.*)$", line, re.I)
+            item = re.match(r"^\s*(?:[-*]\s+)?(3a|[1-7])[.)、:：]\s*(.*)$", line, re.IGNORECASE)
             if item:
                 current = item[1].lower()
                 if current in receipts:

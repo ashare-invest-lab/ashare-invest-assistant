@@ -4,7 +4,13 @@ from __future__ import annotations
 
 import pytest
 
-from scripts.ci.check_test_fictional_codes import Scan, precheck, scan_github, scan_patch, test_path as is_test_path
+from scripts.ci.check_test_fictional_codes import (
+    Scan,
+    precheck,
+    scan_github,
+    scan_patch,
+)
+from scripts.ci.check_test_fictional_codes import test_path as is_test_path
 
 
 def patch(lines, *, first=20):
@@ -38,8 +44,27 @@ def test_detect_contextual_strings_in_lists_but_ignore_dates_modes_ports_and_col
         'color = "#123456"',
         'stamp = "261211"',
         "counter = 345678",
+        'port = ("123" + ("456"))',
+        'stamp = f"{261_211}"',
+        'mode = ("100"',
+        '        "755")',
+        'note = "partial slice: " + "123" + "456"',
+        'first = "123"',
+        '"456"',
+        'note = label("123") + "456"',
+        'note = f"literal braces: {{123_456}}"',
     ]), report)
-    assert len(report.violations) == 1 and ":21 " in report.violations[0]
+    assert report.violations == [
+        "src/backend/tests/sample.py:21 测试证券代码超出虚构范围，缺逐行例外或理由"
+    ]
+    frontend = Scan()
+    scan_patch("src/frontend/sample.test.ts", patch([
+        'const note = `event #${123_456}`;',
+        'const code = `event \\${123_456}`;',
+        'const port = `${123_456}`;',
+        'const fixture = ("999") + ("991");',
+    ]), frontend)
+    assert frontend.violations == [] and not frontend.real_code
 
 
 def test_fictional_and_legacy_unmodified_context_are_allowed():
@@ -47,6 +72,17 @@ def test_fictional_and_legacy_unmodified_context_are_allowed():
     legacy = disallowed()
     scan_patch("tests/sample.py", f"@@ -1,1 +1,2 @@\n old = '{legacy}'\n+symbol = '999991.SH'", report)
     assert report.violations == [] and not report.real_code
+    synthetic = str(999_996)
+    first, last = synthetic[:3], synthetic[3:]
+    for diff in (
+        f'@@ -1,2 +1,3 @@\n sample = ("{first}"\n+          "{last}"\n )',
+        f'@@ -1,2 +1,2 @@\n sample = "{first}\\\n-          {last}"\n+{last}"',
+        f'@@ -1,2 +1,2 @@\n ticker = f"""\n-{{999_991}}"""\n+{{{synthetic}}}"""',
+    ):
+        report = Scan()
+        scan_patch("tests/sample.py", diff, report)
+        assert report.real_code and len(report.violations) == 1
+        assert report.violations[0].startswith("tests/sample.py:2 ")
 
 
 @pytest.mark.parametrize(("hint", "count"), [
@@ -126,6 +162,18 @@ def test_precheck_rejects_placeholder_and_quoted_receipts():
     ("tests/sample.py", 'codes = [\n  [999991],\n  {"sample": [{code}]},\n]'),
     ("tests/sample.py", 'arbitrary = "{first}" "{last}"'),
     ("src/frontend/demo.test.ts", 'const sample = "{first}" + "{last}"'),
+    ("tests/sample.py", 'arbitrary = ("{first}"\n             "{last}")'),
+    ("tests/sample.py", 'arbitrary = ("{first}"  # share the literal\n             "{last}")'),
+    ("tests/sample.py", 'arbitrary = "{first}" \\' + '\n             "{last}"'),
+    ("tests/sample.py", 'arbitrary = "{first}" + \\' + '\n             "{last}"'),
+    ("tests/sample.py", 'arbitrary = ("{first}") + (("{last}"))'),
+    ("tests/sample.py", 'arbitrary = (("{first}") +\n             ("{last}"))'),
+    ("tests/sample.py", 'arbitrary = "{first}' + '\\\n' + '{last}"'),
+    ("src/frontend/demo.test.ts", 'const sample = ("{first}")\n + ("{last}");'),
+    ("tests/sample.py", 'arbitrary = f"{{code}}"'),
+    ("tests/sample.py", 'ticker = F"sh{({code}):06d}"'),
+    ("src/frontend/demo.test.ts", 'const sample = `${{code}}`;'),
+    ("src/frontend/demo.test.ts", 'const securityCode = `sh${({code})}`;'),
 ])
 def test_reject_unlabelled_literals_and_contextual_integers(path, template):
     synthetic = str(999_996)
@@ -134,17 +182,27 @@ def test_reject_unlabelled_literals_and_contextual_integers(path, template):
     diff = patch(lines)
     report = Scan()
     scan_patch(path, diff, report)
-    assert len(report.violations) == 1
+    assert report.violations and (len(lines) > 1 or len(report.violations) == 1)
     assert report.real_code
     row = {"filename": path, "status": "added", "additions": len(lines), "deletions": 0, "patch": diff}
     assert scan_github([[row]], 1) == report
 
 
-def test_reject_escaped_six_digit_literal():
-    synthetic = "".join(f"\\u{ord(digit):04x}" for digit in str(999_996))
+@pytest.mark.parametrize(("path", "escape"), [
+    ("tests/sample.json", "\\u{:04x}"), ("tests/sample.py", "\\{:03o}"),
+])
+def test_reject_escaped_six_digit_literal(path, escape):
+    synthetic = "".join(escape.format(ord(digit)) for digit in str(999_996))
     report = Scan()
-    scan_patch("tests/sample.json", patch([f'{{"data": "{synthetic}"}}']), report)
+    diff = patch([f'{{"data": "{synthetic}"}}'])
+    scan_patch(path, diff, report)
     assert len(report.violations) == 1
+    row = {"filename": path, "status": "added", "additions": 1, "deletions": 0, "patch": diff}
+    assert scan_github([[row]], 1) == report
+    if path.endswith(".py"):
+        first, last = synthetic[:12], synthetic[12:]
+        scan_patch(path, patch([f'ticker = ("{first}") + ("{last}")']), report)
+        assert len(report.violations) == 2
 
 
 @pytest.mark.parametrize(("path", "lines"), [

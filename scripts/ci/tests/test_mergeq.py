@@ -871,7 +871,9 @@ def test_stall_failure_and_inode_warning(tmp_path: Path) -> None:
     "base_edit_automatic_latest", "base_edit_base_events_changed", "base_edit_base_events_unavailable",
     "base_edit_base_events_bad_timestamp", "base_edit_base_events_duplicate", "moved_without_base_events",
     "missing_sign", "self_sign", "old_head_sign", "no_sign_seat", "seat_mismatch",
-    "suffix_sign", "suffix_spaced_sign", "prefix_explained_sign", "quoted_prefixed_sign", "suffix_self_sign",
+    "suffix_sign", "suffix_spaced_sign", "prefix_note_next_line", "prefix_explained_sign",
+    "quoted_prefixed_sign", "prefix_quote_marker", "prefix_not_signing", "prefix_failed",
+    "suffix_self_sign",
     "no_author_seat", "no_precheck", "missing_3a", "wrong_3a", "fixture_code",
     "integer_fixture_code", "frontend_wrong_3a", "partial_3a", "complete_two_3a",
     "real_code_no_body_reason", "real_code_no_sign_ack", "real_code_negative_ack", "real_code_approved",
@@ -910,7 +912,8 @@ def test_merge_approval_requires_current_pr_workflows(tmp_path: Path, case: str)
         "4. 无 API 改动\n5. 静态门禁通过\n6. 无前端改动\n7. 普通快进推送\n"
     )
     allowed_code = f"{999_991:06d}.SH"
-    unapproved_code = f"{999_996:06d}.SZ"
+    synthetic_out_of_range = 999_996
+    unapproved_code = f"{synthetic_out_of_range:06d}.SZ"
     diff_line = f'symbol = "{allowed_code}"'
     if case in {"fixture_code", "real_code_no_body_reason", "real_code_no_sign_ack",
                 "real_code_negative_ack", "real_code_approved", "draft_diagnostics"}:
@@ -943,14 +946,19 @@ def test_merge_approval_requires_current_pr_workflows(tmp_path: Path, case: str)
         comment["body"] = f"ai.0｜可合入@{HEAD_12[:8]}"
     if case == "seat_mismatch":
         comment["body"] = f"ai.1｜可合入@{HEAD_12[:8]}｜ai.0"
-    if case in {"suffix_sign", "suffix_spaced_sign", "suffix_self_sign", "prefix_explained_sign",
-                "quoted_prefixed_sign"}:
+    if case in {"suffix_sign", "suffix_spaced_sign", "suffix_self_sign", "prefix_note_next_line",
+                "prefix_explained_sign", "quoted_prefixed_sign", "prefix_quote_marker",
+                "prefix_not_signing", "prefix_failed"}:
         comment["body"] = {
             "suffix_sign": f"可合入@{HEAD_12}｜ai.0",
-            "suffix_spaced_sign": f"可合入 @{HEAD_12}｜ai.0",
+            "suffix_spaced_sign": f"可合入 @{HEAD_12}｜ai.0\n影响范围为离线测试。",
             "suffix_self_sign": f"可合入@{HEAD_12}｜ai.4",
+            "prefix_note_next_line": f"ai.0 ｜\t可合入@{HEAD_12}｜ai.0\n影响范围为离线测试。",
             "prefix_explained_sign": f"ai.0｜评审通过，可合入@{HEAD_12}｜ai.0",
             "quoted_prefixed_sign": f"ai.0｜复述旧回执「可合入@{HEAD_12}｜ai.0」",
+            "prefix_quote_marker": f"ai.0｜上轮引用 > 可合入@{HEAD_12}｜ai.0",
+            "prefix_not_signing": f"ai.0｜暂不签 可合入@{HEAD_12}｜ai.0",
+            "prefix_failed": f"ai.0｜未通过，禁止发 可合入@{HEAD_12}｜ai.0",
         }[case]
     diff_path = "tests/example.py"
     lines = [diff_line]
@@ -1180,7 +1188,7 @@ esac
         return
     result = run(command, env)
     if case in {"real_code_approved", "valid", "old_cancelled", "later_retry", "docs", "moved", "ci_partial_steps",
-                "base_edit_fresh_pair", "suffix_sign", "suffix_spaced_sign", "prefix_explained_sign",
+                "base_edit_fresh_pair", "suffix_sign", "suffix_spaced_sign", "prefix_note_next_line",
                 "complete_two_3a"}:
         assert result.returncode == 0 and result.stdout.strip() == HEAD_12, result.stderr
     else:
@@ -1188,7 +1196,8 @@ esac
         if case == "base_edit_base_events_changed":
             assert "换基事件变化" in result.stderr
         if case in {"missing_sign", "self_sign", "old_head_sign", "no_sign_seat", "seat_mismatch",
-                    "suffix_self_sign", "quoted_prefixed_sign"}:
+                    "suffix_self_sign", "prefix_explained_sign", "quoted_prefixed_sign", "prefix_quote_marker",
+                    "prefix_not_signing", "prefix_failed"}:
             assert result.returncode == 1 and "须明确异席" in result.stderr
         if case in {"frontend_wrong_3a", "partial_3a"}:
             assert result.returncode == 1 and "PRECHECK 3a" in result.stderr

@@ -199,7 +199,7 @@ decision=$(printf '%s\n' "$pr" | jq -er --arg approvers "$approvers" --argjson a
     .captures[] | select(.name == "sha") | .string |
     select(ascii_downcase as $short | ($head | ascii_downcase | startswith($short)));
   def approval($head; $author):
-    try capture("^\\s*(?:(?<prefix>ai\\.[0-7])[ \\t]*[｜|][^\\r\\n\\x22\\x27\\x60“”‘’「」『』]*?)?可合入[ \\t]*@(?<sha>[0-9a-fA-F]{7,40})[ \\t]*[｜|][ \\t]*(?<seat>ai\\.[0-7])(?![[:alnum:]_.])")
+    try capture("^\\s*(?:(?<prefix>ai\\.[0-7])[ \\t]*[｜|][ \\t]*)?可合入[ \\t]*@(?<sha>[0-9a-fA-F]{7,40})[ \\t]*[｜|][ \\t]*(?<seat>ai\\.[0-7])(?![[:alnum:]_.])")
     | select((.prefix == null or .prefix == .seat) and .seat != $author and
       (.sha | ascii_downcase as $short | ($head | ascii_downcase | startswith($short))));
   .headRefOid as $head |
