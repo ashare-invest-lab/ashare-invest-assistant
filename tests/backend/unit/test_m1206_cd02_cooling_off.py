@@ -5,7 +5,6 @@ from __future__ import annotations
 import datetime as dt
 import os
 import uuid
-from argparse import Namespace
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -18,8 +17,6 @@ from unittest.mock import patch
 
 import psycopg
 import pytest
-from alembic import command
-from alembic.config import Config
 from app.api.v1 import restrictions
 from app.auth.deps import AuthContext, current_auth, get_engine, get_redis, load_user
 from app.auth.sessions import Session
@@ -70,6 +67,8 @@ from sqlalchemy import (
 from sqlalchemy.engine import URL, make_url
 from sqlalchemy.exc import ArgumentError, DataError, IntegrityError
 
+from tests.backend.unit import _cd02_head_template as head_template
+
 CODE = "999991.SH"
 API = "/api/v1/restrictions"
 ROOT = Path(__file__).resolve().parents[3]
@@ -105,15 +104,10 @@ def _loopback_pg_url(raw: str | None) -> URL:
 
 
 @pytest.fixture
-def engine() -> Iterator[Engine]:
+def engine(request: pytest.FixtureRequest) -> Iterator[Engine]:
     base = _loopback_pg_url(os.environ.get("AIA_TEST_DATABASE_URL"))
-    admin_url = base.set(drivername="postgresql", database="postgres")
     try:
-        admin = psycopg.connect(
-            admin_url.render_as_string(hide_password=False),
-            autocommit=True,
-            connect_timeout=3,
-        )
+        admin = head_template.connect(base, "postgres")
     except psycopg.OperationalError:
         pytest.skip("隔离 PG 连不上")
     with admin:
@@ -121,23 +115,189 @@ def engine() -> Iterator[Engine]:
             "SELECT 1 FROM pg_roles WHERE rolname = 'aia_halt_clear_owner'"
         ).fetchone():
             pytest.skip("隔离 PG 缺少既有迁移所需的维护角色")
-        database = "m1206_cd02_" + uuid.uuid4().hex
-        name = sql.Identifier(database)
-        admin.execute(sql.SQL("CREATE DATABASE {}").format(name))
-        try:
-            isolated = base.set(drivername="postgresql+psycopg", database=database)
-            config = Config(str(ROOT / "src/backend/alembic.ini"))
-            config.cmd_opts = Namespace(
-                x=[f"url={isolated.render_as_string(hide_password=False)}"]
-            )
-            command.upgrade(config, "head")
+        with head_template.session_head_templates(request).clone(admin, base) as isolated:
             db = create_engine(isolated, hide_parameters=True)
             try:
                 yield db
             finally:
                 db.dispose()
+
+
+def _head_catalog(conn: psycopg.Connection) -> dict[str, list[Any]]:
+    schemas = ["app", "market", "ops", "evaluation"]
+    sequences = conn.execute(
+        "SELECT schemaname, sequencename FROM pg_sequences WHERE schemaname = ANY(%s) ORDER BY 1, 2",
+        (schemas,),
+    ).fetchall()
+    return {
+        "revision": conn.execute("SELECT version_num FROM alembic_version").fetchall(),
+        "tables": conn.execute(
+            """
+            SELECT n.nspname, c.relname, c.relkind FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = ANY(%s) AND c.relkind IN ('r', 'p') ORDER BY 1, 2
+            """,
+            (schemas,),
+        ).fetchall(),
+        "triggers": conn.execute(
+            """
+            SELECT n.nspname, c.relname, t.tgname, t.tgenabled, pg_get_triggerdef(t.oid)
+            FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = ANY(%s) AND NOT t.tgisinternal ORDER BY 1, 2, 3
+            """,
+            (schemas,),
+        ).fetchall(),
+        "extensions": conn.execute(
+            "SELECT extname, extversion FROM pg_extension ORDER BY 1"
+        ).fetchall(),
+        "hypertables": conn.execute(
+            "SELECT hypertable_schema, hypertable_name FROM timescaledb_information.hypertables "
+            "ORDER BY 1, 2"
+        ).fetchall(),
+        "sequences": [
+            (schema, name, conn.execute(
+                sql.SQL("SELECT last_value, is_called FROM {}").format(sql.Identifier(schema, name))
+            ).fetchone())
+            for schema, name in sequences
+        ],
+        "outbox_grants": conn.execute(
+            """
+            SELECT attname,
+                has_column_privilege('aia_halt_clear_owner', attrelid, attnum, 'SELECT'),
+                has_column_privilege('aia_halt_clear_owner', attrelid, attnum, 'UPDATE')
+            FROM pg_attribute WHERE attrelid = 'app.daily_bars_outbox'::regclass
+                AND attnum > 0 AND NOT attisdropped ORDER BY attname
+            """
+        ).fetchall(),
+        "halt_clear": conn.execute(
+            """
+            SELECT pg_get_userbyid(proowner), prosecdef FROM pg_proc
+            WHERE oid = 'ops.daily_bars_halt_clear(text,uuid,integer)'::regprocedure
+            """
+        ).fetchall(),
+    }
+
+
+def test_head_template_clone_matches_direct_migration(engine: Engine) -> None:
+    base = engine.url
+    assert base.database is not None
+    reference = "m1206_cd02_direct_" + uuid.uuid4().hex
+    with head_template.connect(base, "postgres") as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(reference)))
+        try:
+            head_template.migrate_head(base.set(database=reference))
+            with (
+                head_template.connect(base, reference) as direct,
+                head_template.connect(base, base.database) as clone,
+            ):
+                expected = _head_catalog(direct)
+                assert _head_catalog(clone) == expected
+                assert expected["halt_clear"] == [("aia_halt_clear_owner", True)]
+                assert ("status", True, True) in expected["outbox_grants"]
+                assert {"timescaledb", "pg_trgm", "btree_gist"} <= {
+                    name for name, _ in expected["extensions"]
+                }
+                assert expected["hypertables"]
+                assert {"trg_no_truncate", "trg_signal_events_immutable"} <= {
+                    name for _, _, name, _, _ in expected["triggers"]
+                }
         finally:
-            admin.execute(sql.SQL("DROP DATABASE {}").format(name))
+            head_template.drop_database(admin, reference)
+
+
+def test_head_template_clones_isolate_writes_and_reuse_migration(
+    engine: Engine,
+) -> None:
+    base = engine.url
+    templates = head_template.HeadTemplates()
+    with (
+        head_template.connect(base, "postgres") as admin,
+        patch.object(head_template.command, "upgrade", wraps=head_template.command.upgrade) as upgrade,
+    ):
+        try:
+            with templates.clone(admin, base) as first:
+                assert first.database is not None
+                template = next(iter(templates._names.values()))
+                with head_template.connect(base, first.database) as clone:
+                    first_identity = clone.execute("SELECT current_database()").fetchone()
+                    clone.execute("CREATE TABLE public.cd02_isolation_probe (n int)")
+                    clone.execute("INSERT INTO public.cd02_isolation_probe VALUES (1)")
+            assert admin.execute(
+                "SELECT 1 FROM pg_database WHERE datname = %s", (first.database,)
+            ).fetchone() is None
+            with templates.clone(admin, base) as second:
+                assert second.database is not None
+                with head_template.connect(base, second.database) as clone:
+                    assert clone.execute("SELECT current_database()").fetchone() != first_identity
+                    assert clone.execute(
+                        "SELECT to_regclass('public.cd02_isolation_probe')"
+                    ).fetchone() == (None,)
+                assert admin.execute(
+                    """
+                    SELECT datallowconn, (SELECT count(*) FROM pg_stat_activity WHERE datid = d.oid)
+                    FROM pg_database d WHERE datname = %s
+                    """,
+                    (template,),
+                ).fetchone() == (False, 0)
+            upgrade.assert_called_once()
+        finally:
+            templates.close()
+        assert admin.execute(
+            "SELECT 1 FROM pg_database WHERE datname = ANY(%s)",
+            ([template, first.database, second.database],),
+        ).fetchall() == []
+
+
+@pytest.mark.parametrize(
+    ("unexpected_session", "ack", "reason"),
+    [
+        (True, True, "Unexpected session"),
+        (False, False, "worker STOP was not acknowledged"),
+        (False, None, "worker STOP was not acknowledged"),
+    ],
+    ids=["worker-named-client", "stop-false", "stop-no-row"],
+)
+def test_head_template_seal_rejects_and_drops_candidate(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch,
+    unexpected_session: bool, ack: bool | None, reason: str,
+) -> None:
+    base = engine.url
+    candidates: list[str] = []
+    sessions: list[psycopg.Connection] = []
+    original_migrate = head_template.migrate_head
+
+    def prepare(url: URL) -> None:
+        original_migrate(url)
+        assert url.database is not None
+        candidates.append(url.database)
+        if unexpected_session:
+            client = head_template.connect(base, url.database)
+            sessions.append(client)
+            client.execute("SET application_name = 'TimescaleDB Background Worker Scheduler'")
+
+    monkeypatch.setattr(head_template, "migrate_head", prepare)
+    templates = head_template.HeadTemplates()
+    with (
+        head_template.connect(base, "postgres") as admin,
+        patch.object(head_template, "_stop_workers", return_value=None if ack is None else (ack,)) as stop,
+    ):
+        try:
+            with pytest.raises(RuntimeError, match=reason), templates.clone(admin, base):
+                pytest.fail("An unsealed template was used")
+            if unexpected_session:
+                stop.assert_not_called()
+            else:
+                stop.assert_called_once()
+            assert len(candidates) == 1
+            assert admin.execute(
+                "SELECT 1 FROM pg_database WHERE datname = %s", (candidates[0],)
+            ).fetchone() is None
+            assert admin.execute("SELECT 1").fetchone() == (1,)
+        finally:
+            for client in sessions:
+                client.close()
+            templates.close()
 
 
 def _calendar(conn: Connection, days: range) -> None:
