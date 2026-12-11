@@ -712,3 +712,6 @@ DAILY-MISS-1211｜DONE｜两只（MISS_A／MISS_B）17:15 例行 P1 实发均得
 - 2026-12-11 09:49 MST | R3-A@4bb41cc1 与 R3-C@51d16873 均获 Kimi 实现后反证 PASS（必改 0，均达成 ai.0＋ai.7＋Kimi 三席 PASS）；CI-V2-B contract-ai7.md 已落盘；PR #951@7847e57f 正由 ai.7＋Kimi 双席 30m 限时差量终审及 ai.6 盯 CI；ai.4 写妥交接轮换新会话即接 CI-V2-B-IMPL-1211
 - 2026-12-11 09:56 MST | PR #953@ee00db80（CI-V2-A-IMPL-1211：每次 main push 独立运行 CI，档位：高，作者 ai.0）已普通同步 main@909247da 并开 Ready PR（现役 PR CI 席 2/3），当轮派 ai.7＋Kimi 双席 30m 限时评审反证及 ai.6 盯 CI
 - 2026-12-11 09:56 MST | PR #951@7847e57f 第 2 次退回组长判因与错题入账（遵 DISCIPLINE@f85b0f7e）：①单卡收紧——FIX1 未钉死前缀间隙只准空白 [ \t]* 与词法跨行/括号/八进制/模板插值折叠，已改写零分叉单卡 pane/DISC-A5-FIX2-1211.md；②错题入账——已向 done/MISTAKES-DIGEST-1210/digest.md 追记第 37、38 条；③席位调度——原实现席 ai.4 正跑 CI-V2-B 隔离容器不打断，交 ROLES 现役 mergeq 维护席 ai.0 一次性收口 FIX2（ai.2 与 ai.7 保持 100% 非作者终审签注资格）
+- 2026-12-11 10:06 MST | PR #953@ee00db80（CI-V2-A，档位：高）8 分钟内获 Kimi（redteam-kimi.md）与 ai.7（xcheck-ai7.md，含四事件求值、6/6 错误表达式突变拦截与 --diagnose 953）双席 PASS（必改 0），现仅候同头 CI 全绿即签注合入
+- 2026-12-11 10:06 MST | CI-V2-B-BASELINE-TIMING-1211 DONE（ai.3：迁移 setup 中位 3.73s vs 克隆+DROP 0.09s，15 条 A/B 105.87s→16.81s 提速 6.3x，418 条推算 41.2m→5.7m，源库禁连+清后端 30/30 通过；baseline-timing-ai3.md）；ai.3（Ctx 61%>50%）写交接轮换新会话
+- 2026-12-11 10:06 MST | R3-B 已补齐 _DeadlineSocket._io_refs 流引用计数修复并普通合入 main@909247da 得本地头 f549f019，当轮派空闲席 ai.7＋Kimi 执行 30m 限时实跑探针与反证（DAILY-MISS-R3B-FIX1-VERIFY-1211，全席保持 8/8 满载）
