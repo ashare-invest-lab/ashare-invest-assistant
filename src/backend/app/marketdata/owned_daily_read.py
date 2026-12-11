@@ -326,6 +326,8 @@ def _read_owned_daily_qfq(
 
 
 def _is_index(conn: Connection, code: str) -> bool:
+    if getattr(getattr(conn, "dialect", None), "name", None) != "postgresql":
+        return False
     # Older deployments and the minimal owned-read schema may lack securities.type.
     has_type = conn.scalar(text(
         "SELECT EXISTS (SELECT 1 FROM information_schema.columns "
