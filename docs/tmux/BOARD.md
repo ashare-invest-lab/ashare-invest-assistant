@@ -580,3 +580,4 @@ DEPLOY-8080-BE-RETRY-ACCEPT-1210｜PASS｜同步 e6babf98 到 ebf7414f；库 005
 2026-12-11 00:36 MST｜ai.1 会话轮换｜DONE｜旧会话自 20:31 连续跑满 4 小时，已写 handoff/ai1-1211.md（19K）并 /exit；在主库拉起 claude --dangerously-skip-permissions（glm-5.4）新会话并送达首句。｜handoff/ai1-1211.md
 2026-12-11 00:37 MST｜DAILY-ADJ-S2-C1-1210（PR #944@edf5ff00）｜已开 PR＋续备 S2-C2｜ai.4（send id=400cf393）：ready、首行固定已核；CI 交 ai.6 盯（现满 3/3 席：#939、#943、#944）；ai.7 正在深度对证，ai.0 排 8080 同步后做隔离 PG 实跑评审；ai.4 已转 S2-C2 本地预备。｜pane/CI-WATCH-944-1211.md
 2026-12-11 00:39 MST｜ai.1 新会话就位｜DONE｜ai.1（send id=88c2b23e）：已读 ROLES v2.2／DIRECTION 近三节／ai1-1211.md／错题摘要；待命接应 #943 双席评审结论及后续单。
+2026-12-11 00:40 MST｜CI-EFF-C3-IMPL-REVIEW-1211（B 席，PR #943@42cdb724）｜DONE（必改 1）｜Kimi（send id=096e0c4d）：其余五项裁定边界、标准库、不可归属／source、JSON 与六片重算全过；仅必改 1——fetch 遇一轮 API／归档／六片异常后若继续凑满轮数仍返回 rc=0，违反方案 §3.1（离线 503 探针复现）。等 A 席 ai.3 实跑复核回后一并派 ai.1 一次快进修完。｜done/CI-EFF-C3-IMPL-1210/review-kimi.md
