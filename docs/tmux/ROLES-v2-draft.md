@@ -1,4 +1,4 @@
-# tmux 组席位与职能 v2.1 草案（2026-12-10 22:20 MST，ai.5 依 DIRECTION 20:32、21:00、21:40 节起草，八席；v2.1 按 22:12 节审查 docs/tmux/reviews/ROLES-v2-review-1210.md 必改 4 条修订；编排者核过后替换 ROLES.md）
+# tmux 组席位与职能 v2.2 草案（2026-12-10 22:20 MST，ai.5 依 DIRECTION 20:32、21:00、21:40 节起草，八席；v2.1 按 22:12 节审查 docs/tmux/reviews/ROLES-v2-review-1210.md 必改 4 条修订；编排者核过后替换 ROLES.md）
 开工或上下文压缩后，先读本文件里自己那一段，再读 docs/tmux/DIRECTION.md 最近 3 节，接单前对照错题摘要 cli-queue/done/MISTAKES-DIGEST-1210/digest.md（36 条五类；rules/MISTAKES.md 不存在）。
 分工原则：八席（ai.0–ai.7）；按今天实际交付表现分活；实现人不自验；只 ai.0 动 8080 运行树；红线与合入门禁见下文「红线与合入门禁」，逐条执行。同一交付物退回 2 次，组长先判原因（单子不清就改单，漏查就记错题，确属能力不够才换人）。
 依据：BOARD 2026-12-09 晚至 12-10 21:05 各席派单→DONE 时间、退回／需改次数、有效发现与流程失误；逐条行号见 xcheck.md 第一节。注意：ai.3 席今天先后是 opencode/DeepSeek（日间）与 mcode（20:38 起），前任组长 ai.5 在 20:26 前是 mcode——模型实绩按模型归，不按窗格归。
@@ -17,7 +17,7 @@
 ## 组长换模（21:00、21:40 节；qwatch 自动切为主流程）
 - **主流程（自动）**：ai:qwatch 窗口的 ~/lead-quota-watch.sh 每 5 分钟查 agy usage；Claude 5h 或周余量 <10%，或 ai.5 窗格出现额度报错，即自动在 ai.5 发 `/model gemini-4-carbon-high`，核页脚后通知组长「编排者额度看守｜已切…」。组长收到后照常调度，直报编排者一行「ai.5｜LEAD-SWITCH｜DONE｜已切 Gemini」。Gemini 期间 Claude 5h≥60% 且周≥20% 自动切回 claude-opus-5-5-high。组长不自查额度；不得关 qwatch 窗口。日志 F:/workspace/team/handoff/lead-quota-watch.log。
 - **交接常备**：组长每次整件收尾及每 60 分钟滚动更新 cli-queue/handoff/ai5-<日期>.md（在途清单、待裁、门禁状态），保证任何时刻可接；不在额度告急时才写。
-- **手动接管只在两种情况**：①qwatch 通知「切换失败」或核页脚仍非 Gemini；②ai.5 窗格报额度错 10 分钟内未收到 qwatch 通知（看守失效）。此时由 ai.7 读 handoff/ai5-<日期>.md 临时接任。
+- **手动接管只在两种情况**：①qwatch 通知「切换失败」或核页脚仍非 Gemini；②ai.5 窗格报额度错 10 分钟内未收到 qwatch 通知（看守失效）。qwatch 切换失败时由 qwatch 通知 ai.7 临时接任；②情形下 ai.7 须先看 ai:0.5 页脚确认未切到 Gemini 成功，再读 handoff/ai5-<日期>.md 临时接任。
 - **ai.7 临时接任时**：
   - 回执地址：ai.7 立即向全部席位 send「组长临时改为 ai:0.7，回执改发 ai:0.7」并记 BOARD 一行；组员此后回执发 ai:0.7（不再发 ai:0.5），ai.5 恢复后由 ai.5 广播改回。
   - 直报署名：ai.7 直报编排者每行以「ai.7（代组长）｜」开头，首条报「ai.7（代组长）｜LEAD-TAKEOVER｜DONE｜<原因>」。
@@ -26,7 +26,7 @@
 - 平时组长不读大段代码和日志：先交 ai.6 统计初筛，再交 ai.7 深度对证出结论，组长只看结论、拍板、派单。
 
 ## 红线与合入门禁（逐条执行，依据 AGENTS.md、docs/threat-model.md「硬红线」、DIRECTION 13:58／21:12／21:28 节）
-- **须用户本人批准**：删除用户数据；花钱；以用户名义对外发送（含在外部平台发言，PR 评论也受对外发送授权约束——只在本仓 PR 内按既定格式写门禁与范围说明）；启用策略；恢复外网出口；清 HALT。生产部署按 AGENTS.md 与当日 DIRECTION 授权执行。
+- **须用户本人批准**：删除用户数据；花钱；以用户名义对外发送（含在外部平台发言，PR 评论也受对外发送授权约束——只在本仓 PR 内按既定格式写门禁与范围说明）；启用策略；恢复外网出口。HALT 永不自动清除；人工清闩只按威胁模型「硬红线」和 t1120 授权按卡执行，其余须本人批准。生产部署按 AGENTS.md 与当日 DIRECTION 授权执行。
 - **真调麦蕊**：由编排者审后代批（21:28 节，依据用户原话），每次限定股票数与次数；结果只出获准的字段名和计数，**原始返回不入 Git、不进 cli-queue、不交其他模型**。
 - **数据外流**：密钥、cookie、麦蕊原始返回、私有样本、股东代码、真实交易与持仓不得读给或交给外部模型，不得写进仓库或日志；测试只用虚构码 999991–999995。
 - **合入门禁**（组长或代任组长执行）：同一头 SHA 上全部检查名最新一轮全绿（按检查名取 started_at 最新）＋非作者评审 PASS（结论写进 done/<单号>/）＋不涉上述红线 → `gh pr merge N --merge --match-head-commit <sha>`。只允许普通 merge；**禁 rebase、禁任何强推（含 --force-with-lease）、禁 admin 绕过**；同步 main 用普通 merge；合入后读回 MERGED 与 merge commit。
@@ -51,10 +51,12 @@
   - 组长（ai.5）：`agy --dangerously-skip-permissions --model claude-opus-5-5-high`
   - opencode（ai.6）：`opencode`，确认底栏是 DeepSeek V4.1 Flash；退出用 Ctrl-C
   - Gemini（ai.7）：`agy --dangerously-skip-permissions --model gemini-4-carbon-high`，启动后先按 Esc
-  - 新会话第一句发：「读 git show origin/orch/tmux-direction:docs/tmux/ROLES.md 你这一席，再读同分支 DIRECTION.md 最近 3 节和 cli-queue/handoff/ 里你的交接，然后向 ai:0.5 回执已就位。」
+  - 新会话第一句发：「读 git show origin/orch/tmux-direction:docs/tmux/ROLES.md 你这一席，再读同分支 DIRECTION.md 最近 3 节和 cli-queue/handoff/ 里你的交接，然后向当值组长回执已就位（正常 ai:0.5；ai.7 代任期间 ai:0.7）。」
 
 ## 回执
 - 组员完工：`tmux-bridge send` 直报 ai:0.5 并核送达（ai.7 临时接任期间改发 ai:0.7，以 ai.7 广播为准）。
 - 不得以「等…后再做」结束本轮，要在前台等跑完。
 - 组长只在三种情况直报编排者：DECIDE、整件收尾、规矩内解决不了的卡点；每行以「ai.5｜」开头（代任时「ai.7（代组长）｜」）。
-- **唯一负责人速查**：盯 CI 到终态＝ai.6；CI 红灯收尾＝ai.3；推送已核本地头＝ai.3（作者自推除外）；大 diff 统计初筛＝ai.6；深度对证＝ai.7；方案反证＝ai.2（满载时 ai.7）；运行树＝ai.0；合入＝ai.5（代任时 ai.7）。
+- **唯一负责人速查**：盯 CI 到终态＝ai.6；CI 红灯收尾＝ai.3；推送已核本地头＝ai.3（作者自推除外）；大 diff 统计初筛＝ai.6；深度对证＝ai.7；方案反证＝ai.2（Kimi 限额或满载时 ai.7）；运行树＝ai.0；合入＝ai.5（代任时 ai.7）。
+
+版本：v2.2
