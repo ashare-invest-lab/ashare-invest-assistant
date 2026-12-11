@@ -6,14 +6,14 @@ import copy
 import datetime as dt
 import uuid
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 from sqlalchemy import Connection, Row, insert, select, text, true, update
 
 from app.aggregates.service import select_account
 from app.api.v1.portfolio import _account, _Pos
 from app.config import Settings
-from app.db.tables.market import securities
+from app.db.tables.market import securities, trading_calendar
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.research import watchlist_items
 from app.db.tables.reviews import data_snapshots
@@ -27,6 +27,8 @@ from app.db.tables.strategy import (
 from app.db.tables.users import users
 from app.engine_policies import latest as latest_policy
 from app.features.evaluation import evaluate_payload
+from app.marketdata.daily_bars import daily_universe
+from app.marketdata.daily_finality import BACKFILL_LATEST_START
 from app.marketdata.daily_snapshot import (
     ANALYZE_AS_OF,
     DailySource,
@@ -34,9 +36,10 @@ from app.marketdata.daily_snapshot import (
     daily_bars_ready,
     prepare_owned_snapshot,
     store_owned_snapshot,
+    visible_final_bar_times,
 )
 from app.replay.baseline import VERSION, manifest_hash, require_isolated
-from app.reports.service import build, canonical, covered
+from app.reports.service import DAILY_BAR_GAP_PREFIXES, build, canonical, covered, latest
 from app.risk.events import lock_risk
 from app.signals.locks import LockScope, ScopeChangedError, discover_before_write, prelock
 from app.signals.service import candidate_inputs_scope
@@ -48,6 +51,11 @@ from app.workers.assembly import (
     prepare_conclusion,
     write_archive,
 )
+
+if TYPE_CHECKING:
+    from redis import Redis
+    from sqlalchemy import Engine
+
 
 ANALYZE = "daily_analysis"
 REPORT = "daily_report"
@@ -89,17 +97,22 @@ def analyze(
     date: dt.date,
     role: str,
     policy: Row[Any] | None = None,
+    *, post_close_bar_recovery: bool = False,
 ) -> dict[str, Any]:
     lock_risk(conn, owner)
     nonce = uuid.uuid4()
-    now = dt.datetime.now(dt.UTC)
+    now = _phase_now()
 
     def attempt() -> tuple[AnalysisBatch, LockScope]:
         scope = LockScope()
-        initial = _prepare_analysis(conn, scope, settings, owner, date, role, policy, nonce, now)
+        initial = _prepare_analysis(
+            conn, scope, settings, owner, date, role, policy, nonce, now, post_close_bar_recovery,
+        )
         prelock(conn, scope)
         checked = LockScope()
-        batch = _prepare_analysis(conn, checked, settings, owner, date, role, policy, nonce, now)
+        batch = _prepare_analysis(
+            conn, checked, settings, owner, date, role, policy, nonce, now, post_close_bar_recovery,
+        )
         # A pause only removes work. Every remaining input is freshly evaluated under its lock.
         shrank = batch.instances < initial.instances and all(
             keys <= scope.keys.get(table, set()) for table, keys in checked.keys.items()
@@ -112,9 +125,17 @@ def analyze(
     if batch.source:
         store_owned_snapshot(conn, owner, batch.source)
     elif not batch.instances and settings.daily_bars_source != "off":
-        ready, ready_issues = daily_bars_ready(conn, owner, date)
+        ready, ready_issues = (
+            daily_bars_ready(conn, owner, date, now=now, post_close_bar_recovery=True)
+            if post_close_bar_recovery
+            else daily_bars_ready(conn, owner, date)
+        )
         if ready:
-            snapshot, build_issues = build_owned_snapshot(conn, owner, date)
+            snapshot, build_issues = (
+                build_owned_snapshot(conn, owner, date, now=now, post_close_bar_recovery=True)
+                if post_close_bar_recovery
+                else build_owned_snapshot(conn, owner, date)
+            )
             batch.output["owned_snapshot_id"] = str(snapshot) if snapshot else None
             batch.output["issues"].extend((*ready_issues, *build_issues))
         else:
@@ -142,6 +163,7 @@ def _prepare_analysis(
     policy: Row[Any] | None,
     nonce: uuid.UUID,
     now: dt.datetime,
+    post_close_bar_recovery: bool = False,
 ) -> AnalysisBatch:
     assembled: dict[str, list[PreparedConclusion]] = {}
     signals: list[PreparedConclusion] = []
@@ -174,9 +196,17 @@ def _prepare_analysis(
     owned_ready = False
     owned_source = None
     if instances and settings.daily_bars_source != "off":
-        owned_ready, ready_issues = daily_bars_ready(conn, owner, date)
+        owned_ready, ready_issues = (
+            daily_bars_ready(conn, owner, date, now=now, post_close_bar_recovery=True)
+            if post_close_bar_recovery
+            else daily_bars_ready(conn, owner, date)
+        )
         if owned_ready:
-            owned_source, build_issues = prepare_owned_snapshot(conn, owner, date, now=now)
+            owned_source, build_issues = (
+                prepare_owned_snapshot(conn, owner, date, now=now, post_close_bar_recovery=True)
+                if post_close_bar_recovery
+                else prepare_owned_snapshot(conn, owner, date, now=now)
+            )
             issues.extend(ready_issues)
             issues.extend(build_issues)
     for instance in instances:
@@ -390,7 +420,10 @@ def _session_date(instant: dt.datetime) -> dt.date:
     return instant.astimezone(BEIJING).date()
 
 
-def phase(settings: Settings, phase: str, trade_date: str, user_id: str | None = None) -> int:
+def phase(
+    settings: Settings, phase: str, trade_date: str, user_id: str | None = None, *,
+    post_close_bar_recovery: bool = False,
+) -> int:
     import json
 
     from app.workers.jobs import _engine
@@ -433,6 +466,35 @@ def phase(settings: Settings, phase: str, trade_date: str, user_id: str | None =
             if not covered(conn, date):
                 conn.commit()
                 return 0
+            intent_scope = (
+                pipeline_runs.c.step == "tb76.intent." + phase,
+                pipeline_runs.c.run_date == date,
+                pipeline_runs.c.stats["user_id"].astext.is_not_distinct_from(user_id),
+            )
+            intent = conn.execute(select(pipeline_runs.c.id, pipeline_runs.c.stats).where(
+                *intent_scope, pipeline_runs.c.status == "running",
+            ).order_by(pipeline_runs.c.started_at.desc()).limit(1)).first()
+            intent_stats = (intent.stats or {}) if intent else {}
+            effective = post_close_bar_recovery or bool(intent_stats.get("post_close_bar_recovery"))
+            if effective and intent is None and conn.scalar(select(pipeline_runs.c.id).where(
+                *intent_scope, pipeline_runs.c.stats.contains({"post_close_bar_recovery": True}),
+                pipeline_runs.c.status.in_(("ok", "partial", "failed")),
+            ).limit(1)) is not None:
+                conn.commit()
+                return 0
+            if effective and phase == REPORT and conn.scalar(select(pipeline_runs.c.id).where(
+                pipeline_runs.c.step == "tb76.intent." + ANALYZE,
+                pipeline_runs.c.run_date == date, pipeline_runs.c.status == "running",
+                pipeline_runs.c.stats["user_id"].astext.is_not_distinct_from(user_id),
+                pipeline_runs.c.stats.contains({"post_close_bar_recovery": True}),
+            ).limit(1)) is not None:
+                conn.commit()
+                return 0
+            run_stats: dict[str, Any] = {
+                "user_id": user_id, "post_close_bar_recovery": effective,
+            }
+            if watermark := intent_stats.get("bar_watermark"):
+                run_stats["bar_watermark"] = watermark
             conn.execute(
                 update(pipeline_runs)
                 .where(
@@ -451,7 +513,7 @@ def phase(settings: Settings, phase: str, trade_date: str, user_id: str | None =
                     step="tb76." + phase,
                     status="running",
                     started_at=start,
-                    stats={"user_id": user_id},
+                    stats=run_stats,
                 )
             )
             conn.commit()
@@ -476,11 +538,15 @@ def phase(settings: Settings, phase: str, trade_date: str, user_id: str | None =
                     break
                 with conn.begin() as tx:
                     if phase == ANALYZE:
-                        outcome = analyze(conn, settings, owner.id, date, owner.role, policy)
+                        outcome = analyze(
+                            conn, settings, owner.id, date, owner.role, policy,
+                            **({"post_close_bar_recovery": True} if effective else {}),
+                        )
                     else:
                         report_id = build(
                             conn, owner.id, date, now,
                             roster_root=getattr(settings, "master_snapshot_path", None),
+                            **({"post_close_bar_recovery": True} if effective else {}),
                         )
                         outcome = {"report_id": str(report_id)}
                     # Waiting for the owner's lock can carry a query past midnight.
@@ -498,19 +564,22 @@ def phase(settings: Settings, phase: str, trade_date: str, user_id: str | None =
                     status=status,
                     finished_at=_phase_now(),
                     error=reason,
-                    stats=json.loads(canonical({"users": outcomes, "user_id": user_id})),
+                    stats=json.loads(canonical({**run_stats, "users": outcomes})),
                 )
             )
-            conn.execute(
-                update(pipeline_runs)
-                .where(
-                    pipeline_runs.c.step == "tb76.intent." + phase,
-                    pipeline_runs.c.run_date == date,
-                    pipeline_runs.c.status == "running",
-                    pipeline_runs.c.stats["user_id"].astext == user_id if user_id else true(),
+            if intent is not None:
+                p = pipeline_runs.c
+                complete_intent = update(pipeline_runs).where(
+                    p.id == intent.id, p.status == "running",
                 )
-                .values(status=status, finished_at=_phase_now(), error=reason)
-            )
+                if not effective:
+                    complete_intent = complete_intent.where(
+                        ~p.stats.contains({"post_close_bar_recovery": True}),
+                    )
+                conn.execute(
+                    complete_intent
+                    .values(status=status, finished_at=_phase_now(), error=reason)
+                )
             conn.commit()
             return len(outcomes)
         except Exception as exc:
@@ -529,19 +598,29 @@ def phase(settings: Settings, phase: str, trade_date: str, user_id: str | None =
             conn.commit()
 
 
-def analysis_task(settings: Settings, trade_date: str, user_id: str | None = None) -> int:
-    return phase(settings, ANALYZE, trade_date, user_id)
+def analysis_task(
+    settings: Settings, trade_date: str, user_id: str | None = None, *,
+    post_close_bar_recovery: bool = False,
+) -> int:
+    return phase(settings, ANALYZE, trade_date, user_id,
+                 post_close_bar_recovery=post_close_bar_recovery)
 
 
-def report_task(settings: Settings, trade_date: str, user_id: str | None = None) -> int:
-    return phase(settings, REPORT, trade_date, user_id)
+def report_task(
+    settings: Settings, trade_date: str, user_id: str | None = None, *,
+    post_close_bar_recovery: bool = False,
+) -> int:
+    return phase(settings, REPORT, trade_date, user_id,
+                 post_close_bar_recovery=post_close_bar_recovery)
 
 
 def recover_task(settings: Settings, user_id: str | None = None) -> int:
-    from app.workers.jobs import _engine, _push, _redis
+    from app.workers.jobs import _engine, _redis, enqueue_daily_task
 
-    cutoff = _phase_now() - dt.timedelta(hours=1)
-    with _engine(settings).connect() as conn:
+    now = _phase_now()
+    cutoff = now - dt.timedelta(hours=1)
+    engine = _engine(settings)
+    with engine.connect() as conn:
         rows = conn.execute(
             select(
                 pipeline_runs.c.id,
@@ -567,9 +646,12 @@ def recover_task(settings: Settings, user_id: str | None = None) -> int:
     redis = _redis(settings)
     try:
         count = 0
+        replayed = set()
         for row in rows:
             task = row.step.removeprefix("tb76.").removeprefix("intent.")
-            owner = (row.stats or {}).get("user_id")
+            stats = row.stats or {}
+            owner = stats.get("user_id")
+            recovery = bool(stats.get("post_close_bar_recovery"))
             today = _session_date(_phase_now())
             if row.run_date != today:
                 if row.run_date < today:
@@ -577,16 +659,33 @@ def recover_task(settings: Settings, user_id: str | None = None) -> int:
                     phase(settings, task, str(row.run_date), owner)
                 continue
             key = "tb76:recover:" + str(row.id)
-            if redis.set(key, 1, nx=True, ex=3600):
-                _push(
-                    redis,
-                    task,
-                    {
-                        "trade_date": str(row.run_date),
-                        **({"user_id": owner} if owner else {}),
-                    },
+            if recovery:
+                if (task, owner) in replayed or redis.exists(key):
+                    continue
+                if task == REPORT and any(
+                    other.run_date == row.run_date
+                    and other.step == "tb76.intent." + ANALYZE
+                    and (other.stats or {}).get("post_close_bar_recovery")
+                    and (other.stats or {}).get("user_id") == owner
+                    for other in rows
+                ):
+                    continue
+                enqueue_daily_task(
+                    redis, task, trade_date=str(row.run_date), user_id=owner,
+                    post_close_bar_recovery=True,
+                )
+                redis.set(key, 1, ex=3600)
+                replayed.add((task, owner))
+                count += 1
+            elif redis.set(key, 1, nx=True, ex=3600):
+                enqueue_daily_task(
+                    redis, task, trade_date=str(row.run_date), user_id=owner,
                 )
                 count += 1
+        if getattr(settings, "daily_bars_source", "off") == "mairui":
+            count += reconcile_post_close_bar_recovery(
+                settings, engine, redis, now=now, user_id=user_id,
+            )
         return count
     finally:
         redis.close()
@@ -597,26 +696,174 @@ def final_failure(settings: Settings, args: dict[str, Any], exc: BaseException) 
     return None
 
 
-def record_intent(settings: Settings, task: str, date: str) -> None:
+def _write_intent(
+    conn: Connection, task: str, date: dt.date, start: dt.datetime, *,
+    user_id: str | None, bar_watermark: str | None,
+) -> None:
+    p = pipeline_runs.c
+    query = select(p.id, p.stats).where(
+        p.kind == "daily_batch", p.step == "tb76.intent." + task, p.run_date == date,
+        p.stats["user_id"].astext.is_not_distinct_from(user_id),
+    )
+    if bar_watermark is not None:
+        query = query.where(p.status == "running")
+    existing = conn.execute(query.order_by(p.started_at.desc()).limit(1).with_for_update()).first()
+    stats: dict[str, Any]
+    if bar_watermark is None:
+        stats = {"user_id": user_id} if user_id else {}
+    else:
+        stats = {
+            "user_id": user_id, "post_close_bar_recovery": True, "bar_watermark": bar_watermark,
+        }
+    if existing is None:
+        conn.execute(insert(pipeline_runs).values(
+            kind="daily_batch", step="tb76.intent." + task, run_date=date, status="running",
+            started_at=start, stats=stats,
+        ))
+    elif bar_watermark is not None and not (existing.stats or {}).get("post_close_bar_recovery"):
+        conn.execute(update(pipeline_runs).where(p.id == existing.id).values(
+            stats={**(existing.stats or {}), **stats},
+        ))
+
+
+def _intent_lock(conn: Connection, date: dt.date, user_id: str | None) -> None:
+    conn.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key,76))"),
+        {"key": f"tb76.intent:{date}:{user_id or ''}"},
+    )
+
+
+def record_intent(
+    settings: Settings, task: str, date: str, *, user_id: str | None = None,
+    post_close_bar_recovery: bool = False, bar_watermark: str | None = None,
+) -> None:
     from app.workers.jobs import _engine
 
+    if post_close_bar_recovery and (not user_id or not bar_watermark):
+        raise ValueError("daily_recovery_intent_requires_owner_and_watermark")
+    day = dt.date.fromisoformat(date)
     with _engine(settings).begin() as conn:
-        key = "tb76.intent:" + task + ":" + date
-        conn.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:key,76))"), {"key": key})
-        existing = conn.execute(
-            select(pipeline_runs.c.id).where(
-                pipeline_runs.c.kind == "daily_batch",
-                pipeline_runs.c.step == "tb76.intent." + task,
-                pipeline_runs.c.run_date == dt.date.fromisoformat(date),
-            )
-        ).first()
-        if existing is None:
-            conn.execute(
-                insert(pipeline_runs).values(
-                    id=uuid.uuid4(),
-                    kind="daily_batch",
-                    step="tb76.intent." + task,
-                    run_date=dt.date.fromisoformat(date),
-                    status="running",
-                )
-            )
+        _intent_lock(conn, day, user_id)
+        _write_intent(
+            conn, task, day, _phase_now(), user_id=user_id,
+            bar_watermark=bar_watermark if post_close_bar_recovery else None,
+        )
+
+
+def _recovery_watermark(
+    conn: Connection, owner: uuid.UUID, day: dt.date, now: dt.datetime,
+) -> str | None:
+    report = latest(conn, owner, day)
+    if report is None:
+        return None
+    codes = {
+        gap["key"].partition(":")[2]
+        for gap in report.gaps or [] if gap.get("key", "").startswith(DAILY_BAR_GAP_PREFIXES)
+    }
+    codes.update(
+        stock["security_code"] for stock in (report.body or {}).get("stocks", [])
+        if isinstance(stock.get("security_code"), str) and stock.get("close") is None
+        and stock.get("change_from_previous") != "removed"
+    )
+    if not codes:
+        return None
+    times = visible_final_bar_times(
+        conn, owner, day, codes.intersection(daily_universe(conn, owner, day)), now,
+        post_close_bar_recovery=True,
+    )
+    return max(times.values()).astimezone(dt.UTC).isoformat() if times else None
+
+
+def _recovery_intents(
+    conn: Connection, day: dt.date, owner: str,
+) -> list[Row[tuple[uuid.UUID, str, str, dict[str, Any]]]]:
+    p = pipeline_runs.c
+    rows = conn.execute(select(p.id, p.step, p.status, p.stats).where(
+        p.run_date == day, p.stats["user_id"].astext == owner,
+        p.step.in_(("tb76.intent." + ANALYZE, "tb76.intent." + REPORT)),
+        p.stats.contains({"post_close_bar_recovery": True}),
+    ).order_by(p.started_at.desc(), p.id)).all()
+    return [cast("Row[tuple[uuid.UUID, str, str, dict[str, Any]]]", row) for row in rows]
+
+
+def reconcile_post_close_bar_recovery(
+    settings: Settings, engine: Engine, redis_client: Redis, *, now: dt.datetime | None = None,
+    user_id: str | None = None,
+) -> int:
+    """Publish pending intents after commit and repair a lost trigger from visible bars."""
+    from app.workers.jobs import enqueue_daily_task
+
+    now = now if now is not None else _phase_now()
+    local = now.astimezone(BEIJING)
+    day = local.date()
+    if not ANALYZE_AS_OF < local.time() < BACKFILL_LATEST_START:
+        return 0
+    with engine.connect() as conn:
+        is_open = select(trading_calendar.c.is_open).where(trading_calendar.c.date == day)
+        if not conn.scalar(is_open):
+            return 0
+        query = select(users.c.id).where(users.c.status == "approved").order_by(users.c.id)
+        if user_id is not None:
+            query = query.where(users.c.id == uuid.UUID(user_id))
+        owners = conn.scalars(query).all()
+    count = 0
+    for owner in owners:
+        uid = str(owner)
+        with engine.begin() as conn:
+            _intent_lock(conn, day, uid)
+            intents = _recovery_intents(conn, day, uid)
+            if not any(row.status == "running" for row in intents):
+                watermark = _recovery_watermark(conn, owner, day, now)
+                if watermark is None or any(
+                    row.step == "tb76.intent." + REPORT
+                    and row.status in {"partial", "ok"}
+                    and row.stats["bar_watermark"] >= watermark
+                    for row in intents
+                ):
+                    continue
+                for task in (ANALYZE, REPORT):
+                    _write_intent(conn, task, day, now, user_id=uid, bar_watermark=watermark)
+        # A separate transaction ensures queue publication cannot precede the durable intents.
+        with engine.begin() as conn:
+            _intent_lock(conn, day, uid)
+            intents = _recovery_intents(conn, day, uid)
+            pending = {row.step: row for row in intents if row.status == "running"}
+            for task in (ANALYZE, REPORT):
+                if (intent := pending.get("tb76.intent." + task)) is None:
+                    continue
+                p = pipeline_runs.c
+                active = conn.scalar(select(p.id).where(
+                    p.step == "tb76." + task, p.run_date == day, p.status == "running",
+                    p.stats["user_id"].astext == uid,
+                    p.started_at >= now - dt.timedelta(hours=1),
+                ).limit(1))
+                key = f"tb76:post_close_push:{day}:{uid}:{intent.id}"
+                if active is None and not redis_client.exists(key):
+                    enqueue_daily_task(
+                        redis_client, task, trade_date=str(day), user_id=uid,
+                        post_close_bar_recovery=True,
+                    )
+                    redis_client.set(key, 1, ex=120)
+                    count += 1
+                break
+    return count
+
+
+def finish_failed_recovery_analysis(
+    settings: Settings, trade_date: str, user_id: str | None,
+) -> None:
+    if not user_id:
+        return
+    from app.workers.jobs import _engine
+
+    day = dt.date.fromisoformat(trade_date)
+    with _engine(settings).begin() as conn:
+        _intent_lock(conn, day, user_id)
+        p = pipeline_runs.c
+        conn.execute(update(pipeline_runs).where(
+            p.step == "tb76.intent." + ANALYZE, p.run_date == day, p.status == "running",
+            p.stats["user_id"].astext == user_id,
+            p.stats.contains({"post_close_bar_recovery": True}),
+        ).values(
+            status="failed", finished_at=_phase_now(), error="daily_analysis_retries_exhausted",
+        ))

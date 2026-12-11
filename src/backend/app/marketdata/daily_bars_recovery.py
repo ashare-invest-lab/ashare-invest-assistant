@@ -6,7 +6,7 @@ import datetime as dt
 import hashlib
 import json
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Set
 from typing import Any, TypedDict
 
 from sqlalchemy import Connection, Row, case, func, or_, select
@@ -148,7 +148,7 @@ def legacy_attempt_scope(item: RowMapping) -> set[str] | None:
 
 
 def prior_attempts(conn: Connection, owner: uuid.UUID, day: dt.date, *,
-                   exempt_settled: Mapping[str, uuid.UUID] | None = None,
+                   exempt_settled: Mapping[str, uuid.UUID | Set[uuid.UUID]] | None = None,
                    exempt_uncertain: Mapping[str, uuid.UUID] | None = None) -> set[str] | None:
     """Exclude attempted pages, or the entire verified scope of an older list.
 
@@ -233,8 +233,9 @@ def prior_attempts(conn: Connection, owner: uuid.UUID, day: dt.date, *,
             ):
                 return None
             if first <= day <= last:
-                if (exempt_settled and exempt_settled.get(code) == item_id
-                        and first == last == day and reserved == settled):
+                allowed = exempt_settled.get(code) if exempt_settled else None
+                allowed_ids = (allowed,) if isinstance(allowed, uuid.UUID) else allowed or ()
+                if item_id in allowed_ids and first == last == day and reserved == settled:
                     continue
                 if (exempt_uncertain and exempt_uncertain.get(code) == item_id
                         and first == last == day and reserved == 1 and settled == 0):

@@ -287,7 +287,8 @@ def _reject_json_constant(_value: str) -> NoReturn:
 
 def _https_get(
     path: str, secret: str, query: str = "", decimal: bool = False,
-    *, at_wire: Callable[[], None] | None = None,
+    *, before_connect: Callable[[], None] | None = None,
+    at_wire: Callable[[], None] | None = None,
     on_response: Callable[[object], None] | None = None,
     on_raw_response: Callable[[bytes], None] | None = None,
 ) -> tuple[int, object]:
@@ -297,9 +298,9 @@ def _https_get(
     sending = False
     tls: ssl.SSLSocket | None = None
     try:
+        if before_connect is not None:
+            before_connect()
         infos = socket.getaddrinfo(HOST, 443, type=socket.SOCK_STREAM)
-        if not infos:
-            return 0, None
         sockaddr: tuple[object, ...] | None = None
         family: int = socket.AF_INET
         typ: int = socket.SOCK_STREAM
@@ -308,6 +309,9 @@ def _https_get(
             ng.register_resolved_ip(addr[0])
             if sockaddr is None:
                 family, typ, proto, sockaddr = fam, kind, pr, addr
+        # DNS can finish after the wire cutoff even if the admission was in time.
+        if before_connect is not None:
+            before_connect()
         if sockaddr is None:
             return 0, None
         raw = socket.socket(family, typ, proto)
@@ -864,6 +868,10 @@ def mairui_get(
                     )
                 except Exception as exc:
                     raise _BeforeRequestError from exc
+                def before_connect() -> None:
+                    if wire_deadline is not None and clock() >= wire_deadline:
+                        raise _BeforeRequestError from EgressDenied("wire_authorization_denied")
+
                 def at_wire() -> None:
                     nonlocal wire_started, wire_started_at, authorization_refused
                     nonlocal charged_before_request
@@ -893,6 +901,7 @@ def mairui_get(
                 if transport is _https_get:
                     status_code, body = transport(
                         path, secret, query, decimal=decimal, at_wire=at_wire,
+                        **({"before_connect": before_connect} if wire_deadline is not None else {}),
                         on_response=None if on_response is None else observe_response,
                         on_raw_response=(
                             None if on_raw_response is None else observe_raw_response

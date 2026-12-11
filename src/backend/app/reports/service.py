@@ -29,6 +29,8 @@ from app.schemas.enums import GapReason
 from app.suggestions.service import summary
 
 COMPLETE = ("ready", "partial")
+DAILY_BAR_ISSUE_PREFIXES = ("daily_bars_missing:", "daily_bars_after_asof:")
+DAILY_BAR_GAP_PREFIXES = tuple("pipeline." + prefix for prefix in DAILY_BAR_ISSUE_PREFIXES)
 
 
 def canonical(value: Any) -> str:  # noqa: ANN401
@@ -82,13 +84,14 @@ def _fill_close(
     date: dt.date,
     now: dt.datetime,
     stocks: list[dict[str, Any]],
+    *, post_close_bar_recovery: bool = False,
 ) -> list[dt.datetime]:
     # daily_snapshot imports covered from this module.
     from app.marketdata.daily_snapshot import (
         BEIJING,
         FINAL_AFTER,
         active_licence_id,
-        report_bar_cutoff,
+        same_day_bar_cutoff,
     )
 
     current_stocks = [stock for stock in stocks if stock.get("change_from_previous") != "removed"]
@@ -114,7 +117,9 @@ def _fill_close(
             bar_columns.trade_date == date,
             bar_columns.source == "mairui",
             bar_columns.source_licence_id == licence_id,
-            bar_columns.fetched_at <= report_bar_cutoff(date, now),
+            bar_columns.fetched_at <= same_day_bar_cutoff(
+                date, now, post_close_bar_recovery=post_close_bar_recovery,
+            ),
             bar_columns.fetched_at >= dt.datetime.combine(date, FINAL_AFTER, BEIJING),
             bar_columns.is_suspended.is_(False),
             bar_columns.close > 0,
@@ -148,6 +153,7 @@ def _fill_close(
 def build(
     conn: Connection, user_id: uuid.UUID, date: dt.date, now: dt.datetime, *,
     roster_root: Path | None = None,
+    post_close_bar_recovery: bool = False,
 ) -> uuid.UUID:
     # Same owner lock as candidates/suggestions: no torn report vs concurrent archive.
     conn.execute(
@@ -187,6 +193,15 @@ def build(
         row.code: row
         for row in conn.execute(select(securities).where(securities.c.code.in_(codes)))
     }
+    from app.marketdata.daily_snapshot import (
+        active_licence_id,
+        report_bar_cutoff,
+        same_day_bar_cutoff,
+        visible_final_bar_times,
+    )
+
+    cutoff = report_bar_cutoff(date, now)
+    bar_cutoff = same_day_bar_cutoff(date, now, post_close_bar_recovery=post_close_bar_recovery)
     gaps: list[dict[str, str]] = []
     # Both shared and per-user runs record their results under stats.users.
     owner_result = pipeline_runs.c.stats["users"][str(user_id)]
@@ -206,15 +221,25 @@ def build(
     if own_analysis is None:
         gaps.append(_gap("pipeline.analysis", "盘后策略装配尚无本人完成记录。"))
     else:
+        issues = own_analysis.get("issues", [])
+        if post_close_bar_recovery:
+            repaired = visible_final_bar_times(
+                conn, user_id, date,
+                {
+                    issue.partition(":")[2] for issue in issues
+                    if issue.startswith(DAILY_BAR_ISSUE_PREFIXES)
+                },
+                now, post_close_bar_recovery=True,
+            )
+            cleared = {prefix + code for code in repaired for prefix in DAILY_BAR_ISSUE_PREFIXES}
+            issues = [issue for issue in issues if issue not in cleared]
         gaps.extend(
             _gap("pipeline." + issue, "策略装配缺口；未填造置信度、止损或正式卡批准。")
-            for issue in own_analysis.get("issues", [])
+            for issue in issues
         )
     report_account = None
     used_times: list[dt.datetime] = []
     if identifier is not None and account and (positions or account.cash is not None):
-        from app.marketdata.daily_snapshot import active_licence_id, report_bar_cutoff
-
         # Same daily-close > broker-reference > cost valuation as /portfolio,
         # bounded by the immutable report's actual knowledge time.
         licence_id = active_licence_id(conn, user_id, now) if positions else None
@@ -227,6 +252,13 @@ def build(
         used_cost_estimate = False
         price: Decimal | None
         price_at: dt.datetime | None
+        bars = daily_bars.c
+        visible_bar = bars.fetched_at <= now
+        if post_close_bar_recovery:
+            visible_bar = (
+                ((bars.trade_date == date) & (bars.fetched_at <= bar_cutoff))
+                | ((bars.trade_date < date) & (bars.fetched_at <= cutoff))
+            )
         for code, position in positions.items():
             bar = (
                 conn.execute(
@@ -243,7 +275,7 @@ def build(
                         daily_bars.c.code == code,
                         daily_bars.c.adj_type == "none",
                         daily_bars.c.trade_date <= date,
-                        daily_bars.c.fetched_at <= now,
+                        visible_bar,
                         final_daily_bar_clause(daily_bars.c.trade_date, daily_bars.c.fetched_at),
                         daily_bars.c.source == "mairui",
                         daily_bars.c.source_licence_id == licence_id,
@@ -268,7 +300,7 @@ def build(
                     and bar.is_suspended is False
                     and all(v is not None for v in (bar.open, bar.high, bar.low))
                     and Decimal(bar.close).is_finite()
-                    and bar.fetched_at <= report_bar_cutoff(date, now)
+                    and bar.fetched_at <= bar_cutoff
                 )
             else:
                 price, price_at = position.price, position.price_at
@@ -309,7 +341,7 @@ def build(
                 now,
                 positions,
                 licence_id if positions else active_licence_id(conn, user_id, now),
-                report_bar_cutoff(date, now),
+                bar_cutoff,
             )
             if receipt is not None:
                 cash, cash_at = receipt
@@ -370,7 +402,7 @@ def build(
                         base,
                         date,
                         now,
-                        report_bar_cutoff(date, now),
+                        cutoff,
                         cash_at,
                     ):
                         gaps.append(
@@ -461,13 +493,14 @@ def build(
                     found[fingerprint] = {**item, "evidence_ids": renamed}
         return list(found.values())[:limit]
 
-    from app.marketdata.daily_snapshot import active_licence_id, report_bar_cutoff
     from app.reports.dimensions import build_with_suspension
 
     licence = active_licence_id(conn, user_id, now)
-    cutoff = report_bar_cutoff(date, now)
     index_signal = index_regime.read(conn, licence, date, cutoff)
-    limits = close_limits.read(conn, codes, licence, date, cutoff, roster_root=roster_root)
+    limits = close_limits.read(
+        conn, codes, licence, date, cutoff, roster_root=roster_root,
+        **({"same_day_cutoff": bar_cutoff} if post_close_bar_recovery else {}),
+    )
     stocks: list[dict[str, Any]] = []
     for code in codes:
         suggestion = own.get(code)
@@ -556,7 +589,9 @@ def build(
         gaps.append(
             _gap("stocks.change_from_previous", "最近开市日没有完成版日报，不推断全部为新增。")
         )
-    used_times.extend(_fill_close(conn, user_id, date, now, stocks))
+    used_times.extend(_fill_close(
+        conn, user_id, date, now, stocks, post_close_bar_recovery=post_close_bar_recovery,
+    ))
     from app.reports.market_close import freeze
 
     observation = freeze(conn, user_id, date, now)
@@ -577,13 +612,19 @@ def build(
             )
     if index_signal.gap:
         gaps.append(_gap(index_regime.FEATURE, index_signal.gap))
-    gaps.insert(0, _gap("market", "；".join(gap["message"] for gap in market_gaps) + "。"))
+    if market_gaps:
+        gaps.insert(0, _gap("market", "；".join(gap["message"] for gap in market_gaps) + "。"))
     market_times = []
     if observation is not None:
         market_times.append(observation.earliest)
     if index_signal.available_at is not None:
         market_times.append(index_signal.available_at)
     used_times.extend(market_times)
+    active_gaps = [gap for gap in gaps if gap.get("reason") != GapReason.SUSPENDED.value]
+    final_status = "ready" if used_times and not active_gaps else "partial"
+    data_status = "fresh" if final_status == "ready" else (
+        "partial" if used_times else "unavailable"
+    )
     body: dict[str, Any] = {
         "date": str(date),
         "generated_at": now.isoformat(),
@@ -607,7 +648,7 @@ def build(
             "llm_call_id": None,
         },
         "evidence": report_evidence,
-        "data_status": "partial" if used_times else "unavailable",
+        "data_status": data_status,
         "data_as_of": min(used_times) if used_times else None,
         "gaps": gaps,
     }
@@ -678,7 +719,15 @@ def build(
             trade_date=date,
             revision=revision,
             status="building",
-            summary={"input_hash": digest},
+            summary={
+                "input_hash": digest,
+                "post_close_bar_recovery": post_close_bar_recovery,
+                "bar_cutoff": bar_cutoff.isoformat(),
+                "daily_bars_complete": not any(
+                    gap["key"].startswith(DAILY_BAR_GAP_PREFIXES) for gap in gaps
+                ),
+                "supersedes_revision": previous.revision if previous else None,
+            },
             body=json.loads(canonical(body)),
             explanation_text=body["explanation"]["text"],
             explanation_source="template",
@@ -699,6 +748,6 @@ def build(
             )
         )
     conn.execute(
-        update(daily_reports).where(daily_reports.c.id == report_id).values(status="partial")
+        update(daily_reports).where(daily_reports.c.id == report_id).values(status=final_status)
     )
     return report_id

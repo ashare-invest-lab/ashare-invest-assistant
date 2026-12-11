@@ -11,7 +11,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence, Set
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeGuard, cast
@@ -32,6 +32,7 @@ from app.ingest import daily_bars_multiday as multi
 from app.ingest import daily_bars_plan, egress, ip_limit, runtime
 from app.ingest.daily_bars import CALL_CAP_REACHED
 from app.ingest.daily_bars import RECOVERY_STOPPED as RECOVERY_STOPPED
+from app.ingest.daily_bars_empty import proven_b1_attempts
 from app.ingest.daily_bars_gapfill import (
     DailyGap,
     GapfillInputs,
@@ -46,6 +47,7 @@ from app.ingest.daily_bars_plan import (
     segments,
     window_days,
 )
+from app.ingest.daily_bars_routine import B1_DEADLINE, B1_START, is_b1_1719, personal_close
 from app.ingest.daily_bars_routine import ITEMS as ITEMS
 from app.ingest.daily_bars_routine import routine as routine
 from app.ingest.daily_bars_schedule import HistoryWindowDeferredError, delay, delayed_until
@@ -63,7 +65,7 @@ from app.ingest.upstream import Signal
 from app.marketdata import daily_bars_outbox as intents
 from app.marketdata import daily_bars_recovery as recovery
 from app.marketdata.daily_amount_unit import parser_sha256
-from app.marketdata.daily_bars import DailyBar, DailyBarsResult
+from app.marketdata.daily_bars import DailyBar, DailyBarsResult, daily_universe
 from app.marketdata.daily_bars_outbox import CallCap, batch_budget, valid_grant
 from app.marketdata.daily_finality import EARLY_FINAL, is_final_daily_bar
 from app.marketdata.local_daily_reference import replaceable_local_day
@@ -111,7 +113,7 @@ def _halted(conn: Connection, is_routine: bool, current: uuid.UUID | None = None
     if current:
         blocked = blocked.where(outbox.c.id != current)
     return any(
-        _held_plan(row) is None and routine(conn, row) == is_routine
+        _held_plan(row) is None and personal_close(conn, row) == is_routine
         for row in conn.execute(blocked).mappings()
     )
 
@@ -139,6 +141,8 @@ def _continuation_tag(item: RowMapping) -> str | None:
 
 def _cutoff(item: RowMapping, conn: Connection | None = None) -> dt.datetime:
     day = item["created_at"].astimezone(BEIJING).date()
+    if is_b1_1719(item):
+        return dt.datetime.combine(day, B1_DEADLINE, BEIJING)
     if item["batch_kind"] == "backfill":
         daily = dt.datetime.combine(day, daily_bars_plan.BACKFILL_LATEST_START, BEIJING)
         if (tag := _continuation_tag(item)) is not None:
@@ -189,6 +193,13 @@ def _pause(
             state = core.state(cast(uuid.UUID, item["source_licence_id"]))
             deadlines.extend((state.paused_until, state.backoff_until))
     return max((value for value in deadlines if value and value > now), default=None)
+
+
+def _operator_paused(paused_check: Callable[[], bool] | None) -> bool:
+    try:
+        return paused_check is not None and paused_check()
+    except (OSError, redis.RedisError):
+        return True
 
 
 def _authorized(conn: Connection, item: IntentRow, grant: object, now: dt.datetime) -> bool:
@@ -318,7 +329,7 @@ def _finish_with_issue(conn: Connection, item: RowMapping, issue: str,
 
 def _transport_evidence(
     engine: Engine, item_id: uuid.UUID, item: RowMapping,
-    audit: dict[str, object], priority: Priority,
+    audit: dict[str, object], priority: Priority, clock: fetcher.Clock = intents.utcnow,
 ) -> Callable[[str, dict[str, object]], None]:
     """Keep one lifecycle row per attempt; evidence failures never retry or resend."""
     def observe(phase: str, data: dict[str, object]) -> None:
@@ -326,7 +337,7 @@ def _transport_evidence(
         attempt = str(data.get("attempt_id") or "fixture")
         base = f"transport:{item_id}:{page}:{attempt}"
         row_id = uuid.uuid5(uuid.NAMESPACE_URL, base)
-        now = dt.datetime.now(dt.UTC)
+        now = fetcher._stamp(clock)
         try:
             with engine.begin() as conn:
                 existing = conn.execute(select(
@@ -341,7 +352,7 @@ def _transport_evidence(
                             id=marker_id, requester="ingest", priority=priority.name,
                             dataset="daily_bars", endpoint_key="daily_bars.history",
                             symbols_count=1, dedup_key=base + ":pre_send", status="dropped",
-                            licence_id=item.get("source_licence_id"),
+                            licence_id=item.get("source_licence_id"), requested_at=now,
                         ))
                     return
                 if phase == "wire":
@@ -350,7 +361,7 @@ def _transport_evidence(
                             id=row_id, requester="ingest", priority=priority.name,
                             dataset="daily_bars", endpoint_key="daily_bars.history",
                             symbols_count=1, dedup_key=base, status="queued",
-                            licence_id=item.get("source_licence_id"),
+                            licence_id=item.get("source_licence_id"), requested_at=now,
                         ))
                     return
                 if existing is None:
@@ -429,9 +440,18 @@ def process(
                 "daily_batch", "daily_bars.fetch", item["trade_date"], str(item["user_id"]),
             ):
                 raise RuntimeError("daily_bars_run_identity_changed")
-            is_routine = routine(conn, item)
+            b1_retry = is_b1_1719(item)
+            is_routine = personal_close(conn, item)
             halt = halt_file(halt, is_routine)
             now = fetcher._stamp(clock)
+            if "b1_retry" in item["stats"] and not b1_retry:
+                return _finish_with_issue(conn, item, "daily_bars_b1_scope_changed", now)
+            if b1_retry and (
+                not isinstance(transport, fetcher.MairuiDailyBarsSource)
+                or (now.astimezone(BEIJING).time() < B1_START
+                and now.astimezone(BEIJING).date() == item["trade_date"])
+            ):
+                return "blocked"
             multiday = ":universe=multiday_history:" in item["idempotency_key"]
             if multiday != ("multiday" in item["stats"]) or multiday != (
                 item["stats"].get("universe") == "multiday_history"
@@ -509,7 +529,10 @@ def process(
             cutoff = _cutoff(item, conn)
             if max(now, paused or now) >= cutoff:
                 return _finish_with_issue(conn, item, "daily_bars_batch_expired", now)
-            if paused or (multiday and multi.held(conn, now, halt, paused_check)):
+            if (
+                paused or (b1_retry and _operator_paused(paused_check))
+                or (multiday and multi.held(conn, now, halt, paused_check))
+            ):
                 return "delayed"
             if batch_budget(item["batch_kind"]).kind == "unset":
                 return "disabled"
@@ -562,10 +585,18 @@ def process(
 
         journal = (
             DailyReferenceAudit(item_id, item["pipeline_run_id"], may_replace)
-            if is_routine or multiday else None
+            if is_routine or multiday or auto else None
         )
         audit_blocked: dict[tuple[str, str], str] = {}
         writable = False
+
+        def b1_parents(
+            conn: Connection, codes: Sequence[str], now: dt.datetime
+        ) -> dict[str, frozenset[uuid.UUID]]:
+            return proven_b1_attempts(
+                conn, owner=item["user_id"], licence=item["source_licence_id"],
+                codes=codes, day=item["trade_date"], now=now, exclude_outbox_id=item_id,
+            )
 
         def save_plan(plan: list[list[str]]) -> list[list[str]]:
             with engine.connect() as conn:
@@ -577,6 +608,12 @@ def process(
                         raise DailyBarsPlanError("daily_bars_unverified_attempt")
                     plan = [p for p in plan if p[0] not in excluded]
                 elif not multiday:
+                    allowed = b1_parents(conn, [page[0] for page in plan], clock()) if (
+                        b1_retry or auto_cell is not None
+                    ) else {}
+                    if b1_retry:
+                        plan = [page for page in plan if len(allowed.get(page[0], ())) == 1]
+                    ignored = {parent for parents in allowed.values() for parent in parents}
                     listed_batch = item if call_cap and universe == "listed_sh_sz" else None
                     pool = pipeline_runs.c.stats["universe"].astext
                     same_pool = pool.is_not_distinct_from(universe)
@@ -591,7 +628,7 @@ def process(
                         outbox.c.batch_kind == item["batch_kind"],
                         outbox.c.attempted_at.is_not(None),
                         outbox.c.window_trading_days.is_not_distinct_from(item["window_trading_days"]),
-                        same_pool,
+                        same_pool, outbox.c.id.not_in(ignored),
                     )).mappings().all()
                     if auto_cell is not None:
                         # The automatic intent has one code. Ignore only proven disjoint lists.
@@ -621,7 +658,8 @@ def process(
         def code_ready(conn: Connection, code: str) -> bool | None:
             nonlocal writable
             if auto_cell is not None and gapfill is not None and (
-                not still_missing or gapfill.outstanding(conn, auto_cell, item_id) is False
+                not still_missing
+                or gapfill.outstanding(conn, auto_cell, item_id, now=clock()) is False
             ):
                 return True
             if approval is not None:
@@ -716,7 +754,7 @@ def process(
 
         def reserve(*, mark: bool = True) -> None:
             nonlocal attempted, last_reserved_position, window_deferred
-            exempt_parent = None
+            exempt_parent: uuid.UUID | Set[uuid.UUID] | None = None
             with engine.begin() as conn:
                 current = conn.execute(select(outbox).where(outbox.c.id == item_id)
                                        .with_for_update()).mappings().one()
@@ -730,6 +768,14 @@ def process(
                 check_db_halt(conn)
                 if approval is not None:
                     check_recovery_send(conn, current, grant, now, additional=1)
+                if b1_retry:
+                    if _operator_paused(paused_check):
+                        window_deferred = True
+                        raise HistoryWindowDeferredError()
+                    assert current_page is not None  # noqa: S101 - send selects the page.
+                    code = current_page[0]
+                    if len(b1_parents(conn, [code], now).get(code, ())) != 1:
+                        raise fetcher.PageAlreadyReadyError
                 if auto_cell is not None and gapfill is not None:
                     needed = gapfill.needed(conn, auto_cell, item_id, now)
                     if (needed is None or gapfill.held(halt, now)
@@ -739,6 +785,7 @@ def process(
                         raise HistoryWindowDeferredError()
                     if not needed:
                         raise fetcher.PageAlreadyReadyError
+                    exempt_parent = b1_parents(conn, [auto_cell.code], now).get(auto_cell.code)
                 if multiday:
                     if multi.held(conn, now, halt, paused_check):
                         window_deferred = True
@@ -802,8 +849,10 @@ def process(
                         del audit["plan"][audit["reserved"] - 1]
                         release_unsent_reservation(conn)
                         raise
-                if (auto and gapfill is not None and gapfill.held(halt, fetcher._stamp(clock))) or (
-                    multiday and multi.held(conn, fetcher._stamp(clock), halt, paused_check)
+                if (
+                    (b1_retry and _operator_paused(paused_check))
+                    or (auto and gapfill is not None and gapfill.held(halt, fetcher._stamp(clock)))
+                    or (multiday and multi.held(conn, fetcher._stamp(clock), halt, paused_check))
                 ):
                     release_unsent_reservation(conn)
                     window_deferred = True
@@ -821,7 +870,7 @@ def process(
                     if now >= cutoff:
                         raise DailyBarsPlanError("daily_bars_batch_expired")
                 except (DailyBarsPlanError, UpstreamHaltError):
-                    if call_cap is not None:
+                    if call_cap is not None or b1_retry:
                         del audit["plan"][audit["reserved"] - 1]
                         release_unsent_reservation(conn)
                     raise
@@ -867,7 +916,7 @@ def process(
                     raise
                 raise fetcher.ResponseStopError(0, Signal.NETWORK, None) from None
             except EgressDenied as exc:
-                continuation = _continuation_tag(item) is not None
+                continuation = b1_retry or _continuation_tag(item) is not None
                 deferred = exc.code in {
                     "higher_priority_pending", "shared_rate_limited", "shared_pause",
                     "shared_limiter_unavailable",
@@ -1065,7 +1114,7 @@ def process(
             conn.execute(run_update.values(status="running" if outcome == "pending" else status,
                                            stats=stats, error=error,
                                            finished_at=None if outcome == "pending" else clock()))
-            if not auto and not cap_finished and "recovery" not in audit and quota_resume:
+            if not (auto or b1_retry or cap_finished) and "recovery" not in audit and quota_resume:
                 resume_pending = window_deferred or any(
                     ready_for_window(
                         conn, code, item["source_licence_id"], days,
@@ -1098,12 +1147,12 @@ def process(
                         {
                             "before_send": reserve, "preflight": lambda: reserve(mark=False),
                             **({"wire_deadline": cutoff}
-                               if _continuation_tag(item) is not None else {}),
+                               if b1_retry or _continuation_tag(item) is not None else {}),
                             **({"persist_network_backoff": True} if multiday else {}),
                             "priority": Priority.P1 if is_routine else Priority.P2,
                             "on_transport": _transport_evidence(
                                 engine, item_id, item, audit,
-                                Priority.P1 if is_routine else Priority.P2,
+                                Priority.P1 if is_routine else Priority.P2, clock,
                             ),
                         }
                         if adapter
@@ -1228,7 +1277,10 @@ def _resume(
                 .order_by(outbox.c.created_at, outbox.c.batch_seq, outbox.c.id)
                 .with_for_update(of=outbox)).mappings()
             for item in candidates:
-                if "multiday" in item["stats"] or _needs_recovery_reapproval(item):
+                if (
+                    {"multiday", "b1_retry"} & item["stats"].keys()
+                    or _needs_recovery_reapproval(item)
+                ):
                     continue
                 if "recovery" in item["stats"]:
                     _finish_with_issue(
@@ -1329,8 +1381,9 @@ def wake_delayed(
         for item in items:
             if _needs_recovery_reapproval(item):
                 continue
-            # Automatic cells are polled by the consumer. A generic Redis wake loses their scope.
-            if item["stats"].get("auto_gapfill") or "multiday" in item["stats"]:
+            # The consumer polls these intents directly. A generic wake loses their scope.
+            stats = item["stats"]
+            if stats.get("auto_gapfill") or {"multiday", "b1_retry"} & stats.keys():
                 continue
             if item["error_code"] == RESUME_PENDING and _superseded_listed_resume(conn, item):
                 continue
@@ -1789,6 +1842,58 @@ def _publish_routine_close(
         log.warning("daily_bars_close_publish_failed: %s", type(exc).__name__)
 
 
+def enqueue_personal_b1_retry(
+    engine: Engine, *, grant_reader: GrantReader | None, clock: fetcher.Clock,
+    stop: Path, halt: Path, paused_check: Callable[[], bool] | None,
+) -> int:
+    now = fetcher._stamp(clock).astimezone(BEIJING)
+    scoped_halt = halt_file(halt, True)
+    if not B1_START <= now.time() < B1_DEADLINE or stop.exists() or scoped_halt.exists():
+        return 0
+    if _operator_paused(paused_check):
+        return 0
+    count = 0
+    with single_egress(engine) as lease, engine.begin() as conn:
+        if lease is None or _halted(conn, True):
+            return 0
+        day = now.date()
+        rows = conn.execute(ITEMS.where(
+            outbox.c.trade_date == day, outbox.c.batch_kind == "daily",
+            outbox.c.batch_seq == 0, outbox.c.status == "done",
+            outbox.c.window_trading_days.is_(None),
+        )).mappings().all()
+        for item in rows:
+            if not routine(conn, item) or _pause(conn, item, now):
+                continue
+            owner, licence = item["user_id"], item["source_licence_id"]
+            grant = (
+                grant_reader(owner) if grant_reader is not None else
+                fetcher.read_daily_bars_grant(now=now, user_id=owner)
+            )
+            if not valid_grant(grant, owner, now) or not _authorized(conn, item, grant, now):
+                continue
+            codes = daily_universe(conn, owner, day)
+            eligible = proven_b1_attempts(
+                conn, owner=owner, licence=licence, codes=codes, day=day, now=now,
+            )
+
+            def same_grant(
+                _: uuid.UUID, value: fetcher.DailyBarsGrant = grant,
+            ) -> fetcher.DailyBarsGrant:
+                return value
+
+            for code, parents in sorted(eligible.items()):
+                stamp = fetcher._stamp(clock).astimezone(BEIJING)
+                if stamp.date() != day or not B1_START <= stamp.time() < B1_DEADLINE:
+                    return count
+                if len(parents) == 1:
+                    count += intents.enqueue(
+                        conn, user_id=owner, trade_date=day, batch_seq=1, codes=[code],
+                        grant_reader=same_grant, now=stamp, b1_retry=True,
+                    )
+    return count
+
+
 def next_daily_work(
     conn: Connection, *, mairui: bool, clock: fetcher.Clock,
     stop: Path = LISTS_STOP, halt: Path = fetcher.HALT, yield_history: bool = False,
@@ -1800,7 +1905,7 @@ def next_daily_work(
         outbox.c.kind == fetcher.KIND, outbox.c.status.in_(["pending", "running"])
     ).order_by(outbox.c.created_at, outbox.c.batch_seq, outbox.c.id)
     scoped: Iterable[tuple[RowMapping, bool]] = (
-        (item, routine(conn, item)) for item in conn.execute(pending).mappings()
+        (item, personal_close(conn, item)) for item in conn.execute(pending).mappings()
     )
     if yield_history:
         scoped = sorted(scoped, key=lambda row: not row[1])
@@ -1840,7 +1945,8 @@ def next_daily_work(
         now = fetcher._stamp(clock)
         paused = _pause(conn, item, now)
         if max(now, paused or now) < _cutoff(item, conn) and (
-            paused or delayed_until(conn, now, item["batch_kind"], item["window_trading_days"])
+            paused or (is_b1_1719(item) and _operator_paused(paused_check))
+            or delayed_until(conn, now, item["batch_kind"], item["window_trading_days"])
         ):
             continue
         return item, scope
@@ -1861,15 +1967,21 @@ def tick(
     yield_history: bool = False,
     allow_history: bool = True,
     gapfill: GapfillInputs | None = None,
+    schedule_gapfill: bool = True,
     paused_check: Callable[[], bool] | None = None,
 ) -> int:
     """Poll durable daily-bar intents; no shared stream or list message is consumed."""
     if transport is None or all(batch_budget(k).kind == "unset" for k in ("daily", "backfill")):
         return 0
     try:
+        if isinstance(transport, fetcher.MairuiDailyBarsSource):
+            enqueue_personal_b1_retry(
+                engine, grant_reader=grant_reader, clock=clock, stop=stop, halt=halt,
+                paused_check=paused_check,
+            )
         enqueue_listed_gaps(engine, grant_reader=grant_reader, clock=clock, stop=stop, halt=halt)
         _resume(engine, grant_reader=grant_reader, clock=clock, stop=stop, halt=halt)
-        if gapfill is not None:
+        if gapfill is not None and schedule_gapfill:
             summary = enqueue_gaps(engine, gapfill, grant_reader=grant_reader, clock=clock,
                                    stop=stop, halt=halt)
             if summary.enqueued or summary.early_not_final or summary.quota_unknown:
@@ -1923,7 +2035,7 @@ def tick(
             )
     if result == "done":
         # The consumer has committed the bars and released the egress lock.
-        if scope and sse_client is not None:
+        if scope and not is_b1_1719(item) and sse_client is not None:
             _publish_routine_close(engine, sse_client, item, clock())
         # An IO failure leaves the durable marker pending, without replaying HTTP.
         with suppress(OSError):

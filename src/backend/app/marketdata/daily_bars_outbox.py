@@ -147,6 +147,7 @@ def enqueue(
     approval: dict[str, object] | None = None,
     call_cap: CallCap | None = None,
     retry: Mapping[str, object] | None = None,
+    b1_retry: bool = False,
 ) -> int:
     with _guard_delivery_writes(conn, universe):
         return _enqueue(
@@ -156,6 +157,7 @@ def enqueue(
             universe=universe, remaining=remaining,
             recovery=recovery, approval=approval, auto_cap=auto_cap, call_cap=call_cap,
             multiday=multiday, history_expires_at=history_expires_at, retry=retry,
+            b1_retry=b1_retry,
         )
 
 
@@ -179,12 +181,19 @@ def _enqueue(
     approval: dict[str, object] | None = None,
     call_cap: CallCap | None = None,
     retry: Mapping[str, object] | None = None,
+    b1_retry: bool = False,
 ) -> int:
     """Commit intent and its pipeline row together; DB is the durable queue.
 
     Budget is checked before receipt access. Callers own the transaction. A repeated
     intent returns the existing item without creating an orphan running pipeline row.
     """
+    if b1_retry and (
+        batch_kind != "daily" or batch_seq != 1 or window_trading_days is not None
+        or user_id is None or codes is None or len(codes) != 1
+        or universe is not None or remaining is not None or call_cap is not None
+    ):
+        raise ValueError("B1 retry requires a single personal daily code")
     if auto_cap is not None and (
         type(auto_cap) is not int or auto_cap < 1 or user_id is None
         or recovery is not None or call_cap is not None
@@ -266,6 +275,9 @@ def _enqueue(
                 # Queue redelivery and scheduled wakes keep the original approval identity.
                 suffix += f":approved={approved_at.isoformat()}"
 
+    if b1_retry:
+        assert codes is not None  # noqa: S101 - checked above.
+        suffix = f":b1_slot=1719:codes={codes[0]}"
     if auto_cap is not None:
         suffix += f":auto_gapfill={stamp.astimezone(BEIJING):%Y%m%d}"
     if universe is not None:
@@ -363,6 +375,11 @@ def _enqueue(
             stats["call_cap"] = call_cap
         if codes is not None:
             stats["codes_filter"] = codes
+        if b1_retry:
+            from app.ingest.daily_bars_routine import B1_DEADLINE
+
+            deadline = dt.datetime.combine(trade_date, B1_DEADLINE, BEIJING)
+            stats["b1_retry"] = {"slot": "17:19", "wire_deadline": deadline.isoformat()}
         if universe is not None:
             stats["universe"] = universe
         run_id = conn.execute(
