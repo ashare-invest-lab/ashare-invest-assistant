@@ -31,6 +31,7 @@ from sqlalchemy.schema import CreateTable
 from app.cli import tb143_export
 from app.db.base import NAMING_CONVENTION
 from app.db.tables.market import ex_rights_events, minute_file_catalog
+from app.ingest import gbbq
 from app.ingest.gbbq import (
     GbbqRefused,
     decode_gbbq,
@@ -255,6 +256,64 @@ def test_gbbq_zip_sha_mismatch_refused(tmp_path):
     actual = hashlib.sha256(path.read_bytes()).hexdigest()
     snapshot, events = read_gbbq_zip(path, actual, KEYS)
     assert snapshot == actual and len(events) == 1
+
+
+def test_local_key_table_uses_configured_read_only_file(tmp_path, monkeypatch):
+    path = tmp_path / "table.bin"
+    table = struct.pack("<1042I", *KEYS)
+    path.write_bytes(table)
+    path.chmod(0o400)
+    monkeypatch.setenv("TDX_GBBQ_KEY_TABLE_PATH", str(path))
+
+    loaded = gbbq.load_local_key_table(verify_source=lambda data: data == table)
+    assert loaded == KEYS
+    assert path.read_bytes() == table
+    content = _package(_event(symbol=b"999991"))
+    assert decode_gbbq(content, loaded) == decode_gbbq(content, KEYS)
+
+
+@pytest.mark.parametrize("configured", [False, True], ids=["unset", "missing-file"])
+def test_local_key_table_refuses_missing_input(tmp_path, monkeypatch, configured):
+    monkeypatch.delenv("TDX_GBBQ_KEY_TABLE_PATH", raising=False)
+    if configured:
+        monkeypatch.setenv("TDX_GBBQ_KEY_TABLE_PATH", str(tmp_path / "missing.bin"))
+
+    with pytest.raises(GbbqRefused, match=r"^local_key_table_missing$"):
+        gbbq.load_local_key_table()
+
+
+def test_local_key_table_refuses_unreadable_input(tmp_path):
+    with pytest.raises(GbbqRefused, match=r"^local_key_table_unreadable$") as exc:
+        gbbq.load_local_key_table(tmp_path)
+    assert exc.value.__suppress_context__
+
+
+@pytest.mark.parametrize("length", [4167, 4176], ids=["short", "no-projection"])
+def test_local_key_table_refuses_invalid_shape_before_verifying(tmp_path, length):
+    path = tmp_path / "table.bin"
+    path.write_bytes(bytes(length))
+
+    def verify_source(_data):
+        pytest.fail("invalid shapes must not reach the source verifier")
+
+    with pytest.raises(GbbqRefused, match=r"^invalid_keys$"):
+        gbbq.load_local_key_table(path, verify_source=verify_source)
+
+
+def test_local_key_table_refuses_unverified_input(tmp_path):
+    path = tmp_path / "table.bin"
+    path.write_bytes(struct.pack("<1042I", *KEYS))
+    with pytest.raises(GbbqRefused, match=r"^local_key_table_unverified$"):
+        gbbq.load_local_key_table(path)
+    with pytest.raises(GbbqRefused, match=r"^local_key_table_unverified$"):
+        gbbq.load_local_key_table(path, verify_source=lambda data: data == bytes(4168))
+
+    def failing_verifier(_data):
+        raise ValueError("fixture-only diagnostic that must stay private")
+
+    with pytest.raises(GbbqRefused, match=r"^local_key_table_unverified$") as exc:
+        gbbq.load_local_key_table(path, verify_source=failing_verifier)
+    assert exc.value.__context__ is None
 
 
 def test_load_pytdx_optional_and_fictitious_table(monkeypatch, tmp_path):

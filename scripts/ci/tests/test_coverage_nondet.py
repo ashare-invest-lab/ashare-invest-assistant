@@ -68,7 +68,7 @@ def case(tmp_path):
 
 def test_reviewed_repository_whitelist_has_exact_anchors_and_deadline():
     entries = ratchet.load_nondet_lines(ratchet.NONDET_PATH, today=date(2026, 11, 15))
-    assert len(entries) == 2
+    assert len(entries) == 3
     entry = entries[0]
     assert entry["path"] == CALENDAR and entry["lines"] == LINES
     assert entry["review_by"] == "2026-12-15" and entry["reason"]
@@ -82,6 +82,12 @@ def test_reviewed_repository_whitelist_has_exact_anchors_and_deadline():
     assert entry["review_by"] == "2026-12-15" and entry["reason"]
     source = (REPO / candidates).read_text(encoding="utf-8").splitlines()
     assert entry["anchors"] == {str(line): source[line - 1].strip() for line in candidate_lines}
+
+    rate_grant = "src/backend/app/ingest/rate_grant.py"
+    entry = entries[2]
+    assert entry["path"] == rate_grant and entry["lines"] == [51]
+    assert entry["review_by"] == "2026-12-15" and entry["reason"]
+    assert entry["anchors"] == {"51": "return None"}
 
 
 def test_preopen_vs_open_fails_raw_but_passes_with_exact_exclusions(case):
