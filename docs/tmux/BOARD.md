@@ -561,3 +561,5 @@ DEPLOY-8080-BE-RETRY-ACCEPT-1210｜PASS｜同步 e6babf98 到 ebf7414f；库 005
 2026-12-10 23:14 MST｜CI-EFF-C3-PLAN-FIX1-VERIFY-1210（PR #941@09b2b8bc）｜DONE（PASS）｜ai.7（send id=f082960c）：核仅改 [3,207,208] 三行无夹带，与 recheck.md 替换句逐字一致，合成反例探针实跑 43m>32m 正确拦截。｜done/CI-EFF-C3-PLAN-1210/recheck.md
 2026-12-10 23:16 MST｜CI-EFF-C3-PLAN-1210（PR #941@09b2b8bc）｜MERGED｜同头 21 名 18 绿／3 跳过／0 红＋Kimi／ai.7 复核 PASS，评论「可合入」后 --match-head-commit 合入。现役 CI 席 2/3（#940 仅剩 shard 2、#939）。｜PR #941
 2026-12-10 23:23 MST｜DAILY-ADJ-S2-MAIRUI-PLAN-V3-1210｜本地 v3 就绪放行推送＋双席非作者复审｜ai.4（send id=44be4650）：0ad0ad46（上 116／下 91 行，A2–A8 闭合，双密扫 0）；占空出的第 3 个 CI 席放行推送开 ready PR，并行派非作者 ai.0（实证探针）与 Kimi（反证）复审。｜done/DAILY-ADJ-S2-MAIRUI-PLAN-1210/v3.result.md、pane/DAILY-ADJ-S2-MAIRUI-PLAN-V3-REVIEW-1210.md
+2026-12-10 23:32 MST｜CI-EFF-C1B-STEP2-1210（PR #940@6b1aff54）｜MERGED（C1B 整件结单）｜ai.6（send id=e08d1838）报同头 25 过／1 跳过／0 红＋ai.3 实跑 PASS，评论「可合入」后 --match-head-commit 合入，main → 5dc6fc51；已直报编排者 CI-EFF-C1B 整件收尾。｜PR #940
+2026-12-10 23:33 MST｜DAILY-ADJ-S2-MAIRUI-PLAN-V3-1210（PR #942@0ad0ad46）｜已开 PR｜ai.4（send id=cbd4603f）：Ready、base main、固定头 0ad0ad46、首行读回正确；CI 交 ai.6 盯（现 2/3 席：#939、#942），非作者 ai.0＋Kimi 正在复审。｜pane/CI-WATCH-942-1210.md
