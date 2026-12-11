@@ -235,11 +235,17 @@ class IndexCollector:
         sender: Sender | None = None,
         allow_reservation: Callable[[Connection, dt.datetime, str], bool] | None = None,
         wire_allowed: Callable[[], bool] | None = None,
+        wire_deadline: dt.datetime | None = None,
+        read_deadline: dt.datetime | None = None,
         benchmark_close_ready: Callable[[Connection, dt.datetime], bool] | None = None,
         requester: str = "ingest",
     ) -> None:
         if not secret:
             raise ValueError("index_credential_unavailable")
+        if (wire_deadline is not None and wire_deadline.tzinfo is None) or (
+            read_deadline is not None and read_deadline.tzinfo is None
+        ):
+            raise ValueError("index_deadline_must_be_aware")
         self.engine = engine
         self.core = core
         self.owner = owner
@@ -251,6 +257,8 @@ class IndexCollector:
         self.sender = sender
         self.allow_reservation = allow_reservation
         self.wire_allowed = wire_allowed
+        self.wire_deadline = wire_deadline
+        self.read_deadline = read_deadline
         self.benchmark_close_ready = benchmark_close_ready
         self.requester = requester
 
@@ -497,6 +505,8 @@ class IndexCollector:
                 stop=self.stop, halt=self.halt, query=query, decimal=True,
                 before_send=reserve, persist_network_backoff=True,
                 wire_allowed=self.wire_allowed,
+                wire_deadline=self.wire_deadline,
+                read_deadline=self.read_deadline,
                 benchmark_close_ready=self.benchmark_close_ready,
             )
             try:
