@@ -39,7 +39,7 @@ from app.marketdata.daily_snapshot import (
     visible_final_bar_times,
 )
 from app.replay.baseline import VERSION, manifest_hash, require_isolated
-from app.reports.service import build, canonical, covered, latest
+from app.reports.service import DAILY_BAR_GAP_PREFIXES, build, canonical, covered, latest
 from app.risk.events import lock_risk
 from app.signals.locks import LockScope, ScopeChangedError, discover_before_write, prelock
 from app.signals.service import candidate_inputs_scope
@@ -748,10 +748,9 @@ def _recovery_watermark(
     report = latest(conn, owner, day)
     if report is None:
         return None
-    prefix = "pipeline.daily_bars_missing:"
     codes = {
-        gap["key"][len(prefix):]
-        for gap in report.gaps or [] if gap.get("key", "").startswith(prefix)
+        gap["key"].partition(":")[2]
+        for gap in report.gaps or [] if gap.get("key", "").startswith(DAILY_BAR_GAP_PREFIXES)
     }
     codes.update(
         stock["security_code"] for stock in (report.body or {}).get("stocks", [])
