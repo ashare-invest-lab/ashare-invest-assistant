@@ -59,7 +59,7 @@ git diff 2dbfdee origin/main -- deploy/compose/
 
 会触发真实外部调用的开关必须保持安全默认值。现有 Compose 默认 `MAIRUI_MODE=replay`，开发叠加层也强制 replay。后端 `DAILY_BARS_SOURCE` 默认 `off`，本次重建前应显式核对为 `off`。`INTRADAY_ENABLED` 保持 `false`。SMTP 主机、用户、口令和发件人默认空值。若发现 `MAIRUI_MODE=live`、`DAILY_BARS_SOURCE=mairui` 或盘中开关被打开，停止本次同步并由用户本人另行批准。
 
-主线已包含 `REALTIME_QUOTES_SOURCE`，默认 `off`。本次同步保持 `off`。启用实时外呼须另行审批，真实调用麦蕊须由用户本人批准。
+主线已包含 `REALTIME_QUOTES_SOURCE`，默认 `off`。本次同步保持 `off`。启用实时外呼须另行审批；真实调用麦蕊由编排者审后代批（口径见 `docs/threat-model.md`「硬红线」两列表，2026-12-10 21:28 MST 节）。
 
 ## 4. 执行步骤
 
