@@ -715,3 +715,5 @@ DAILY-MISS-1211｜DONE｜两只（MISS_A／MISS_B）17:15 例行 P1 实发均得
 - 2026-12-11 10:06 MST | PR #953@ee00db80（CI-V2-A，档位：高）8 分钟内获 Kimi（redteam-kimi.md）与 ai.7（xcheck-ai7.md，含四事件求值、6/6 错误表达式突变拦截与 --diagnose 953）双席 PASS（必改 0），现仅候同头 CI 全绿即签注合入
 - 2026-12-11 10:06 MST | CI-V2-B-BASELINE-TIMING-1211 DONE（ai.3：迁移 setup 中位 3.73s vs 克隆+DROP 0.09s，15 条 A/B 105.87s→16.81s 提速 6.3x，418 条推算 41.2m→5.7m，源库禁连+清后端 30/30 通过；baseline-timing-ai3.md）；ai.3（Ctx 61%>50%）写交接轮换新会话
 - 2026-12-11 10:06 MST | R3-B 已补齐 _DeadlineSocket._io_refs 流引用计数修复并普通合入 main@909247da 得本地头 f549f019，当轮派空闲席 ai.7＋Kimi 执行 30m 限时实跑探针与反证（DAILY-MISS-R3B-FIX1-VERIFY-1211，全席保持 8/8 满载）
+- 2026-12-11 10:13 MST | 落实 DIRECTION@4595ad1f『以 8080 可见进展为准』：已当轮急派 ai.0（%67）执行 SYNC-1211（保护备份 + milestone-sync 锁/忙标记预检 + .worktrees/main-live 普通 merge --no-ff main@909247da + 受控重启五后端并更新前端 nginx 使 #952 新文案在 8080 生效 + 日报复权与日线缺口两项只读走查，落 done/SYNC-1211/result.md，完后即接非作者只读走查并直报编排者）；后续进度严格按 8080 可见改善同轮同步计
+- 2026-12-11 10:13 MST | PR #951（DISC-A5 三项机械卡口）已由现役 mergeq 维护席 ai.0 普通合入 main@909247da 并单提交快进推上 FIX2 头 1aa21a99（在线 --diagnose 951 正文与差量通过，新头 CI 在跑），待 ai.7＋Kimi 完成 R3-B 终核后即刻对 #951@1aa21a99 做 5 分钟差量终审
