@@ -870,6 +870,11 @@ def test_stall_failure_and_inode_warning(tmp_path: Path) -> None:
     "base_edit_fresh_pair", "base_edit_old_retry", "base_edit_same_second",
     "base_edit_automatic_latest", "base_edit_base_events_changed", "base_edit_base_events_unavailable",
     "base_edit_base_events_bad_timestamp", "base_edit_base_events_duplicate", "moved_without_base_events",
+    "missing_sign", "self_sign", "old_head_sign", "no_sign_seat", "seat_mismatch",
+    "no_author_seat", "no_precheck", "missing_3a", "wrong_3a", "fixture_code",
+    "real_code_no_body_reason", "real_code_no_sign_ack", "real_code_negative_ack", "real_code_approved",
+    "missing_step_1", "missing_step_2", "missing_step_3", "missing_step_4",
+    "missing_step_5", "missing_step_6", "missing_step_7", "draft_diagnostics",
 ])
 def test_merge_approval_requires_current_pr_workflows(tmp_path: Path, case: str) -> None:
     require_tools()
@@ -895,10 +900,54 @@ def test_merge_approval_requires_current_pr_workflows(tmp_path: Path, case: str)
                 "pull_requests": [link]}
 
     author = {"login": "fictional-author"}
-    comment = {"author": author, "createdAt": stamp(9), "body": f"可合入 @{HEAD_12[:8]}"}
-    pr = {"number": 12, "headRefOid": HEAD_12, "baseRefName": "main", "state": "OPEN",
-          "isDraft": False, "isCrossRepository": False, "comments": [comment],
+    comment = {"author": author, "createdAt": stamp(9), "body": f"ai.0｜可合入 @{HEAD_12[:8]}｜ai.0"}
+    body = (
+        "作者席位：ai.4\n服务主线目标：每天能用的 8080\n\n## PRECHECK\n"
+        "1. 夹具已检查\n2. 无 PG 改动\n3. 实跑正反例\n"
+        "3a. 会让它失败的错误实现：只看文本而忽略审批者席位。\n"
+        "4. 无 API 改动\n5. 静态门禁通过\n6. 无前端改动\n7. 普通快进推送\n"
+    )
+    allowed_code = f"{999_991:06d}.SH"
+    unapproved_code = f"{999_996:06d}.SZ"
+    diff_line = f'symbol = "{allowed_code}"'
+    if case in {"fixture_code", "real_code_no_body_reason", "real_code_no_sign_ack",
+                "real_code_negative_ack", "real_code_approved", "draft_diagnostics"}:
+        diff_line = f'symbol = "{unapproved_code}"'
+    if case.startswith("real_code"):
+        diff_line += f"  # real-code-allow: {unapproved_code} 理由=合成审计标识"
+        if case != "real_code_no_body_reason":
+            body = "真实代码理由：合成审计标识\n" + body
+    if case == "real_code_negative_ack":
+        comment["body"] += "｜未认可真实代码"
+    if case == "real_code_approved":
+        comment["body"] += "｜真实代码理由已核"
+    if case in {"wrong_3a", "missing_3a", "draft_diagnostics"}:
+        diff_line = "def test_reject_invalid_fixture(): " + diff_line
+        body = "\n".join(line for line in body.splitlines() if not line.startswith("3a."))
+        if case == "wrong_3a":
+            body += "\n3a. 无新增负例：误报"
+    if case.startswith("missing_step_"):
+        step = case.rsplit("_", 1)[1]
+        body = "\n".join(line for line in body.splitlines() if not line.startswith(step + "."))
+    if case == "no_precheck":
+        body = body.partition("## PRECHECK")[0]
+    if case == "no_author_seat":
+        body = body.removeprefix("作者席位：ai.4\n")
+    if case == "self_sign":
+        comment["body"] = f"ai.4｜可合入@{HEAD_12[:8]}｜ai.4"
+    if case == "old_head_sign":
+        comment["body"] = f"ai.0｜可合入@{HEAD_13[:8]}｜ai.0"
+    if case == "no_sign_seat":
+        comment["body"] = f"ai.0｜可合入@{HEAD_12[:8]}"
+    if case == "seat_mismatch":
+        comment["body"] = f"ai.1｜可合入@{HEAD_12[:8]}｜ai.0"
+    pr = {"number": 12, "headRefOid": HEAD_12, "baseRefOid": MAIN_SHA,
+          "baseRefName": "main", "state": "OPEN", "body": body, "changedFiles": 1,
+          "isDraft": case == "draft_diagnostics", "isCrossRepository": False,
+          "comments": [] if case in {"missing_sign", "draft_diagnostics"} else [comment],
           "additions": 1, "deletions": 0, "labels": []}
+    files = [[{"filename": "tests/example.py", "status": "added", "additions": 1, "deletions": 0,
+               "patch": "@@ -0,0 +1 @@\n+" + diff_line}]]
     ci = workflow(101, "ci.yml")
     scan = workflow(102, "secret-scan.yml")
     runs = [ci, scan, {**scan, "id": 103, "event": "push", "conclusion": "failure"}]
@@ -1052,7 +1101,7 @@ def test_merge_approval_requires_current_pr_workflows(tmp_path: Path, case: str)
             other.update(status="in_progress", conclusion=None)
     ci_jobs = {"total_count": len(checks), "jobs": checks}
     index = {"workflow_runs": runs, "total_count": len(runs) + (case == "short_index")}
-    fixtures = {"pr": pr, "index": index, "101": ci_jobs, "102": range_jobs, "base_events": base_events,
+    fixtures = {"pr": pr, "files": files, "index": index, "101": ci_jobs, "102": range_jobs, "base_events": base_events,
                 "base_events-next": [[away_change, base_change(402, 0)]]}
     for name, data in fixtures.items():
         (tmp_path / name).write_text(json.dumps(data))
@@ -1061,6 +1110,7 @@ def test_merge_approval_requires_current_pr_workflows(tmp_path: Path, case: str)
 cd "$FIXTURE" || exit 1
 case "$*" in
   "pr view 12 -R test/example --json "*) cat pr ;;
+  "api --paginate --slurp repos/test/example/pulls/12/files?per_page=100") cat files ;;
   "api --paginate --slurp repos/test/example/issues/12/events?per_page=100")
       if test -f checked-base_events && test "$CASE" = base_edit_base_events_changed; then
           cat base_events-next
@@ -1091,11 +1141,24 @@ esac
         assert away.returncode != 0 and not away.stdout
         (tmp_path / "pr").write_text(json.dumps(pr))
         (tmp_path / "base_events").write_text(json.dumps([[away_change, back_change]]))
+    if case == "draft_diagnostics":
+        result = run([*command[:-1], "--diagnose", command[-1]], env)
+        assert result.returncode == 1 and not result.stdout
+        assert all(text in result.stderr for text in ("PRECHECK 3a", "测试代码", "缺少绑定当前头的异席"))
+        return
     result = run(command, env)
-    if case in {"valid", "old_cancelled", "later_retry", "docs", "moved", "ci_partial_steps",
+    if case in {"real_code_approved", "valid", "old_cancelled", "later_retry", "docs", "moved", "ci_partial_steps",
                 "base_edit_fresh_pair"}:
         assert result.returncode == 0 and result.stdout.strip() == HEAD_12, result.stderr
     else:
         assert result.returncode != 0 and not result.stdout, result
         if case == "base_edit_base_events_changed":
             assert "换基事件变化" in result.stderr
+        if case in {"missing_sign", "self_sign", "old_head_sign", "no_sign_seat", "seat_mismatch"}:
+            assert result.returncode == 1 and "须明确异席" in result.stderr
+        if case in {"real_code_no_sign_ack", "real_code_negative_ack"}:
+            assert result.returncode == 1 and "未确认真实代码理由" in result.stderr
+        if case == "real_code_no_body_reason":
+            assert result.returncode == 1 and "缺 PR 真实代码理由" in result.stderr
+        if case.startswith("missing_step_"):
+            assert result.returncode == 1 and "PRECHECK " + case[-1] in result.stderr
