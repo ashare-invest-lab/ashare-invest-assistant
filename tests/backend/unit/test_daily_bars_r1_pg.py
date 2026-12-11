@@ -15,6 +15,7 @@ from app.ingest import daily_bars as fetcher
 from app.ingest import daily_bars_consumer as consumer
 from app.ingest import egress
 from app.ingest.daily_bars_empty import proven_b1_attempts
+from app.ingest.daily_bars_gapfill import DailyGap, production_gapfill_inputs
 from app.ingest.daily_bars_routine import routine_close_pending
 from app.marketdata.daily_snapshot import daily_bars_ready, prepare_owned_snapshot
 from app.reports.service import build, latest
@@ -401,6 +402,66 @@ def test_production_gapfill_uses_late_bar_and_replays_report(prior_report):
     assert json.loads(w.client.lindex(jobs.QUEUE_KEY, 0))["args"]["post_close_bar_recovery"] is True
     jobs.worker_tick(w.settings, w.client)
     assert_revised(w)
+
+
+def test_production_gapfill_classifies_owned_bars_and_entitlement(market_close):  # noqa: F811
+    w = market_close
+    w.stamp = at(w, 19, 2)
+    inputs = production_gapfill_inputs(w.settings, w.client)
+    with w.engine.begin() as conn:
+        conn.execute(insert(watchlist_items), [
+            {"user_id": OWNER, "security_code": code} for code in CODES[1:]
+        ])
+        for index, fetched, source, licence, suspended in (
+            (0, at(w, 16, 5), "mairui", LICENCE, False),
+            (2, at(w, 17, 30), "tdx_local", None, None),
+            (3, at(w, 17, 30), None, None, False),
+            (4, at(w, 17, 30), "mairui", LICENCE, False),
+        ):
+            # Isolated synthetic observations for the real production scan.
+            conn.execute(insert(daily_bars).values(
+                code=CODES[index], trade_date=w.day, adj_type="none", source=source,
+                source_licence_id=licence, fetched_at=fetched, is_suspended=suspended,
+                open=8, high=8, low=8, close=8, pre_close=None if source == "tdx_local" else 8,
+                volume=100, amount=800,
+            ))
+        assert list(inputs.scan(conn, at(w, 18, 59))) == []
+        observations = {obs.cell.code: (obs.status, obs.reason) for obs in inputs.scan(conn, w.stamp)}
+        assert observations == {
+            CODES[0]: ("early_not_final", "early_bar"),
+            CODES[1]: ("missing", "daily_bar_missing"),
+            CODES[2]: ("missing", "daily_bar_missing"),
+            CODES[3]: ("undetermined", "daily_row_unreadable"),
+        }
+        assert inputs.requested(conn, OWNER, dt.date(2026, 11, 30)) is None
+        assert inputs.requested(conn, OWNER, w.day) == set()
+        cell = DailyGap(OWNER, w.day, CODES[1], LICENCE)
+        assert inputs.quota(conn, cell, w.stamp).rule == "rate_only"
+        assert inputs.quota(
+            conn, DailyGap(OWNER, w.day, CODES[1], uuid.uuid4()), w.stamp,
+        ) is None
+    w.active = None
+    with w.engine.connect() as conn:
+        assert list(inputs.scan(conn, w.stamp)) == []
+    assert not w.calls
+
+
+def test_b1_planner_does_not_send_under_operator_pause(market_close):  # noqa: F811
+    w = market_close
+    stage_empty(w, CODES[:1])
+    w.calls.clear()
+    w.stamp = at(w, 17, 19)
+
+    def unavailable():
+        raise OSError("synthetic pause read failed")
+
+    for check in (lambda: True, unavailable):
+        assert consumer.enqueue_personal_b1_retry(
+            w.engine, grant_reader=lambda _: w.grant, clock=lambda: w.stamp,
+            stop=w.stop, halt=w.halt, paused_check=check,
+        ) == 0
+    assert slot_rows(w) == []
+    assert not w.calls
 
 
 def test_only_same_day_bar_crosses_ordinary_report_cutoff(prior_report):
