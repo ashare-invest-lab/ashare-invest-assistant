@@ -922,3 +922,33 @@ def test_batch_gate_forbids_gateway_before_phase_is_ready(
     assert result.status == ("disabled" if blocked == "disabled" else "failed")
     assert result.requests == 0
     prepare.assert_not_called()
+
+
+def test_receipt_loss_before_pin_rolls_back_derived_version(
+    world: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _clock(monkeypatch)
+    package = _persist_zero(world)
+    store = af._store
+
+    def missing_receipt(conn: Connection, *args: Any, **kwargs: Any) -> UUID:
+        version = store(conn, *args, **kwargs)
+        # Force the retention race after the last read using only the disposable fixture.
+        conn.execute(raw_payloads.delete().where(r.endpoint != "/hscp/jnfh/{code}/"))
+        return version
+
+    monkeypatch.setattr(af, "_store", missing_receipt)
+    with pytest.raises(VendorRefusedError, match="zero_event_db_receipt_mismatch"):
+        daily.produce_vendor_close(
+            world,
+            owner=OWNER,
+            licence=LICENCE,
+            code=CODE,
+            start=D1,
+            anchor=D2,
+            package=package,
+        )
+    with world.begin() as conn:
+        assert _versions(conn, "adjust_factor") == []
+        assert conn.scalar(select(func.count()).select_from(raw_payloads)) == 2

@@ -484,11 +484,22 @@ def produce_vendor_close(
             produced=True,
         )
         digest = conn.execute(select(c.version_hash).where(c.id == version)).scalar_one()
-        raw_ids = [
+        raw_ids = {
             package.id,
             *(identifier(i) for i in prepared.proof.evidence["db_raw_payload_ids"]),
-        ]
-        conn.execute(update(raw_payloads).where(raw_payloads.c.id.in_(raw_ids)).values(pinned=True))
+        }
+        pinned = set(
+            conn.scalars(
+                update(raw_payloads)
+                .where(
+                    raw_payloads.c.id.in_(raw_ids),
+                    raw_payloads.c.status == "200:processed",
+                )
+                .values(pinned=True)
+                .returning(raw_payloads.c.id)
+            )
+        )
+        require(pinned == raw_ids, "zero_event_db_receipt_mismatch")
         require(af._persisted_at(conn) < cutoff, "derivation_outside_cutoff")
     if not publish_committed(
         engine,
