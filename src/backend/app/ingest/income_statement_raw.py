@@ -16,6 +16,12 @@ The bytes that come back are given unchanged to ``record_income_receipt`` under 
 licence, in one transaction with the ledger settlement. A response that is not a complete
 success, and a request whose result is unknown, stay in the ledger as they were left.
 
+A batch authorisation names its securities as ``codes`` and is captured by
+``capture_income_statements``: one durable attempt per security, none started inside an open
+day's closing protection window, and that window is read again from the first check to the
+exit's own last gate. The single-security entry stays what #657 wrote and takes only an
+authorisation that names one ``code``.
+
 Nothing calls this on a schedule. Installing an authorisation and any real request stay with
 the user's own approval.
 """
@@ -128,6 +134,8 @@ class Scope:
     not_before: dt.datetime
     expires_at: dt.datetime
     max_calls: int
+    #: The installed file named its securities as a batch of ``codes``, not as one ``code``.
+    batch: bool
 
 
 @dataclass(frozen=True)
@@ -198,6 +206,7 @@ def scope() -> Scope:
             dt.datetime.fromisoformat(d["not_before"]),
             dt.datetime.fromisoformat(d["expires_at"]),
             0,
+            "codes" in d,
         )
         if (
             any(not CODE.fullmatch(code) for code in grant.codes)
@@ -361,6 +370,23 @@ def _refuse_protected_window(conn: Connection, now: dt.datetime) -> None:
     )
 
 
+def _protected_deadline(conn: Connection, now: dt.datetime) -> dt.datetime | None:
+    """The instant an open day's closing protection window opens, when it is still ahead.
+
+    A protected capture hands this instant to the shared exit as its wire deadline, so the exit
+    itself refuses a request whose bytes would leave inside the window.
+    """
+    local = now.astimezone(BEIJING)
+    opening = dt.datetime.combine(local.date(), PROTECTED_START, BEIJING)
+    if local >= opening:
+        return None
+    if not conn.scalar(
+        select(trading_calendar.c.is_open).where(trading_calendar.c.date == local.date())
+    ):
+        return None
+    return opening
+
+
 def _reflects(secret: str, raw: bytes, body: object) -> bool:
     return secret.encode() in raw or secret in json.dumps(body, default=str, ensure_ascii=False)
 
@@ -368,8 +394,14 @@ def _reflects(secret: str, raw: bytes, body: object) -> bool:
 def _capture(
     engine: Engine, core: IngestCore, grant: Scope, code: str,
     clock: Callable[[], dt.datetime], *, spent: Callable[[Connection], None],
+    protected: bool = False,
 ) -> Captured:
-    """#657's income statement request and the shared exit, with a durable attempt and receipt."""
+    """#657's income statement request and the shared exit, with a durable attempt and receipt.
+
+    A protected capture reads the open day's closing protection window from its first check to
+    the exit's own last gate: before the reservation, again once the ledger rows exist, and as
+    the wire deadline the exit itself enforces.
+    """
     now = clock()
     _window(grant, now)
     _check_halt()
@@ -395,6 +427,10 @@ def _capture(
             if scope() != grant:
                 raise IncomeStatementError("income_statement_scope_changed")
             _window(grant, moment)
+            if protected:
+                # The clock may have entered the closing window while the checks above ran.
+                with engine.connect() as conn:
+                    _refuse_protected_window(conn, clock())
 
         def reserve() -> bool:
             nonlocal reserved, reserved_at
@@ -430,6 +466,9 @@ def _capture(
                         pinned=True,
                     )
                 )
+                if protected:
+                    # Read again once the rows exist: a crossing rolls this reservation back.
+                    _refuse_protected_window(conn, clock())
             reserved = True
             reserved_at = moment
             details["requested_at"] = moment.isoformat()
@@ -458,6 +497,10 @@ def _capture(
                 unsent = True
 
         ready()
+        deadline: dt.datetime | None = None
+        if protected:
+            with engine.connect() as conn:
+                deadline = _protected_deadline(conn, clock())
         try:
             secret = daily_lists.credential(engine, grant.licence_id)
         except Exception:  # noqa: BLE001 - suppress vault and database diagnostics
@@ -479,6 +522,7 @@ def _capture(
                 halt=daily_lists.HALT,
                 preflight=ready,
                 wire_allowed=allowed,
+                wire_deadline=deadline,
                 on_raw_response=received,
                 on_transport=activity,
                 persist_network_backoff=True,
@@ -486,6 +530,10 @@ def _capture(
         except egress.EgressDenied as exc:
             if denied is not None and exc.code == "wire_authorization_denied":
                 raise denied from None
+            if protected and exc.code == "wire_authorization_denied":
+                # The exit's own last gate: the window opened after this capture's last look.
+                with engine.connect() as conn:
+                    _refuse_protected_window(conn, clock())
             raise
         except Exception:  # noqa: BLE001 - keep vault, DB, and upstream text off operator output
             if reserved and not unsent:
@@ -570,8 +618,18 @@ def _capture(
 def capture_income_statement(
     engine: Engine, core: IngestCore, code: str, clock: Callable[[], dt.datetime]
 ) -> Captured:
-    """One authorised security, exactly as #657 wrote it: one request, one attempt."""
+    """One authorised security, exactly as #657 wrote it: one request, one attempt.
+
+    This is the entry an authorisation that names one ``code`` has always had. An
+    authorisation that names a batch of ``codes`` is captured by
+    :func:`capture_income_statements`, which carries the closing protection window; asking for
+    it here sends nothing.
+    """
     grant = scope()
+    if grant.batch:
+        raise IncomeStatementError(
+            "income_statement_batch_shape_single_entry", codes=len(grant.codes)
+        )
     if not CODE.fullmatch(code):
         raise IncomeStatementError("income_statement_code_invalid")
     return _capture(
@@ -601,7 +659,9 @@ def capture_income_statements(
         try:
             with engine.connect() as conn:
                 _refuse_protected_window(conn, clock())
-            captured = _capture(engine, core, grant, code, clock, spent=_spent_for(grant, code))
+            captured = _capture(
+                engine, core, grant, code, clock, spent=_spent_for(grant, code), protected=True
+            )
         except IncomeStatementError as exc:
             if exc.reason in _FATAL:
                 raise BatchStoppedError(exc.reason, tuple(outcomes), **exc.shown) from None

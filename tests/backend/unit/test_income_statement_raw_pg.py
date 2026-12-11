@@ -162,12 +162,17 @@ def world(pg_engine, monkeypatch, tmp_path, capsys) -> Iterator[SimpleNamespace]
 
     w.scope, w.raw = scope, raw
 
-    def wire(path_, secret, query, *, decimal, at_wire, on_response, on_raw_response) -> tuple[int, object]:
+    def wire(
+        path_, secret, query, *, decimal, at_wire, on_response, on_raw_response,
+        before_connect=None,
+    ) -> tuple[int, object]:
         mode, packet = w.reply(len(w.calls) + 1)
         if mode == "unreachable":
             return 0, None  # the real transport's own outcome when nothing could be sent
         if mode == "broken":
             raise RuntimeError("synthetic transport failure before the wire")
+        if before_connect is not None:
+            before_connect()  # the real transport's own last look before it connects
         if w.before_wire:
             w.before_wire()
         at_wire()
@@ -819,3 +824,121 @@ def test_the_owned_snapshot_reads_financials_at_the_fixed_report_cutoff(
         )
     assert issues == () and recovered is not None
     assert seen[-1][3] == fixed
+
+
+def test_a_batch_never_calls_the_exit_when_the_window_opens_before_the_wire(
+    world: SimpleNamespace, monkeypatch
+) -> None:
+    """A crossing after the per-security check sends nothing: no request and no charge."""
+    w = world
+    user, licence = w.owner()
+
+    def before() -> dt.datetime:
+        return dt.datetime.combine(DAY, dt.time(17, 9, 59), BEIJING)
+
+    def inside() -> dt.datetime:
+        return dt.datetime.combine(DAY, dt.time(17, 10), BEIJING)
+
+    def batch() -> None:
+        w.scope(user, licence, code=..., codes=[STOCK], max_calls=1)
+
+    # The clock crosses on the way to the wire, after every check this run made.
+    w.now = before()
+    batch()
+    w.before_wire = lambda: setattr(w, "now", inside())
+    rc, lines = w.run_all("capture", "--codes", STOCK)
+    assert rc == 1 and len(lines) == 1, lines
+    assert lines[0].startswith("refused=income_statement_protected_window")
+    assert w.calls == [] and w.seen == [] and w.ledger() == (0, 0, 0, 0, 0)
+    w.before_wire = None
+    # The clock crosses while the reservation rows are being written: they roll back with it.
+    spent = income._attempts_for
+    looks: list[int] = []
+
+    def crossing(*args: object) -> int:
+        used = spent(*args)
+        looks.append(1)
+        if len(looks) == 2:  # the second read is the one inside the wire gate
+            w.now = inside()
+        return used
+
+    w.now = before()
+    batch()
+    monkeypatch.setattr(income, "_attempts_for", crossing)
+    rc, lines = w.run_all("capture", "--codes", STOCK)
+    assert rc == 1 and len(lines) == 1, lines
+    assert lines[0].startswith("refused=income_statement_protected_window")
+    assert w.calls == [] and w.seen == [] and w.ledger() == (0, 0, 0, 0, 0)
+    monkeypatch.setattr(income, "_attempts_for", spent)
+    # The clock crosses after this run's own last look: the exit's wire deadline refuses, and the
+    # reservation it had already committed is dropped.
+    count = income._attempts
+    look = income._refuse_protected_window
+    reads: list[int] = []
+    crossed: list[int] = []
+
+    def counting(*args: object) -> int:
+        reads.append(1)
+        return count(*args)
+
+    def looking(conn: object, now: dt.datetime) -> None:
+        look(conn, now)
+        if len(reads) == 2 and not crossed:  # the look that follows the wire gate's own rows
+            crossed.append(1)
+            w.now = inside()
+
+    w.now = before()
+    batch()
+    monkeypatch.setattr(income, "_attempts", counting)
+    monkeypatch.setattr(income, "_refuse_protected_window", looking)
+    rc, lines = w.run_all("capture", "--codes", STOCK)
+    assert rc == 1 and len(lines) == 1, lines
+    assert lines[0].startswith("refused=income_statement_protected_window")
+    assert w.calls == [] and w.seen == []
+    assert w.ledger() == (1, 0, 0, 0, 0)  # the attempt row is dropped, and nothing is charged
+    with w.engine.connect() as conn:
+        assert conn.execute(select(ingest_request_log.c.status)).scalars().all() == ["dropped"]
+    monkeypatch.setattr(income, "_attempts", count)
+    monkeypatch.setattr(income, "_refuse_protected_window", look)
+    # Nothing above spent the authorisation or the lease: the same batch sends once.
+    w.now = before()
+    batch()
+    rc, lines = w.run_all("capture", "--codes", STOCK)
+    assert rc == 0 and len(lines) == 1, lines
+    assert _fields(lines[0])["code"] == STOCK and len(w.calls) == 1
+    # The dropped attempt of the crossing stays in the log beside this one: nothing was rewritten.
+    assert w.ledger() == (2, 1, 1, 2, 1)
+    with w.engine.connect() as conn:
+        assert sorted(conn.execute(select(ingest_request_log.c.status)).scalars().all()) == [
+            "done", "dropped",
+        ]
+
+
+def test_a_batch_authorisation_never_calls_the_exit_through_the_single_entry(
+    world: SimpleNamespace,
+) -> None:
+    """The installed shape decides the rule: ``codes`` never rides the single-security entry."""
+    w = world
+    user, licence = w.owner()
+    inside = dt.datetime.combine(DAY, dt.time(17, 20), BEIJING)
+    # A batch authorisation naming this one security, inside the closing window.
+    w.now = inside
+    w.scope(user, licence, code=..., codes=[STOCK], max_calls=1)
+    rc, out, line = w.run("capture", "--code", STOCK)
+    assert (rc, out["refused"]) == (1, "income_statement_batch_shape_single_entry"), line
+    assert w.calls == [] and w.seen == [] and w.ledger() == (0, 0, 0, 0, 0)
+    # The same security at the same instant under the shape this entry has always had.
+    w.now = inside
+    w.scope(user, licence)
+    rc, out, line = w.run("capture", "--code", STOCK)
+    assert rc == 0 and out["code"] == STOCK, line
+    assert len(w.calls) == 1 and w.ledger() == (1, 1, 1, 2, 1)
+    # Outside the window as well: the batch shape belongs to the batch entry, never to this one.
+    w.now = dt.datetime.combine(DAY, dt.time(9, 30), BEIJING)
+    w.scope(user, licence, code=..., codes=[STOCK], max_calls=1)
+    rc, out, line = w.run("capture", "--code", STOCK)
+    assert (rc, out["refused"]) == (1, "income_statement_batch_shape_single_entry"), line
+    assert len(w.calls) == 1
+    rc, lines = w.run_all("capture", "--codes", STOCK)
+    assert rc == 0 and len(lines) == 1 and _fields(lines[0])["code"] == STOCK, lines
+    assert len(w.calls) == 2
