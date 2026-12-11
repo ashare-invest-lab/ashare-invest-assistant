@@ -158,7 +158,7 @@ def test_extracts_sanitized_counts_and_stores_raw_only_privately(
     probe: Probe,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert probe.run() == 0
+    assert cli.main(["--samples", str(probe.manifest)]) == 0
     output = capsys.readouterr().out
     assert all(
         text not in output
@@ -214,7 +214,7 @@ def test_extracts_sanitized_counts_and_stores_raw_only_privately(
     assert len(probe.requests) == 3
 
 
-@pytest.mark.parametrize("cap", [0, 2, 4])
+@pytest.mark.parametrize("cap", [-1, 0, 2, 4])
 def test_extra_calls_refused_before_install_or_egress(
     probe: Probe,
     capsys: pytest.CaptureFixture[str],
@@ -223,6 +223,40 @@ def test_extra_calls_refused_before_install_or_egress(
     assert probe.run(cap) == 1
     assert capsys.readouterr().out.strip() == "refused=call_cap_exceeded"
     assert probe.guards == probe.gateway_calls == 0
+    assert not list(probe.capture.iterdir())
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--max-calls", "fixture-only-value"],
+        ["--max-calls"],
+        ["--unknown=999994.SH"],
+        ["999995.SZ"],
+    ],
+)
+def test_cli_parse_failures_emit_only_fixed_diagnostic(
+    probe: Probe, capsys: pytest.CaptureFixture[str], arguments: list[str]
+) -> None:
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--samples", str(probe.manifest), *arguments])
+    assert exc.value.code == 2
+    assert capsys.readouterr() == ("", "refused=cli_arguments_invalid\n")
+    assert probe.guards == probe.gateway_calls == 0
+    assert not list(probe.capture.iterdir())
+
+
+def test_malformed_manifest_emits_only_fixed_diagnostic(
+    probe: Probe, capsys: pytest.CaptureFixture[str]
+) -> None:
+    probe.manifest.chmod(0o600)
+    probe.manifest.write_text('{"samples":{"dividend":"999994.SH" "fixture-only-value"}}')
+    probe.manifest.chmod(0o400)
+
+    assert cli.main(["--samples", str(probe.manifest)]) == 1
+    assert capsys.readouterr() == ("refused=sample_file_invalid\n", "")
+    assert probe.guards == probe.gateway_calls == 0
+    assert not list(probe.capture.iterdir())
 
 
 @pytest.mark.parametrize(

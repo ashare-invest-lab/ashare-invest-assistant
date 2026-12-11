@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
+from typing import NoReturn
 from uuid import UUID
 
 from sqlalchemy import Engine
@@ -54,6 +55,12 @@ DATE = re.compile(r"(?:[0-9]{8}|[0-9]{4}-[0-9]{2}-[0-9]{2})")
 
 class CaptureRefusedError(ValueError):
     """Fixed diagnostic token safe for stdout."""
+
+
+class _ArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        # argparse diagnostics can include raw values and unrecognized arguments.
+        self.exit(2, "refused=cli_arguments_invalid\n")
 
 
 @dataclass(frozen=True)
@@ -302,9 +309,9 @@ def _now() -> dt.datetime:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser = _ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--samples", type=Path, required=True)
-    parser.add_argument("--max-calls", type=int, required=True)
+    parser.add_argument("--max-calls", type=int, default=MAX_CALLS)
     args = parser.parse_args(argv)
     try:
         scope = _scope(args.samples, args.max_calls)

@@ -4,7 +4,7 @@
 
 - `dividend` 请求近年分红，应有历史分红。
 - `zero_dividend` 请求近年分红，核验上游如何表示零分红。
-- `history` 请求前复权日线，区间固定为 2019-01-01 至 2026-12-10。选择已有同许可不复权日线的除权标的。
+- `history` 请求后复权日线（`/d/b/`），区间固定为 2019-01-01 至 2026-12-10。选择已有同许可不复权日线（`/d/n/`）的除权标的，用于对账。
 
 执行前在只读回执挂载 `/run/aia/receipts` 安装模式 `0400`、由 ingest 用户可读的普通 JSON 文件。目录须允许 ingest 读取且不能组写或全局写，路径不得带符号链接。JSON 仅包含以下键。
 
@@ -20,8 +20,10 @@
 
 ```sh
 python -m app.cli.adjustment_evidence \
-  --samples /run/aia/receipts/s2-mairui-evidence-1210.json --max-calls 3
+  --samples /run/aia/receipts/s2-mairui-evidence-1210.json
 ```
+
+`--max-calls` 默认 3，只接受 1 至 3。回执中的采证项数须在该上限内。
 
 占用 P2 配额并遵守共享限流、全局暂停、文件 STOP/HALT、日线库内保护和例行优先让行。每个请求只交给统一出口一次，连接失败、失败响应及出口在领取后的拒发均不再重试。首次交给出口前独占写入 `attempted`。后续进程看到该标记就拒绝，进程退出或回包无法保存也保留标记。已请求或状态不明时交授权方复核。
 
