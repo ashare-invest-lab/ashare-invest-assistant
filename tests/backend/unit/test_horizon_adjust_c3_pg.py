@@ -3,6 +3,7 @@
 # ruff: noqa: F811 - imported pytest fixtures
 from copy import deepcopy
 from datetime import UTC, date, datetime
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID, uuid4
@@ -388,3 +389,138 @@ def test_offline_replay_still_uses_its_own_factors(world: Engine) -> None:
         gaps, values = _report(conn)
         assert values["f.close_qfq"] is not None
         assert not any(reason.startswith("adjust_") for reason in gaps.values())
+
+
+def _offline(conn: Connection, *, with_today: bool = True) -> UUID:
+    """A legacy (offline) report snapshot of the owner that carries CODE with its own factors."""
+    body = deepcopy(_prepare(conn).items)
+    body["schema_version"] = VERSION
+    (instrument,) = body["instruments"]
+    instrument["factors"] = [
+        {"date": day, "value": "1", "available_at": stamp(date.fromisoformat(day)).isoformat()}
+        for day in body["sessions"]
+    ]
+    if not with_today:
+        instrument["bars"] = [
+            bar for bar in instrument["bars"] if bar["trade_date"] != D2.isoformat()
+        ]
+    ident = uuid4()
+    conn.execute(insert(data_snapshots).values(
+        id=ident, user_id=OWNER, purpose="report", items=body, hash=manifest_hash(body),
+        created_at=datetime.now(UTC),
+    ))
+    return ident
+
+
+def _leave_and_watch_another(conn: Connection) -> None:
+    """The owner drops CODE and starts watching another code that has a final bar today."""
+    conn.execute(update(watchlist_items).where(
+        watchlist_items.c.user_id == OWNER, watchlist_items.c.security_code == CODE,
+    ).values(removed_at=datetime.now(UTC)))
+    _watched(conn, EMPTY)
+    # Fictional fixture row in the disposable database only.
+    conn.execute(insert(daily_bars).values(
+        code=EMPTY, trade_date=D2, open=20, high=20, low=20, close=20,
+        source="mairui", source_licence_id=LICENCE, is_suspended=False, fetched_at=stamp(D2, 15),
+    ))
+
+
+def _newer_row_without_code(conn: Connection) -> owned.DailySource:
+    newer = _build(conn)
+    assert [item["security_code"] for item in newer.items["instruments"]] == [EMPTY]
+    assert not any(entry["security_code"] == CODE for entry in newer.items["omitted"])
+    return newer
+
+
+def test_unrelated_owned_row_does_not_hide_the_offline_report_source(world: Engine) -> None:
+    """A same-day owned row without this code must not replace the code's own offline source."""
+    with world.begin() as conn:
+        offline = _offline(conn)
+        _leave_and_watch_another(conn)
+        _newer_row_without_code(conn)
+        data = dimensions.load_inputs(conn, OWNER, CODE, D2, datetime.now(UTC))
+        assert [source["id"] for source in data["sources"]] == [str(offline)]
+        assert data["adjust_gap"] is None
+        gaps, values = _report(conn)
+        assert Decimal(values["f.close_qfq"]) == Decimal(20)
+        assert not any(reason.startswith("adjust_") for reason in gaps.values())
+
+
+def test_older_owned_row_with_the_code_still_prices_and_classifies(world: Engine) -> None:
+    """Two owned rows: the newer one without the code neither blanks the older one nor
+    classifies it."""
+    with world.begin() as conn:
+        first = _batch(conn, "reference_bar_required")
+        older = _build(conn)
+        assert (older.known_events is not None
+                and older.known_events["batch_receipt_id"] == str(first))
+        _leave_and_watch_another(conn)
+        _batch(conn, "event_head_conflict", finished=26)
+        newer = _build(conn)
+        assert [item["security_code"] for item in newer.items["instruments"]] == [EMPTY]
+        assert newer.known_events is not None
+        assert newer.known_events["batch_receipt_id"] != older.known_events["batch_receipt_id"]
+        data = dimensions.load_inputs(conn, OWNER, CODE, D2, datetime.now(UTC))
+        assert [source["id"] for source in data["sources"]] == [str(older.id)]
+        assert data["adjust_gap"] == "adjust_no_bars"  # the displayed row's own captured receipt
+        assert _reason(conn) == "adjust_no_bars"
+
+
+def test_offline_row_of_a_code_outside_the_owned_row_is_held(world: Engine) -> None:
+    """The displayed offline row does not count as "in the owned snapshot" for rank 1b."""
+    with world.begin() as conn:
+        _offline(conn, with_today=False)
+        _leave_and_watch_another(conn)
+        _newer_row_without_code(conn)
+        assert _reason(conn) == "adjust_held"
+
+
+@pytest.mark.parametrize("issue, expected", [
+    ("security_board_missing", "adjust_board_missing"),
+    ("daily_bars_missing", "adjust_no_bars"),
+])
+def test_owned_omission_outranks_an_older_offline_row(
+    issue: str, expected: str, world: Engine,
+) -> None:
+    """An explicit `omitted` record keeps its rank although the prices come from an offline row."""
+    with world.begin() as conn:
+        offline = _offline(conn, with_today=False)
+        if issue == "security_board_missing":
+            conn.execute(update(securities).where(securities.c.code == CODE).values(board=None))
+        else:
+            conn.execute(daily_bars.delete().where(
+                daily_bars.c.code == CODE, daily_bars.c.trade_date == D2,
+            ))
+        assert {"security_code": CODE, "issue": f"{issue}:{CODE}"} in _build(conn).items["omitted"]
+        data = dimensions.load_inputs(conn, OWNER, CODE, D2, datetime.now(UTC))
+        assert [source["id"] for source in data["sources"]] == [str(offline)]
+        assert data["adjust_gap"] == expected
+        assert _reason(conn) == expected
+
+
+C2_PROOF_REASONS = [
+    "reference_head_conflict",
+    "snapshot_out_of_order",
+    "zero_event_observation_receipt_mismatch",
+    "zero_event_db_receipt_mismatch",
+    "zero_event_ruling_missing",
+    "zero_event_ruling_stale",
+    "zero_event_ruling_mismatch",
+    "unverified_jnfh_dependency",
+    "zero_event_active_head",
+    "mairui_hfq_material_busy",
+]
+
+
+@pytest.mark.parametrize("reason", C2_PROOF_REASONS)
+def test_c2_proof_refusals_are_proof_missing_at_the_report_entry(
+    reason: str, world: Engine,
+) -> None:
+    """Contract §1.2 rank 7: every proof-class refusal C2 can record, per code and for the batch."""
+    with world.begin() as conn:
+        _batch(conn, reason)
+        _build(conn)
+        assert _reason(conn) == "adjust_proof_missing"
+        _batch(conn, reason, batch_level=True)
+        _build(conn)
+        assert _reason(conn) == "adjust_proof_missing"

@@ -29,7 +29,7 @@ it.each([
   ['adjust_reader_refused', '读者拒冻：复权证明未通过核验'],
   ['adjust_proof_missing', '证明缺失：麦蕊权息记录与后复权日线的双证未能互证'],
   ['adjust_held', '按设计保留缺口'],
-  ['adjust_not_run', '功能或调度未做：当日没有跑复权放行'],
+  ['adjust_not_run', '功能或调度未做：当日未完成复权放行'],
 ])('显示 %s 的文案并省略通用后缀', (issue, detail) => {
   const section = renderGaps([{
     key: 'f.close_qfq', reason: 'no_source', message: '六维事实缺口：' + issue,

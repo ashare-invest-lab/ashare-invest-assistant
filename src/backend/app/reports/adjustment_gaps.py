@@ -50,6 +50,19 @@ _BATCH_PROOF = {
     "mairui_rate_or_pause_denied",
     "halt_present",
     "event_head_conflict",
+    # Other proof-class refusals C2 records (contract §1.2 rank 7): a conflicting reference head,
+    # an out-of-order snapshot, a zero-event receipt or ruling that does not match, an unverified
+    # JNFH dependency, a conflicting active zero-event head, and busy evidence material.
+    "reference_head_conflict",
+    "snapshot_out_of_order",
+    "zero_event_observation_receipt_mismatch",
+    "zero_event_db_receipt_mismatch",
+    "zero_event_ruling_missing",
+    "zero_event_ruling_stale",
+    "zero_event_ruling_mismatch",
+    "unverified_jnfh_dependency",
+    "zero_event_active_head",
+    "mairui_hfq_material_busy",
 }
 
 
@@ -157,8 +170,13 @@ def classify(
     context: AdjustmentContext | None,
     raw: Payload | None,
     factors_found: bool,
+    in_snapshot: bool,
 ) -> str:
-    """Called only when the report has no adjusted close. A legacy licence needs a proof."""
+    """Called only when the report has no adjusted close. A legacy licence needs a proof.
+
+    ``raw`` is the instrument on display. ``in_snapshot`` tells whether the selected owned row
+    carries it; when it does not (an older offline row supplies the prices, or no row does), ranks
+    1b and 3 treat the code as outside the selected snapshot."""
     proof = raw.get("report_adjustment") if raw is not None else None
     original = _original_factor(conn, owner, code, day, proof)
     cutoff = report_bar_cutoff(day, now)
@@ -193,7 +211,7 @@ def classify(
     ) if snapshot is not None else None
     if omitted == "owned_snapshot_licence_unbound" or (not legacy and licence is None):
         return UNBOUND
-    outside_snapshot = raw is None and omitted is None
+    outside_snapshot = not in_snapshot and omitted is None
     if code.endswith(".BJ") or (outside_snapshot and code not in daily_universe(conn, owner, day)):
         return HELD
     if omitted == "security_board_missing":

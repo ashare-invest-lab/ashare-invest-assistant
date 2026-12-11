@@ -167,8 +167,10 @@ def load_inputs(
     sources = []
     suspended_today = False
     raw, factors, scalars, sessions = None, [], [], []
-    selected, context = None, None
-    invalid_context = False
+    # Kept apart from the price source: the same-day owned row whose context classifies a
+    # missing adjustment. A row that does not carry this code never ends the search for the
+    # code's own source.
+    selected, context, invalid_context = None, None, False
     accepted = (VERSION, OWNED_VERSION)
     for row in conn.execute(
         select(data_snapshots)
@@ -189,8 +191,10 @@ def load_inputs(
         if digest(body) != row.hash:
             raise ValueError("owned_source_hash_conflict")
         raw = next((i for i in body["instruments"] if i["security_code"] == code), None)
-        if schema == OWNED_VERSION:
-            selected = row._mapping
+        if schema == OWNED_VERSION and (raw is not None or selected is None):
+            # The row on display classifies the gap; without one, the newest owned row of
+            # the day does.
+            selected, context, invalid_context = row._mapping, None, False
             try:
                 context = adjustment_context(selected, owner, day)
             except (KeyError, TypeError, ValueError):
@@ -214,7 +218,6 @@ def load_inputs(
                     allowed_ids=context.eligible_ids if context else None,
                     eval_cutoff=context.cutoff if context else None,
                 )
-        if raw is not None or selected is not None:
             sources.append({"kind": schema, "id": str(row.id), "hash": row.hash})
             break
     instrument = raw
@@ -268,10 +271,17 @@ def load_inputs(
         frame["visible_dates"] and frame["visible_dates"][-1] == str(day)
         and frame["features"].get("f.close_qfq") is not None
     ):
-        adjust_gap = adjustment_gaps.NOT_RUN if invalid_context else adjustment_gaps.classify(
-            conn, owner, code, day, now, snapshot=selected, context=context, raw=instrument,
-            factors_found=bool(factors),
-        )
+        if invalid_context:
+            adjust_gap = adjustment_gaps.NOT_RUN
+        else:
+            from_selected = (
+                instrument is not None and selected is not None
+                and sources[0]["id"] == str(selected["id"])
+            )
+            adjust_gap = adjustment_gaps.classify(
+                conn, owner, code, day, now, snapshot=selected, context=context, raw=instrument,
+                factors_found=bool(factors), in_snapshot=from_selected,
+            )
     return {
         "cutoff": cutoff,
         "owner": owner,

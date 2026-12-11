@@ -37,7 +37,7 @@ const GAP_ISSUE = {
   adjust_reader_refused: '读者拒冻：复权证明未通过核验',
   adjust_proof_missing: '证明缺失：麦蕊权息记录与后复权日线的双证未能互证',
   adjust_held: '按设计保留缺口',
-  adjust_not_run: '功能或调度未做：当日没有跑复权放行',
+  adjust_not_run: '功能或调度未做：当日未完成复权放行',
   source_unavailable: '未取得可用数据',
   missing_input_or_warmup: '缺少输入数据或历史数据不足',
   unit_identity_or_frozen_producer_unverified: '单位、数据对应关系或计算规则尚未核实',
