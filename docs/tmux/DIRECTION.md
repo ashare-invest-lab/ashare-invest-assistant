@@ -1152,3 +1152,10 @@ Kimi 实测：每片最多省约 7 秒，还要扣掉恢复缓存的时间；却
 
 ## 2026-12-10 20:30 MST｜改 20:28 节第二条（用户定）
 ai.3 不换 mcode，改为 Antigravity 的 Gemini 4 Carbon high：`agy --dangerously-skip-permissions --model gemini-4-carbon-high`。其余照 20:28 节：等 ai.3 交完 #933 覆盖率差异定位，写 handoff/ai3-1210.md，退出 opencode，在 ai.3 用上面命令重启，启动后先按 Esc 关掉开场提示再发 ROLES 新会话第一句，核它回执就位。mcode 下席。
+
+## 2026-12-10 20:32 MST｜组长重排分工（用户定）
+新组长（Opus 5.5）在补写 BOARD、核 main 绿并派出积压单之后，按现阵容各模型实际能力重新设计六席职责：ai.0/ai.4 Codex、ai.1 Claude-GLM、ai.2 Kimi K3.1 Pro、ai.3 Gemini 4 Carbon、ai.5 自己。
+- 交付：提交 docs/tmux/ROLES-v2-draft.md 到本分支（同 ROLES 表格式：主职、不派、各模型强弱依据），每席一行理由；依据用今天实际交付表现（出错、返工、用时），不用公开跑分。
+- 边界：不改红线、实现人不自验、只 ai.0 动运行树这三条不变；组长本人不写大段实现。
+- 编排者核过后替换 ROLES.md 生效。重排期间主线单不停。
+- 完成后直报一行：「ai.5｜ROLES-V2｜DONE｜草案提交 <sha>」。
