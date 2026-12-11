@@ -1,9 +1,9 @@
 """Recheck the actual Mairui evidence for single-user self-use, without egress."""
 
 import json
-from datetime import UTC, date, datetime
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, time
 from decimal import Decimal
-from itertools import pairwise
 from typing import cast
 from uuid import UUID
 
@@ -26,10 +26,10 @@ from app.features.horizon_zero_events import (
 )
 from app.ingest.adjusted_jnfh_package import (
     JNFH,
-    RECONCILE_TOLERANCE_YUAN,
     decode_verified_receipt,
     encode_json,
     jnfh_params_hash,
+    reconcile_price_edges,
     sha256_hex,
 )
 from app.ingest.daily_bars import parse_history
@@ -72,24 +72,29 @@ def _not_implemented_in_window(row: dict[str, object], start: date, end: date) -
 def _jnfh(
     conn: Connection, licence: UUID, code: str, proof: ZeroProof, seen: datetime
 ) -> tuple[datetime, bool]:
+    earliest = datetime.combine(proof.anchor, time(3, 30), BEIJING)
     row = (
         conn.execute(
             select(
+                r.id,
                 r.fetched_at,
                 r.body_hash,
                 sql_cast(r.body, Text).label("body_text"),
-            ).where(
-                r.id == identifier(proof.evidence["jnfh_raw_payload_id"]),
+            )
+            .where(
                 r.endpoint == JNFH,
                 r.params_hash == jnfh_params_hash(licence, code),
                 r.status == "200:processed",
+                r.fetched_at >= earliest,
                 r.fetched_at <= seen,
             )
+            .order_by(r.fetched_at.desc(), r.id.desc())
+            .limit(1)
         )
         .mappings()
-        .one_or_none()
+        .first()
     )
-    if row is None:
+    if row is None or row.id != identifier(proof.evidence["jnfh_raw_payload_id"]):
         raise ValueError("zero_event_observation_receipt_mismatch")
     decoded = decode_verified_receipt(
         body_text=row.body_text, body_hash=row.body_hash, code=code, licence_id=licence
@@ -98,9 +103,12 @@ def _jnfh(
         raise ValueError("zero_event_observation_receipt_mismatch")
     body = json.loads(row.body_text, parse_float=Decimal)
     need(
-        not any(proof.start <= event.ex_date <= proof.anchor for event in decoded[1])
-        and not any(_not_implemented_in_window(item, proof.start, proof.anchor) for item in body),
+        not any(proof.start <= event.ex_date <= proof.anchor for event in decoded[1]),
         "zero_event_active_head",
+    )
+    need(
+        not any(_not_implemented_in_window(item, proof.start, proof.anchor) for item in body),
+        "mairui_jnfh_unimplemented_in_window",
     )
     return cast(datetime, row.fetched_at), not decoded[1]
 
@@ -280,45 +288,32 @@ def _match_hfq(
     return matches[0]
 
 
-def _check_ratios(prices: list[tuple[Decimal, Decimal, Decimal | None]]) -> None:
-    limit = RECONCILE_TOLERANCE_YUAN
-    for (raw_prior, hfq_prior, _), (raw, hfq, pre_close) in pairwise(prices):
-        step = (hfq / raw) / (hfq_prior / raw_prior)
-        need(
-            abs(raw_prior / step - raw_prior) <= limit
-            and (pre_close is None or abs(pre_close - raw_prior) <= limit),
-            "mairui_reconcile_mismatch",
-        )
-    raw_first, hfq_first, _ = prices[0]
-    raw_last, hfq_last, _ = prices[-1]
-    total = (hfq_last / raw_last) / (hfq_first / raw_first)
-    need(
-        abs(raw_first * total - raw_first) <= limit and abs(raw_last / total - raw_last) <= limit,
-        "mairui_reconcile_mismatch",
-    )
+@dataclass(frozen=True)
+class VendorBarEvidence:
+    pairs: dict[tuple[date, str], RowMapping]
+    prices: dict[date, tuple[Decimal, Decimal, Decimal | None]]
+    digest: str
 
 
-def check_vendor_evidence(
+def vendor_bar_evidence(
     conn: Connection,
     owner: UUID,
     licence: UUID,
     code: str,
     proof: ZeroProof,
-    reference: RowMapping,
+    days: tuple[date, ...],
     seen: datetime,
-) -> None:
-    jnfh_at, empty_package = _jnfh(conn, licence, code, proof, seen)
-    days = _check_days(conn, code, proof, empty_package)
+) -> VendorBarEvidence:
     receipts = _db_receipts(conn, owner, licence, code, proof, seen)
     pairs = _locked_pairs(conn, licence, code, days, seen)
-    prices = []
+    prices = {}
     evidence_pairs = []
     used = set()
     for trade_day in days:
         dn, hfq = pairs[trade_day, "none"], pairs[trade_day, "hfq"]
         raw_id, receipt = _match_hfq(hfq, trade_day, receipts)
         used.add(raw_id)
-        prices.append((dn.close, hfq.close, dn.pre_close))
+        prices[trade_day] = (dn.close, hfq.close, dn.pre_close)
         evidence_pairs.append(
             [
                 trade_day.isoformat(),
@@ -332,13 +327,6 @@ def check_vendor_evidence(
             ]
         )
     need(used == receipts.keys(), "zero_event_db_receipt_mismatch")
-    _check_ratios(prices)
-    dn, hfq = pairs[proof.anchor, "none"], pairs[proof.anchor, "hfq"]
-    need(
-        Decimal(reference.payload["close"]) == dn.close
-        and stamp(reference.payload.get("fetched_at")) == dn.fetched_at,
-        "zero_event_ruling_mismatch",
-    )
     digest = horizon_hash_v1(
         {
             "schema": "s2.mairui.hfq-span.v1",
@@ -350,8 +338,30 @@ def check_vendor_evidence(
             "pairs": evidence_pairs,
         }
     )
+    return VendorBarEvidence(pairs, prices, digest)
+
+
+def check_vendor_evidence(
+    conn: Connection,
+    owner: UUID,
+    licence: UUID,
+    code: str,
+    proof: ZeroProof,
+    reference: RowMapping,
+    seen: datetime,
+) -> None:
+    jnfh_at, empty_package = _jnfh(conn, licence, code, proof, seen)
+    days = _check_days(conn, code, proof, empty_package)
+    evidence = vendor_bar_evidence(conn, owner, licence, code, proof, days, seen)
+    reconcile_price_edges(days, evidence.prices, ())
+    dn, hfq = evidence.pairs[proof.anchor, "none"], evidence.pairs[proof.anchor, "hfq"]
     need(
-        digest == proof.evidence["hfq_span_sha256"]
+        Decimal(reference.payload["close"]) == dn.close
+        and stamp(reference.payload.get("fetched_at")) == dn.fetched_at,
+        "zero_event_ruling_mismatch",
+    )
+    need(
+        evidence.digest == proof.evidence["hfq_span_sha256"]
         and jnfh_at == stamp(proof.attestation["jnfh_fetched_at"])
         and max(dn.fetched_at, hfq.fetched_at) == stamp(proof.attestation["bars_final_fetched_at"])
         and attestation_digest(proof) == proof.attestation["attestation_sha256"],
