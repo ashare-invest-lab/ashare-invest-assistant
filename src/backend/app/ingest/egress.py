@@ -640,6 +640,11 @@ def _check_operator_pause() -> None:
         raise EgressDenied("shared_pause")
 
 
+def check_operator_pause() -> None:
+    """Recheck the shared operator pause after an egress reservation."""
+    _check_operator_pause()
+
+
 def _history_yield(
     engine: Engine, now: dt.datetime, *,
     benchmark_close_ready: Callable[[Connection, dt.datetime], bool] | None = None,

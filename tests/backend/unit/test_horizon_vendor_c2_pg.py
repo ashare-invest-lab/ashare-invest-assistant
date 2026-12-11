@@ -462,6 +462,13 @@ def _phase(
 ) -> batch.PhaseContext:
     monkeypatch.setattr(batch.adjustment_sources, "check_stop", lambda: None)
     monkeypatch.setattr(batch, "_halted", lambda *_, **__: False)
+    if source is not None:
+        with engine.begin() as conn:
+            conn.execute(insert(pipeline_runs).values(
+                kind="daily_batch", step="daily_bars.fetch", status="ok", run_date=D2,
+                started_at=stamp(D2, 15), finished_at=stamp(D2, 17),
+                stats={"user_id": str(OWNER)},
+            ))
     return batch.PhaseContext(
         engine,
         OWNER,
@@ -480,7 +487,7 @@ def _phase(
     )
 
 
-def _source_factory(run: Any, *, expected: Priority = Priority.P2) -> Any:
+def _source_factory(run: Any, *, expected: Priority = Priority.P1) -> Any:
     def build(*args: Any, priority: Priority) -> Any:
         assert priority == expected
         _, _, _, _, now, authorize, begin, receive, deadline = args
@@ -641,7 +648,7 @@ def test_cap_four_reports_fifth_and_preserves_holding_priority(
         cap=4,
         clock=lambda: batch._at(D2, 16, 0),
         pause=lambda _: None,
-        source_factory=_source_factory(send),
+        source_factory=_source_factory(send, expected=Priority.P2),
     )
     assert calls == [codes[3], *codes[:3]]
     assert (result.status, result.passed, result.universe, result.requests) == ("partial", 4, 5, 4)
@@ -914,7 +921,7 @@ def test_batch_gate_forbids_gateway_before_phase_is_ready(
                 update(trading_calendar).where(trading_calendar.c.date == D2).values(is_open=False)
             )
     prepare = Mock(side_effect=AssertionError("phase cannot dispatch"))
-    tick = stamp(D2, 19) if blocked == "too_early" else NOW
+    tick = batch._at(D2, 17, 20, 59) if blocked == "too_early" else NOW
     result = batch.run_vendor_adjustment_batch(
         world,
         SimpleNamespace(),

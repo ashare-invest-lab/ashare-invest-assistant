@@ -100,6 +100,15 @@ def _at(anchor: date, hour: int, minute: int, second: int = 0) -> datetime:
     )
 
 
+def _close_start(anchor: date) -> datetime:
+    return _at(anchor, 17, 21)
+
+
+class _RoutineClosePendingError(egress.EgressDenied):
+    def __init__(self) -> None:
+        super().__init__("higher_priority_pending")
+
+
 @dataclass(frozen=True)
 class BatchResult:
     id: UUID | None
@@ -188,26 +197,26 @@ class PhaseContext:
     budget: RequestBudget
     stopped: str | None = None
 
-    def _close_wire_ready(self, conn: Connection, now: datetime) -> bool:
-        return (
-            self.phase == "close"
-            and _at(self.anchor, 17, 20) <= now < self.deadline
-            and daily_bars_ready(conn, self.owner, self.anchor)[0]
-            and not routine_close_pending(conn, now)
-        )
-
-    def _authorize(self, code: str, *, wire: bool, priority: Priority = Priority.P2) -> None:
+    def _authorize(self, code: str, *, wire: bool) -> None:
         require(self.enabled(), "adjustment_disabled")
         now = self.clock()
         limit = self.deadline if wire else decision_cutoff(self.anchor)
         require(now < limit, "derivation_outside_cutoff")
+        if wire and self.phase == "close":
+            require(now >= _close_start(self.anchor), "derivation_outside_cutoff")
         adjustment_sources.check_stop()
         with self.engine.connect() as conn:
-            if _halted(conn, is_routine=True) or _halted(conn, is_routine=False):
+            close_pending = self.phase == "close" and routine_close_pending(conn, now)
+            if (
+                _halted(conn, is_routine=True, uncertain_blocks=not close_pending)
+                or _halted(conn, is_routine=False)
+            ):
                 raise egress.EgressDenied("halt_present")
             if wire:
                 adjustment_sources.require_wire_licence(conn, self.owner, self.licence, now)
-                if priority == Priority.P1 and not self._close_wire_ready(conn, now):
+                if close_pending:
+                    raise _RoutineClosePendingError()
+                if self.phase == "close" and not daily_bars_ready(conn, self.owner, self.anchor)[0]:
                     raise egress.EgressDenied("higher_priority_pending")
             else:
                 require(
@@ -221,11 +230,10 @@ class PhaseContext:
             raise VendorRefusedError(self.stopped)
         self.budget.check()
 
-        with self.engine.connect() as conn:
-            priority = Priority.P1 if self._close_wire_ready(conn, self.clock()) else Priority.P2
+        priority = Priority.P1 if self.phase == "close" else Priority.P2
 
         def authorize() -> None:
-            self._authorize(code, wire=True, priority=priority)
+            self._authorize(code, wire=True)
 
         attempt = RequestAttempt(self.budget, self.clock, self.pause, authorize)
         source = self.source_factory(
@@ -252,7 +260,9 @@ class PhaseContext:
                 )
             except egress.EgressDenied as exc:
                 if (
-                    exc.code == "single_egress_not_held"
+                    (exc.code == "single_egress_not_held" or isinstance(
+                        exc, _RoutineClosePendingError,
+                    ))
                     and not attempt.claimed
                     and tries < 3
                     and self.clock() + _MIN_REQUEST_GAP < self.deadline
@@ -459,7 +469,7 @@ def run_vendor_adjustment_batch(
     started = clock()
     if started.utcoffset() is None:
         raise ValueError("timezone_required")
-    earliest = _at(anchor, 15, 35) if phase == "prefetch" else _at(anchor, 17, 20)
+    earliest = _at(anchor, 15, 35) if phase == "prefetch" else _close_start(anchor)
     deadline = _at(anchor, 17, 0) if phase == "prefetch" else _at(anchor, 17, 28, 30)
     limit = deadline if phase == "prefetch" else decision_cutoff(anchor)
     with engine.connect() as conn:
