@@ -8,12 +8,13 @@ nothing here fetches. The vendor shape follows the published field lists of #api
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import socket
 import uuid
 from decimal import Decimal
 from functools import partial
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from io import StringIO
 from types import SimpleNamespace
 from typing import Any
@@ -29,7 +30,7 @@ from app.auth.sessions import SESSION_COOKIE, Session
 from app.common.errors import install_exception_handlers
 from app.db.migration_check import MigrationLineageError, require_safe_downgrade, script_directory
 from app.db.tables.licences import user_data_licences
-from app.db.tables.market import sector_fund_flows, trading_calendar
+from app.db.tables.market import raw_payloads, sector_fund_flows, trading_calendar
 from app.db.tables.users import users
 from app.config import Settings
 from app.ingest import daily_lists, egress, sector_close
@@ -39,7 +40,8 @@ from app.marketdata import sector_fund_flows as flows
 from app.schemas.enums import SectorKind
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import insert, select, text
+from redis import RedisError
+from sqlalchemy import RowMapping, insert, select, text
 
 from tests.backend.unit.test_minute_bars_today_pg import (
     _migration_config,
@@ -201,6 +203,7 @@ def by_code(body: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 @pytest.fixture
 def collector(world, monkeypatch, tmp_path):
+    world.clock.now = at("2026-12-03T17:50:00")
     settings = Settings(_env_file=None, app_env="test", redis_url=None)
     core = IngestCore(settings.business.ingest.licences, engine=world.engine)
     with world.engine.begin() as conn:
@@ -230,11 +233,107 @@ def collector(world, monkeypatch, tmp_path):
     return case
 
 
-def test_collect_both_after_close_with_real_shared_egress_and_owner_get(world, collector):
-    world.clock.now = at("2026-12-03T15:39:59")
+def _sector_requests(world: SimpleNamespace) -> Sequence[RowMapping]:
+    calls = sector_close.calls
+    with world.engine.connect() as conn:
+        return conn.execute(
+            select(calls).where(calls.c.requester == sector_close.REQUESTER)
+        ).mappings().all()
+
+
+@pytest.mark.parametrize("clock", ["15:39:59", "15:40:05", "17:15:00", "17:44:59"])
+def test_collection_before_protected_end_is_inactive(world, collector, monkeypatch, clock):
+    world.clock.now = at(f"2026-12-03T{clock}")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("early collection reached authorization or the shared lease")
+
+    monkeypatch.setattr(sector_close, "_grant", unexpected)
+    monkeypatch.setattr(egress, "single_egress", unexpected)
     assert collector.tick() == "inactive"
-    world.clock.now = at("2026-12-03T15:41:00")
-    collector.before_reply = lambda: setattr(world.clock, "now", at("2026-12-03T15:45:00"))
+    assert collector.calls == []
+    assert _sector_requests(world) == []
+
+
+def test_collection_rechecks_window_before_reserving(world, collector, monkeypatch):
+    world.clock.now = at("2026-12-03T17:45:00")
+
+    def grant_after_clock_change(_):
+        world.clock.now = at("2026-12-03T17:44:59")
+        return collector.grant
+
+    monkeypatch.setattr(sector_close, "_grant", grant_after_clock_change)
+    with pytest.raises(daily_lists.DailyHaltError, match="sector_scope_changed"):
+        collector.tick()
+    assert collector.calls == []
+    assert _sector_requests(world) == []
+
+
+@pytest.mark.parametrize(
+    ("failure", "reason"),
+    [
+        (egress.EgressDenied("shared_pause"), "shared_pause"),
+        (RedisError("synthetic pause store unavailable"), "shared_limiter_unavailable"),
+    ],
+    ids=["paused", "redis-error"],
+)
+def test_collection_pause_guard_refuses_before_reserving(
+    world, collector, monkeypatch, failure, reason,
+):
+    def fail_pause():
+        raise failure
+
+    monkeypatch.setattr(egress, "check_operator_pause", fail_pause)
+    with pytest.raises(egress.EgressDenied, match=reason):
+        collector.tick()
+    assert collector.calls == []
+    assert _sector_requests(world) == []
+
+
+def test_collection_pause_after_reserve_drops_claim_and_can_recollect_same_second(
+    world, collector, monkeypatch,
+):
+    now = world.clock.now
+    queued_ids = []
+
+    def pause_after_commit():
+        queued = [row for row in _sector_requests(world) if row["status"] == "queued"]
+        if queued:
+            (claim,) = queued
+            queued_ids.append(claim["id"])
+            raise egress.EgressDenied("shared_pause")
+
+    with monkeypatch.context() as paused:
+        # The real final_check reads the pause again after before_send commits its claim.
+        paused.setattr(egress, "_check_operator_pause", pause_after_commit)
+        with pytest.raises(egress.EgressDenied, match="shared_pause"):
+            collector.tick()
+    assert collector.calls == []
+    (dropped,) = _sector_requests(world)
+    assert queued_ids == [dropped["id"]]
+    assert (dropped["status"], dropped["mairui_code"], dropped["http_status"]) == (
+        "dropped", "shared_pause", None,
+    )
+    assert dropped["requested_at"] == dropped["finished_at"] == now
+    with world.engine.connect() as conn:
+        assert conn.execute(select(raw_payloads.c.id)).first() is None
+
+    assert [collector.tick(), collector.tick(), collector.tick()] == ["recorded", "recorded", "no_work"]
+    assert world.clock.now == now
+    assert collector.calls == ["/hibk/zjhhy/", "/hibk/gnbk/"]
+    done = [row for row in _sector_requests(world) if row["status"] == "done"]
+    assert len(done) == 2
+    retried = next(row for row in done if row["dedup_key"] == dropped["dedup_key"])
+    assert retried["id"] != dropped["id"] and retried["requested_at"] == now
+    assert sorted(row["status"] for row in _sector_requests(world)) == ["done", "done", "dropped"]
+    with world.engine.connect() as conn:
+        receipts = dict(conn.execute(select(raw_payloads.c.id, raw_payloads.c.request_id)).all())
+    assert receipts == {uuid.UUID(row["dedup_key"]): row["id"] for row in done}
+
+
+def test_collect_both_after_close_with_real_shared_egress_and_owner_get(world, collector):
+    world.clock.now = at("2026-12-03T17:45:00")
+    collector.before_reply = lambda: setattr(world.clock, "now", at("2026-12-03T17:45:05"))
     assert [collector.tick(), collector.tick(), collector.tick()] == ["recorded", "recorded", "no_work"]
     assert collector.calls == ["/hibk/zjhhy/", "/hibk/gnbk/"]
     assert by_code(get(world, "industry"))["SYN-C"]["net_inflow"] == "123456789.123456789"
@@ -408,6 +507,27 @@ def test_replay_after_midnight_and_foreign_licence(world, collector, monkeypatch
     assert sector_close.replay_received(world.engine, DAY, later)["industry"] == "recorded"
     assert sector_close.replay_received(world.engine, DAY, later)["industry"] == "done"
     assert collector.calls == ["/hibk/zjhhy/"]
+
+
+def test_replay_projects_legacy_attempt_id_and_historical_receipt(world, collector):
+    attempt = sector_close._key(collector.grant, DAY, INDUSTRY)
+    endpoint = flows.ENDPOINTS[INDUSTRY]
+    received = at("2026-12-03T15:45:00")
+    with world.engine.begin() as conn:
+        conn.execute(sector_close.calls.insert().values(
+            id=attempt, requested_at=at("2026-12-03T15:40:05"),
+            requester=sector_close.REQUESTER, priority="P1", endpoint_key=endpoint,
+            licence_id=LICENCE, status="queued", http_status=200,
+        ))
+        conn.execute(raw_payloads.insert().values(
+            id=attempt, request_id=attempt, endpoint=endpoint, status="200", fetched_at=received,
+            params_hash=hashlib.sha256(str(attempt).encode()).hexdigest(), body=INDUSTRY_RECEIPT,
+            body_hash=hashlib.sha256(INDUSTRY_RECEIPT.encode()).hexdigest(),
+        ))
+    assert sector_close.replay_received(world.engine, DAY, received)["industry"] == "recorded"
+    assert collector.calls == []
+    (finished,) = _sector_requests(world)
+    assert (finished["id"], finished["status"], finished["finished_at"]) == (attempt, "done", received)
 
 
 def codes(body: dict[str, Any]) -> list[str]:
