@@ -8,13 +8,12 @@ import hashlib
 import json
 import uuid
 from collections.abc import Iterator
+from copy import deepcopy
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
 import pytest
-from sqlalchemy import Connection, Engine, text
-
 from app.db.tables.horizon import horizon_input_versions
 from app.db.tables.market import (
     daily_bars,
@@ -29,7 +28,12 @@ from app.db.tables.reviews import data_snapshots
 from app.features.horizon_adjust_identity import MAIRUI, horizon_hash_v1
 from app.features.horizon_adjust_publication import PUBLICATION_POLICY, PUBLICATION_STEP
 from app.marketdata.daily_finality import BEIJING
-from app.marketdata.daily_snapshot import prepare_owned_snapshot, store_owned_snapshot
+from app.marketdata.daily_snapshot import (
+    DailySource,
+    _snapshot_id,
+    prepare_owned_snapshot,
+    store_owned_snapshot,
+)
 from app.marketdata.financial_report_receipts import (
     DatasetKind,
     endpoint_template_for,
@@ -41,11 +45,16 @@ from app.marketdata.owned_valuation_scalars import (
     PB,
     PE,
     ROE,
+    UNITS,
     VerifiedCdrUnit,
     VerifiedSector,
     latest_valuation_scalars,
 )
+from app.replay.baseline import manifest_hash
+from app.reports.adjustment_gaps import NO_BARS
 from app.reports.dimensions import load_inputs, scalar
+from sqlalchemy import Connection, Engine, text
+
 from tests.backend.unit.test_financial_report_versions_protection_pg import _owner
 from tests.backend.unit.test_minute_bars_today_pg import isolated_pg  # noqa: F401
 
@@ -247,6 +256,13 @@ def reason(rows: dict[str, dict[str, Any]], key: str) -> str:
     return rows[key]["basis"]["null_reason"]
 
 
+def archive(world: World, snapshot: DailySource, created_at: dt.datetime) -> None:
+    world.conn.execute(data_snapshots.insert().values(
+        id=snapshot.id, user_id=world.owner, purpose="report", items=snapshot.items,
+        hash=snapshot.hash, known_events=snapshot.known_events, created_at=created_at,
+    ))
+
+
 def test_five_values_and_seven_field_owned_basis(world: World) -> None:
     seed(world)
     rows = world.read()
@@ -363,6 +379,82 @@ def test_opening_hard_gate_and_recovery_only_releases_owned_today_price(world: W
         source_licence_id=other_licence,
     ))
     assert reason(world.read(now=at(clock="19:00"), recovery=True), PE) == "no_valid_bar"
+
+
+@pytest.mark.parametrize("late_bar", [False, True], ids=["missing-bar", "late-bar"])
+def test_first_archive_keeps_price_independent_facts_but_excludes_unavailable_price(
+    world: World, monkeypatch: pytest.MonkeyPatch, late_bar: bool,
+) -> None:
+    seed(world, close=False)
+    if late_bar:
+        world.market(seen=at(clock="18:50"))
+
+    def with_verified_sector(*args: Any, **kwargs: Any) -> Any:
+        return latest_valuation_scalars(*args, **kwargs, verified_sectors={CODE: SECTOR})
+
+    monkeypatch.setattr("app.marketdata.daily_snapshot.latest_valuation_scalars", with_verified_sector)
+    first, issues = prepare_owned_snapshot(world.conn, world.owner, DAY, now=at())
+    assert first is not None
+    issue = f"daily_bars_{'after_asof' if late_bar else 'missing'}:{CODE}"
+    assert issues == (issue,)
+    assert first.items["omitted"] == [{"security_code": CODE, "issue": issue}]
+    assert first.items["instruments"] == []
+    archive(world, first, at())
+    registry = {key: {"unit": unit} for key, unit in UNITS.items()}
+    data = load_inputs(world.conn, world.owner, CODE, DAY, at(), registry)
+    assert data["raw"]["bars"] == []
+    assert data["adjust_gap"] == NO_BARS
+    assert {key: scalar(world.conn, data, key)[0] for key in UNITS} == {
+        PE: None, ROE: "86.67", OCF: "0.8462", DEBT: "0.1250", PB: None,
+    }
+    assert data["sources"][0]["id"] == str(first.id)
+
+    if late_bar:
+        recovery_at = at(clock="19:00")
+        recovery, issues = prepare_owned_snapshot(
+            world.conn, world.owner, DAY, now=recovery_at, post_close_bar_recovery=True,
+        )
+        assert recovery is not None and issues == ()
+        archive(world, recovery, recovery_at)
+        recovered = load_inputs(
+            world.conn, world.owner, CODE, DAY, recovery_at, registry, post_close_bar_recovery=True,
+        )
+        assert scalar(world.conn, recovered, PE)[0] == "1.54"
+        assert scalar(world.conn, recovered, PB)[0] == "1.00"
+        assert scalar(world.conn, recovered, OCF)[0] == "0.8462"
+        first_again = load_inputs(world.conn, world.owner, CODE, DAY, at(), registry)
+        assert scalar(world.conn, first_again, PE)[0] is None
+        assert scalar(world.conn, first_again, OCF)[0] == "0.8462"
+
+
+@pytest.mark.parametrize(
+    "versions", ["synthetic-version", [""], ["synthetic-version"]],
+    ids=["scalar-string", "empty-id", "invalid-id"],
+)
+def test_archive_rejects_malformed_valuation_versions(world: World, versions: Any) -> None:
+    seed(world)
+    valid, issues = prepare_owned_snapshot(world.conn, world.owner, DAY, now=at())
+    assert valid is not None and issues == ()
+    archive(world, valid, at())
+    registry = {PE: {"unit": "times"}}
+    data = load_inputs(world.conn, world.owner, CODE, DAY, at(), registry)
+    assert scalar(world.conn, data, PE)[0] == "1.54"
+
+    items = deepcopy(valid.items)
+    receipt = next(row for row in items["instruments"][0]["scalars"] if row["key"] == PE)
+    receipt["basis"]["versions"] = versions
+    digest = manifest_hash(items)
+    changed = DailySource(
+        _snapshot_id(world.owner, DAY, digest, valid.known_events), digest, items, valid.known_events,
+    )
+    later = at(clock="17:31")
+    archive(world, changed, later)
+
+    data = load_inputs(world.conn, world.owner, CODE, DAY, later, registry)
+    assert data["sources"][0]["id"] == str(changed.id)
+    value, _, available_at, gaps, _ = scalar(world.conn, data, PE)
+    assert value is None and available_at is None
+    assert [gap["message"] for gap in gaps] == ["六维事实缺口：financial_pit_receipt_unavailable"]
 
 
 def test_fallback_recomputes_both_ttm_sides_at_one_period(world: World) -> None:

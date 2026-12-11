@@ -26,7 +26,7 @@ from app.marketdata.daily_finality import BACKFILL_LATEST_START, final_at
 from app.marketdata.daily_finality import FINAL_AFTER as FINAL_AFTER
 from app.marketdata.owned_financial_versions import latest_np_yoy_scalars
 from app.marketdata.owned_readers import ReadScope
-from app.marketdata.owned_valuation_scalars import latest_valuation_scalars
+from app.marketdata.owned_valuation_scalars import PRICE_VALUATION_KEYS, latest_valuation_scalars
 from app.replay.baseline import manifest_hash
 from app.reports.service import covered
 
@@ -394,6 +394,7 @@ def prepare_owned_snapshot(
     final_after = _at(trade_date, FINAL_AFTER)
     instruments: list[dict[str, Any]] = []
     omitted: list[dict[str, str]] = []
+    unpriced_valuations: dict[str, list[dict[str, Any]]] = {}
     included_dates: list[dt.date] = []
     if now is None:
         now = dt.datetime.now(dt.UTC)
@@ -427,19 +428,18 @@ def prepare_owned_snapshot(
             continue
         rows = grouped.get(code, [])
         today = _today_row(rows, trade_date)
-        if today is None:
-            omitted.append({"security_code": code, "issue": f"daily_bars_missing:{code}"})
-            continue
         # T-B141: mairui 行仅当 source_licence_id 等于当前 active 证书才计入；
         # 其它未绑定（NULL / 别的 licence / 无 active 证书）仍标 unbound。
-        if _mairui_unbound(today, active) or any(
-            _mairui_unbound(row, active) and _include_historical(row, as_of) for row in rows
+        if today is not None and (
+            _mairui_unbound(today, active) or any(
+                _mairui_unbound(row, active) and _include_historical(row, as_of) for row in rows
+            )
         ):
             omitted.append(
                 {"security_code": code, "issue": f"owned_snapshot_licence_unbound:{code}"}
             )
             continue
-        fetched = _col(today, "fetched_at")
+        fetched = _col(today, "fetched_at") if today is not None else None
         if (
             isinstance(fetched, dt.datetime)
             and fetched.tzinfo is not None
@@ -447,12 +447,20 @@ def prepare_owned_snapshot(
         ):
             omitted.append({"security_code": code, "issue": f"daily_bars_not_final:{code}"})
             continue
-        if (
+        if today is None or (
             isinstance(fetched, dt.datetime)
             and fetched.tzinfo is not None
             and fetched > bar_cutoff(today)
         ):
-            omitted.append({"security_code": code, "issue": f"daily_bars_after_asof:{code}"})
+            issue = "daily_bars_missing" if today is None else "daily_bars_after_asof"
+            omitted.append({"security_code": code, "issue": f"{issue}:{code}"})
+            # Keep these report facts outside the instrument list used by strategy evaluation.
+            independent = [
+                row for row in valuations.get(code, [])
+                if row["feature_key"] not in PRICE_VALUATION_KEYS
+            ]
+            if independent:
+                unpriced_valuations[code] = independent
             continue
         bars: list[dict[str, Any]] = []
         gaps: list[dict[str, str]] = []
@@ -495,7 +503,7 @@ def prepare_owned_snapshot(
         ]
         freeze(conn, owner, active, licensed, sessions, fin_cutoff, selected=selected)
 
-    items = {
+    items: dict[str, Any] = {
         "schema_version": OWNED_VERSION,
         "trade_date": trade_date.isoformat(),
         "calendar_basis": _CALENDAR_BASIS,
@@ -503,6 +511,8 @@ def prepare_owned_snapshot(
         "instruments": instruments,
         "omitted": omitted,
     }
+    if unpriced_valuations:
+        items["unpriced_valuations"] = unpriced_valuations
     digest = manifest_hash(items)
     context = {
         "schema": "s2.mairui.report.v1", "trade_date": trade_date.isoformat(),

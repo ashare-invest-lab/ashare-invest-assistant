@@ -24,6 +24,7 @@ from app.db.tables.accounts import accounts
 from app.db.tables.market import daily_bars, trading_calendar
 from app.db.tables.reviews import data_snapshots
 from app.db.tables.strategy import feature_catalog
+from app.features.horizon_zero_events import identifier
 from app.features.pipeline import FEATURE_SET_VERSION, instant, prepare
 from app.marketdata.daily_amount_unit import load_amount_unit, proved_amount_unit
 from app.marketdata.owned_valuation_scalars import (
@@ -182,6 +183,7 @@ def load_inputs(
     suspended_today = False
     raw, factors, scalars, sessions = None, [], [], []
     valuation_licence = None
+    unpriced_source, unpriced_scalars = None, []
     # Kept apart from the price source: the same-day owned row whose context classifies a
     # missing adjustment. A row that does not carry this code never ends the search for the
     # code's own source.
@@ -206,6 +208,10 @@ def load_inputs(
         if digest(body) != row.hash:
             raise ValueError("owned_source_hash_conflict")
         raw = next((i for i in body["instruments"] if i["security_code"] == code), None)
+        if schema == OWNED_VERSION and raw is None and unpriced_source is None:
+            unpriced_scalars = body.get("unpriced_valuations", {}).get(code, [])
+            if unpriced_scalars:
+                unpriced_source = row._mapping
         if schema == OWNED_VERSION and (raw is not None or selected is None):
             # The row on display classifies the gap; without one, the newest owned row of
             # the day does.
@@ -241,6 +247,28 @@ def load_inputs(
                 )
             sources.append({"kind": schema, "id": str(row.id), "hash": row.hash})
             break
+    if unpriced_source is not None:
+        # The newer report supplies the valuation facts, even if price lookup found an older row.
+        scalars = [item for item in scalars if item.get("feature_key") not in VALUATION_KEYS]
+        scalars.extend(
+            item for item in unpriced_scalars
+            if item.get("feature_key") in VALUATION_KEYS - PRICE_VALUATION_KEYS
+        )
+        valuation_licence = None
+        try:
+            unpriced_context = adjustment_context(unpriced_source, owner, day)
+        except (KeyError, TypeError, ValueError):
+            unpriced_context = None
+        if (
+            unpriced_context is not None and unpriced_context.licence_id is not None
+            and active_licence_id(conn, owner, now) == unpriced_context.licence_id
+        ):
+            valuation_licence = str(unpriced_context.licence_id)
+        sources.append({
+            "kind": OWNED_VERSION,
+            "id": str(unpriced_source["id"]),
+            "hash": unpriced_source["hash"],
+        })
     instrument = raw
     no_owned_source = raw is None
     if raw is None:
@@ -377,15 +405,19 @@ def _valuation_pit(
     day = data["day"]
     cutoff = data.get("financial_cutoff", data["cutoff"])
     tags = basis.get("pit_basis")
+    versions = basis.get("versions")
     if (
         row.get("date") != str(day)
         or basis.get("calc_version") != CALC_VERSION
         or not isinstance(tags, list) or not tags
         or not all(isinstance(tag, str) and tag for tag in tags)
+        or not isinstance(versions, list) or not versions
         or not data.get("valuation_licence")
     ):
         return False
     try:
+        for version in versions:
+            identifier(version)
         financial = instant(basis["financial_available_from"])
         aggregate = instant(basis["available_from"])
         capital_at = basis.get("capital_available_from")
