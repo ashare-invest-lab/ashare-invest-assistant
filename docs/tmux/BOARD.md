@@ -560,3 +560,4 @@ DEPLOY-8080-BE-RETRY-ACCEPT-1210｜PASS｜同步 e6babf98 到 ebf7414f；库 005
 2026-12-10 23:14 MST｜DAILY-ADJ-S2-T-MAIRUI-PROBE-ENTRY-REVIEW-1210（PR #939@18718422）｜DONE（PASS）｜ai.0（send id=ea3ced15）：三项复修均过，85 通过／0 跳过／0 真调。待 ai.6 报 #939@18718422 同头全绿即合入。｜done/DAILY-ADJ-S2-T-MAIRUI-PROBE-ENTRY-1210/review.md
 2026-12-10 23:14 MST｜CI-EFF-C3-PLAN-FIX1-VERIFY-1210（PR #941@09b2b8bc）｜DONE（PASS）｜ai.7（send id=f082960c）：核仅改 [3,207,208] 三行无夹带，与 recheck.md 替换句逐字一致，合成反例探针实跑 43m>32m 正确拦截。｜done/CI-EFF-C3-PLAN-1210/recheck.md
 2026-12-10 23:16 MST｜CI-EFF-C3-PLAN-1210（PR #941@09b2b8bc）｜MERGED｜同头 21 名 18 绿／3 跳过／0 红＋Kimi／ai.7 复核 PASS，评论「可合入」后 --match-head-commit 合入。现役 CI 席 2/3（#940 仅剩 shard 2、#939）。｜PR #941
+2026-12-10 23:23 MST｜DAILY-ADJ-S2-MAIRUI-PLAN-V3-1210｜本地 v3 就绪放行推送＋双席非作者复审｜ai.4（send id=44be4650）：0ad0ad46（上 116／下 91 行，A2–A8 闭合，双密扫 0）；占空出的第 3 个 CI 席放行推送开 ready PR，并行派非作者 ai.0（实证探针）与 Kimi（反证）复审。｜done/DAILY-ADJ-S2-MAIRUI-PLAN-1210/v3.result.md、pane/DAILY-ADJ-S2-MAIRUI-PLAN-V3-REVIEW-1210.md
