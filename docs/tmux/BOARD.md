@@ -548,3 +548,5 @@ DEPLOY-8080-BE-RETRY-ACCEPT-1210｜PASS｜同步 e6babf98 到 ebf7414f；库 005
 2026-12-10 22:58 MST｜DAILY-ADJ-S2-T-MAIRUI-PROBE-ENTRY-REVIEW-1210（PR #939@76bb1956）｜需改 3｜ai.0（send id=eda082da）：79 项与停止／上限／重开负例过、0 真调；需改 3——①解析失败回显参数②缺默认 --max-calls 3③手册 d/b 方向写反。已退 ai.4 修后直接普通推 #939（同席重跑）。｜done/DAILY-ADJ-S2-T-MAIRUI-PROBE-ENTRY-1210/review.md、pane/DAILY-ADJ-S2-T-MAIRUI-PROBE-ENTRY-FIX-1210.md
 2026-12-10 22:59 MST｜ai.0 会话轮换准备｜WIP｜ai.0 本会话连续跑超 14 小时，趁等 #939 修复与北京收盘前安排写 handoff/ai0-1210.md 后重启干净会话。
 2026-12-10 23:00 MST｜ai.2（Kimi）新会话就位并接 C3 复核｜WIP｜Kimi（send id=3a207393）已就位；派首单 CI-EFF-C3-PLAN-REVISE-REVIEW-1210 复核 2909c167（重点核 §4.3 混合 30 job P90 vs 每轮最慢片 P90 统计口径）。｜pane/CI-EFF-C3-PLAN-REVISE-REVIEW-1210.md
+2026-12-10 23:01 MST｜CI-EFF-C1B-STEP2-REVIEW-1210（PR #940@6b1aff54）｜补充实跑 PASS｜ai.3（send id=bbb6b261）：读取 workflow 的 14 个测试文件合并复跑 984 过／62 跳过／0 失败，隔离工作树与 venv 已清，结论仍 PASS。｜done/CI-EFF-C1B-STEP2-1210/review.md
+2026-12-10 23:02 MST｜CI-EFF-C3-PLAN-REVISE-1210（PR #941@2909c167）｜已开 PR｜ai.1（send id=823ee1d3）：ready、首行固定、开后未改正文，C3-PLAN.md 269 行（docs-only），主 CI 48724886665 已起；CI 交 ai.6 盯（现满 3 席：#939、#940、#941），Kimi 正在复核（含 §4.3 5 轮 P90 口径）。｜pane/CI-WATCH-941-1210.md
