@@ -8,7 +8,7 @@
 - **九题已裁定**：调研 §4.6 的七题在 §4.1–§4.8，v2 新增 §4.9（来源证明由谁、经什么通道安装），v3 新增 §4.10（白名单）。选项串是「①2 ②A ③A ④A ⑤C ⑥D ⑦D ⑧2 ⑨R1」，与 v2 的推荐相同；每题写现状、选项、裁定与依据，题末的「若改裁，改哪里」留作对照。§5 起按裁定落笔，随裁定变化的位置标「按裁定几」。没有还开着的待裁点。
 - 证据等级：「读码」＝读 `main@d7d9a53e` 的代码（与 `5ac84ce0` 相同），没有查生产库、没有跑既有测试；「探针」＝在只读快照上用合成数据跑纯函数（§2.6、§4.7）；「一次性库实测」＝在本机临时 PostgreSQL 上用 5 个虚构码跑 S1 的派生（§4.7）。真实 gbbq 文件上的行为一律未验证（§9）。
 - **v1 的来源**（备查）：本文说的「调研」指前置调研 `cli-queue/done/DAILY-ADJ-S2-PRE-RESEARCH-1210/` 的结果文件（§ 号照该文件）；「S1 方案」指 `ds/DAILY-ADJ-S1-1210@3e38c7c9` 的 `docs/tmux/DAILY-ADJ-S1-PLAN.md`（v3）；「旧方案」指 `ds/DAILY-NOSOURCE-1210@4e9362df` 的 `docs/tmux/DAILY-NOSOURCE-G1G3-PLAN.md`，05:50、06:50 两个裁定出自它的派单。v1 的派单是 `pane/DAILY-ADJ-S2-ZEROEV-1210.md`（14:22 MST），依据 DIRECTION 13:45／13:58 节（orch/tmux-direction@510c659c）。
-- **麦蕊双证源分段实施补篇（21:12／21:28 节裁定生效，v3 上下篇）**：S2-C1～C3 与 S2-T 主生产源已扩展为麦蕊 `jnfh`＋历史日线 `d/n`＋`d/b` 同证双证闭环（单用户 `boliu` 自用），全节覆盖关系与 `S2-C1／S2-C2` 契约见 [`docs/tmux/DAILY-ADJ-S2-MAIRUI-ADDENDUM.md`](./DAILY-ADJ-S2-MAIRUI-ADDENDUM.md)，`S2-C3` 日报分类、20 条测试矩阵与 `U1/U2/U16` 待真调常数见 [`docs/tmux/DAILY-ADJ-S2-MAIRUI-ADDENDUM-C3.md`](./DAILY-ADJ-S2-MAIRUI-ADDENDUM-C3.md)。
+- **麦蕊双证源分段实施补篇（21:12／21:28 节裁定生效，v3.1 上下篇）**：S2-C1～C3 与 S2-T 主生产源已扩展为麦蕊 `jnfh`＋历史日线 `d/n`＋`d/b` 同证双证闭环（单用户 `boliu` 自用），全节覆盖关系与 `S2-C1／S2-C2` 契约见 [`docs/tmux/DAILY-ADJ-S2-MAIRUI-ADDENDUM.md`](./DAILY-ADJ-S2-MAIRUI-ADDENDUM.md)，`S2-C3` 日报分类、20 条测试矩阵与 `U1/U2/U16` 待真调常数见 [`docs/tmux/DAILY-ADJ-S2-MAIRUI-ADDENDUM-C3.md`](./DAILY-ADJ-S2-MAIRUI-ADDENDUM-C3.md)。
 - **本文件保留效力**：多源公共骨架（`source_key="cumulative"`、`_store` 唯一写入汇点持锁核裁决、读取开关仅对日报 `_capture` 开放、五类八串缺口框架及 S1 既有 `tdx_gbbq` 回归面）继续有效；凡涉生产源、锁序与键约束、17:15 窗硬门、历史分类证照锚定及原 `§7–§9` 覆盖与撤销关系，一律按上述两份补篇执行。
 
 ## 0. 一页结论（给裁定人）

@@ -1,6 +1,6 @@
-# DAILY-ADJ-S2-MAIRUI-ADDENDUM｜S2 麦蕊双证源分段实施补篇（上篇：覆盖关系＋C1＋C2）｜v3
+# DAILY-ADJ-S2-MAIRUI-ADDENDUM｜S2 麦蕊双证源分段实施补篇（上篇：覆盖关系＋C1＋C2）｜v3.1
 
-- 抬头：v3｜主笔：`ai.4`（在 ai.7 的 v2 上修订）｜待非作者复审：`ai.0`（实证）、`ai.2`（Kimi）
+- 抬头：v3.1｜主笔：`ai.4`（在 ai.7 的 v2 上修订）｜待非作者复审：`ai.0`（实证）、`ai.2`（Kimi）
 - 基线与配套下篇：`origin/main@42622b5f`（含 `DAILY-ADJ-S2-PLAN.md` v4.1 `#932`、`#936@ce9007f9`、`#937@da5624dc`、`#938@42622b5f`）、取数层 `#939@18718422`（`ingest/adjustment_sources.py:37`）、`DIRECTION` 21:12／21:28 节（选①＋③，选项 A）、`card-v2.1.md`、两席 v2 复核。C3、原 §7 迁移、20 条测试与 U1/U2/U16 见 [`DAILY-ADJ-S2-MAIRUI-ADDENDUM-C3.md`](./DAILY-ADJ-S2-MAIRUI-ADDENDUM-C3.md)。本文引用原方案 v4.1，抬头插入 2 行后，原 L12 起顺移 `+2`。
 - **单用户自用许可硬前提（必写进新增／修改模块顶注与契约）**：**本系统为单用户自用（`boliu` 本人一人使用），所有麦蕊原始报文（仅存库内 `market.raw_payloads`／受保护状态卷）及派生复权因子仅在权利人自有系统内自用，严禁向第三方提供、展示或再分发；将来若扩展多用户或对外展示，须先重审许可并获麦蕊书面确认**（麦蕊服务条款 2.1(5)/6.2；套餐至 `2027-09-11`，`PLAN-CAPABILITIES.md:3` 到期日记录冲突 `NV-01` 并列保留）。测试一律只用假出口、临时 PG 与虚构码 `999991–999995`（`.SH/.SZ` 及 `999995.BJ` 负例），零外呼。
 
@@ -19,7 +19,7 @@
 | `§4.6, §5.4, §5.6` 原因码与日报八串 | **保留八串与历史归类** | `data_snapshots.items` 六键及既有摘要保持。用构建快照时实际选证和该次候选范围判断历史缺口，冻证继续核现役证照。见下篇 §1。 |
 | `§4.7–4.8, §5.5, §10.3` 批量、调度与分包 | **替代 `S2-C2／S2-T` 内核** | PR 顺序保持 **`S2-C1 → S2-C2 → S2-C3 → S2-T`**（四张独立 PR、可独立回退）；`S2-C2` 直接实现麦蕊有事件＋零事件双证生产者与批量入口；`S2-T` 接线 `15:35–17:00` `jnfh` 错峰预取＋`[17:15, 17:28:30]` 收盘派生＋`17:30` 完成硬门（§3.3）。 |
 | `§7` 测试矩阵（整节 26 点） | **S1 保留、S2 按映射表替代** | S1 18 条断言与 `26(a–d)` 无证分界原样保留；其余 S2 测试由下篇 `ADDENDUM-C3.md §2.2`（20 条 `C1-T1..C3-T5`）替代，原 26 点逐项保留／替代／撤销对照见下篇 `§2.1`；TDX 自动生产与跳过帧专属测试不进新生产链。 |
-| `§8` 非目标与边界 | **撤销 1 条旧禁令，其余保留** | **显式撤销原 `§8`（v4.1 L831）「不把 `mairui_jnfh` 事件放进 horizon 版本层」旧句**——改按本篇 `§2.1` 纳入 `horizon_input_versions(kind="ex_rights", scope="per_licence")`。原 `§8` 其余边界（不改读者键与五键证明、不放行正式重跑闸门、北交所不补 1、不改 S1 人工单码入口、不引入 `pytdx`、日志不出代码与私密字段）继续有效；「不调麦蕊」仅指方案编写与离线测试，3 次受控样本采证按 `21:28` 节独立代批卡（`#939`）执行。 |
+| `§8` 非目标与边界 | **撤销 1 条旧禁令，其余保留** | **显式撤销原 `§8`（v4.1 L831）「不把 `mairui_jnfh` 事件放进 horizon 版本层」旧句**——改按本篇 `§2.1` 纳入 `horizon_input_versions(kind="ex_rights", scope="per_licence")`。原 `§8` 的 `produce_adjust_factors()` 原样保留给 S1；新增麦蕊专用逐边派生入口，复用 `_store`（§3.2）。其余边界（不改读者键与五键证明、不放行正式重跑闸门、北交所不补 1、不改 S1 人工单码入口、不引入 `pytdx`、日志不出代码与私密字段）继续有效；「不调麦蕊」仅指方案编写与离线测试，3 次受控样本采证按 `21:28` 节独立代批卡（`#939`）执行。 |
 | `§9` 未验证项 | **历史／旁证降级，主链归口下篇** | 原 `§9` 中 TDX 客户端更新时点、部署包定时、本地密钥表与跳过类别价格影响等项降级为历史兼容／可选旁证背景，**不再充当麦蕊主链开闸条件**；麦蕊主链待真调边界统一归口下篇 `ADDENDUM-C3.md §3`（`U1/U2/U16` 三常数位）。 |
 
 ---
@@ -100,8 +100,9 @@
        - 执行与 S1 `_window`（`horizon_adjust_daily.py:44-55`）同构的不动点循环：`span_start = start`，循环重筛 `selected = [ev for ev in canonical_events if span_start <= ev.ex_date <= anchor]`，取 `prev_0 = max_open_day(< min(ev.ex_date for ev in selected))`（无则 `reference_calendar_missing`），若 `prev_0 < span_start` 则令 `span_start = prev_0` 继续重筛（把前扩带入的左邻事件一并纳入 `selected` 并再前扩 1 日），直至 `span_start < min(ev.ex_date for ev in selected)`（确保首参考日 `span_start` 自身无事件）。
        - 对账序列、`selected`、权息依赖与输出覆盖用同一个不动点窗口。确定 `span_start` 后，对扩展窗口重跑 §3.2 首段盘历、已验证的覆盖下界与未实施坏行守卫；下界不足或日期无法判定时拒绝。早于最终验证窗的事件不进依赖。
 4. **逐日单边＋首末累计比双向容差公式（防多亚阈值边同向漂移）**：
-   - 单边检查：对 `check_days` 每对相邻日 `(prev_d, cur_d)`，设 `observed_step = (hfq[cur_d]/raw[cur_d]) / (hfq[prev_d]/raw[prev_d])`，按落入 `(prev_d, cur_d]` 的 `selected` 事件以 `ref_price` 连乘得 `(expected_step, expected_ref)`（无事件边为 `(1, raw[prev_d])`），要求 `abs(raw[prev_d]/observed_step - expected_ref) <= RECONCILE_TOLERANCE_YUAN`（默认 `0.01 元`；零事件边若 `d/n` 含有效正 `pre_close` 另核 `abs(pre_close[cur_d] - raw[prev_d]) <= RECONCILE_TOLERANCE_YUAN`）。
-   - **首末累计**：`R_obs = (hfq[d_m]/raw[d_m]) / (hfq[d_0]/raw[d_0])`。`R_exp` 是上一步**各价格边**的 `expected_step` 的乘积；同一边多个事件依 `(ex_date,event_digest)` 顺序，用前一项得到的参考价接下一项，绝不对各事件重复使用该边初始前收。参考价非正或步长无效即拒，零事件各边理论步长为 1。要求 `abs(raw[d_0]*(R_obs/R_exp)-raw[d_0]) <= tolerance` 且 `abs(raw[d_m]*(R_exp/R_obs)-raw[d_m]) <= tolerance`。单边或累计超差均报 `mairui_reconcile_mismatch`。
+   - 单边检查：对 `check_days` 每对相邻日 `(prev_d, cur_d)`，设 `observed_step = (hfq[cur_d]/raw[cur_d]) / (hfq[prev_d]/raw[prev_d])`，对落入 `(prev_d, cur_d]` 的 `selected` 事件按 `(ex_date,event_digest)` 依次调用 `ref_price`，由 `raw[prev_d]` 起算且每笔使用上笔参考价。末笔参考价是 `expected_ref`，`expected_step = raw[prev_d] / expected_ref`（无事件边为 `(1, raw[prev_d])`），要求 `abs(raw[prev_d]/observed_step - expected_ref) <= RECONCILE_TOLERANCE_YUAN`（默认 `0.01 元`；零事件边若 `d/n` 含有效正 `pre_close` 另核 `abs(pre_close[cur_d] - raw[prev_d]) <= RECONCILE_TOLERANCE_YUAN`）。
+   - **首末累计**：`R_obs = (hfq[d_m]/raw[d_m]) / (hfq[d_0]/raw[d_0])`。`R_exp` 是上一步**各价格边**的 `expected_step` 的乘积；同一边多个事件依 `(ex_date,event_digest)` 顺序，用前一项得到的参考价接下一项，绝不对各事件重复使用该边初始前收。任一步参考价非正或步长无效即拒，零事件各边理论步长为 1。要求 `abs(raw[d_0]*(R_obs/R_exp)-raw[d_0]) <= tolerance` 且 `abs(raw[d_m]*(R_exp/R_obs)-raw[d_m]) <= tolerance`。单边或累计超差均报 `mairui_reconcile_mismatch`。
+5. **将同一逐边结果写成累计因子**：麦蕊有事件生产者在 §2.3 锁序下核实同证包、权息与日线依赖，再调用与对账共用的逐边函数。整个序列对账通过后，**用本次返回的有序理论步长直接造行**：`A[check_days[0]]=1`，每条边 `A[cur_d]=A[prev_d]*expected_step`，逐交易日把 Decimal 以无指数十进制串写入 `payload.factors`。不传调用方构造的步长，不用实测价格比替代理论步长，不再调用 S1 的 `compute_adjust_factors` 重算。按 §2.1 写 K、窗口、版本证据与依赖，调用同一 `_store(..., produced=True)`，随后按 §3.3 发布。零事件沿专用全 1 路径。S1 的 `produce_adjust_factors`／`compute_adjust_factors` 保持原算子及语义，原 §8 的限制适用于该入口。
 
 ### 3.3 `17:20–17:28:30` 预算、三类出网拒绝映射与事务发布截点边界
 
@@ -111,6 +112,8 @@
   2. `shared_pause/shared_rate_limited/halt_present` 不重试，停止本批后续外呼并记录 `mairui_rate_or_pause_denied` 或 `halt_present`，日报归 `adjust_proof_missing`。区分未取 slot、已取未记 wire、已预扣但未发送；前者无退槽，后两者由现役出口 settle 释放或退款，调用方不重复结算。已齐材料按既有边界可纯本地派生。
   3. `wire_authorization_denied` 在入 wire 前按当前阶段截止复核。到时未发记 `derivation_outside_cutoff` 并停发；尚在窗内则按撤证/授权等实际原因拒绝，不能把所有该错误当作过期。预扣未发由现役 `authorization_refused=True` 退款，0 次 socket。真实在途超时与断流跨阶段截止禁重试，结算早于 17:30 记端点 timeout，逾时记截止。
 - **派生、提交后可见凭据及读侧资格（C1 定查询与守卫，C2 接生产）**：
-  - 麦蕊有／零事件事务二设置本地 `lock_timeout=3s/statement_timeout=5s`。双锁后、INSERT 后、事务退出前均用独立 `clock_timestamp()` 检查早于 17:30。越界回滚事务二的裁决、参考版本和派生行，事务一保持。开闸实测排空预算，可能提前 wire_deadline；定时器和日报独立调度。物理 COMMIT 可能恰跨截点。
+  - 麦蕊有／零事件事务二设置本地 `lock_timeout=3s/statement_timeout=5s`。双锁后、INSERT 后、事务退出前均用独立 `clock_timestamp()` 检查早于 17:30。越界回滚事务二的裁决、参考版本和派生行，事务一保持。开闸实测排空预算，可能提前 wire_deadline；定时器和日报独立调度。复核至提交存在跨点窗口。裁定卡 §5 探针 (c) 的慢结算、最终写前越界注入均先于末次时钟检查，仍须回滚并断言事务二物理零新增。若仅 COMMIT 在末次检查后跨点，物理行可能存在但发布资格严格为零，首次迟到冻结也必须排除。两种情形分别验收。
   - 事务二成功后，专用生产者用**独立已提交读事务**按 ID 读取并核对完整派生行，再以**下一条 SQL**采 DB `clock_timestamp()` 得 `seen_committed_at`。只有已读见同一用户/证照/码/锚点、同一 ID 和 hash，且 `available_at <= seen_committed_at < anchor 17:30+08:00`，才追加 `pipeline_runs` 发布凭据。凭据固定 `id=uuid5(version_id,"daily_adjustment.publication")`、`kind="daily_batch"/step="daily_adjustment.publication"/status="ok"/run_date=anchor`、`finished_at=seen_committed_at`，stats 绑定上述身份、ID、hash。只追加，重复同身份沿首条；缺失、失败、迟到、进程中断均不发布，可在截点前重新观察，过点禁止补签。凭据事务即使晚些可见，时间也证明**派生事务**已在截点前提交；凭据尚不可见的快照不补录。
-  - 麦蕊派生行写固定 `integrity_audit.publication_policy="mairui_close_v1"`（C1 与源强绑定：有事件取依赖源，零事件取来源字段；缺标记的麦蕊候选拒绝，不能改走旧路径）。共用资格查询要求截至 `eval_cutoff` 可读、发布见证身份与版本精确匹配，且 `seen_committed_at <= eval_cutoff`、严格早于 17:30。**先按资格过滤版本，再算逻辑头/取代**，否则迟到版本可遮蔽旧合格头。日报 `freeze/_eligible` 与 C3 派生存在性同用候选集合；首冻延迟也排除晚提交。已有冻证只复核原版本，不用迟到版本补填；同快照 C3 仅用其记录的候选范围（下篇 §1）。TDX 现役路径按既有可见性。
+  - 麦蕊派生行写固定 `integrity_audit.publication_policy="mairui_close_v1"`（C1 与源强绑定：有事件取依赖源，零事件取来源字段；缺标记的麦蕊候选拒绝，不能改走旧路径）。共用资格查询要求截至 `eval_cutoff` 可读、发布见证身份与版本精确匹配，且 `seen_committed_at <= eval_cutoff`、严格早于 17:30。以同一查询快照内、`available_at <= eval_cutoff` 的行作版本链节点，**发布资格只筛参与竞争的端点**，不删中间节点。
+  - **合格头计算**：按完整逻辑键（owner、licence、kind、source、code、anchor、source_key，nullable 字段用等价比较）从每个合格端点沿 `supersedes_id` 向前追溯，包括无发布见证的节点。在同键且结构有效的链上，可达的其他合格祖先均被取代。无合格后继的端点才是头；未发布行只能连边，不遮住合格祖先、不参与头数。断链、循环、跨键或完整性失败按冲突拒冻；同键两个互不为祖先的合格头是真分叉，继续拒冻。无合格端点就没有合格头。例：A 已发布、B 未发布且取代 A，取 A；C 已发布且取代 B，沿 B 取代 A，只取 C。
+  - 日报 `freeze/_eligible` 与 C3 的派生存在性共用上一步头集合（真分叉保留多头供拒冻）。在生成快照时固定头 ID；同快照回读以所存 ID 为上限，一次选定后才做材料复核，迟到候选与见证不改同快照。仅有 TDX 的序列保持既有可见性和取代语义。
