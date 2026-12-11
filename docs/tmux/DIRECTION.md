@@ -1250,7 +1250,7 @@ ai.3 不换 mcode，改为 Antigravity 的 Gemini 4 Carbon high：`agy --dangero
 
 ### A. 审计点名：Git 留痕
 1. 合入前，最终头 SHA 须有非作者席位签注「可合入@<SHA>｜ai.N」，签注时间早于合入时间；先合后签算违规。头变了要重新签注。
-2. 每个 PR 描述里贴 PRECHECK 逐项回执（/workspace/team/rules/PRECHECK.md），缺了不得合。
+2. 每个 PR 描述里贴 PRECHECK 逐项回执（docs/tmux/PRECHECK.md（本分支）），缺了不得合。
 3. 因共用一个账号：每条 PR 评论、签注、合入说明开头写席位号（ai.N）；合入人写进 merge commit 信息。
 4. 测试只用虚构代码 999991–999995；指数等确需真实代码的，先在 PR 里写明理由，由非作者签注认可。
 5. 机械卡口单（组长当轮派出）：写合入前检查脚本或 CI 检查，卡三项——最终头有非作者签注、PRECHECK 回执齐全、测试里无非虚构代码。以后由机器卡，不靠自觉。目标：服务主线、防返工。验收：对一个故意不合格的 PR 能拦下来（只在分支/草稿上验证，不合入 main）。Codex 档位 L2。
