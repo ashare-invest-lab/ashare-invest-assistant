@@ -23,7 +23,7 @@ beforeEach(() => mockLoginAs('demo_user'));
 it.each([
   ['/daily-reports', '/api/v1/daily-reports', '暂无日报', '不触发生成'],
   ['/risk-controls?tab=events', '/api/v1/risk-controls/events', '暂无符合条件的风控事件；不是“风险为零”。', '查看已有记录'],
-  ['/suggestions', '/api/v1/suggestions', '当前筛选没有候选信号卡', '不代表没有风险或已有模拟结果'],
+  ['/suggestions', '/api/v1/suggestions', '已有 3 个运行中的策略实例，当前暂无生效的候选信号卡', '不代表没有风险或已有模拟结果'],
 ])('成功空响应%s使用统一状态说明，不转成错误或伪造结果', async (path, endpoint, title, description) => {
   server.use(http.get(endpoint, () => HttpResponse.json({ items: [], next_cursor: null })));
   open(path);
