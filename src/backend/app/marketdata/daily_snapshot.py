@@ -144,12 +144,13 @@ def daily_bars_ready(
         code = _issue_code(issue)
         if code in universe:
             carried.append(issue)
-    if now is not None:
-        missing = {
-            issue[len(_MISSING_PREFIX):] for issue in carried if issue.startswith(_MISSING_PREFIX)
-        }
+    missing = {
+        issue[len(_MISSING_PREFIX):] for issue in carried if issue.startswith(_MISSING_PREFIX)
+    }
+    if missing:
         repaired = visible_final_bar_times(
-            conn, owner, trade_date, missing, now, post_close_bar_recovery=post_close_bar_recovery,
+            conn, owner, trade_date, missing, now or dt.datetime.now(dt.UTC),
+            post_close_bar_recovery=post_close_bar_recovery,
         )
         carried = [issue for issue in carried if issue not in {
             _MISSING_PREFIX + code for code in repaired

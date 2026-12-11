@@ -20,6 +20,7 @@ from app.ingest import egress
 from app.ingest.daily_bars_empty import proven_b1_attempts
 from app.ingest.daily_bars_gapfill import DailyGap, production_gapfill_inputs
 from app.ingest.daily_bars_routine import routine_close_pending
+from app.marketdata import daily_snapshot
 from app.marketdata.daily_snapshot import daily_bars_ready, prepare_owned_snapshot
 from app.reports.service import build, latest
 from app.workers import daily, jobs
@@ -615,3 +616,33 @@ def test_after_asof_gap_participates_in_report_recovery(prior_report, monkeypatc
             assert daily._recovery_watermark(conn, OWNER, w.day, w.stamp) == (
                 w.stamp.astimezone(dt.UTC).isoformat()
             )
+
+
+def test_regular_report_clears_bar_repaired_within_ordinary_cutoff(
+    market_close, monkeypatch,  # noqa: F811
+):
+    w = market_close
+    stage_empty(w, CODES[:1])
+
+    class SnapshotClock(dt.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return w.stamp.astimezone(tz)
+
+    monkeypatch.setattr(daily_snapshot, "dt", SimpleNamespace(datetime=SnapshotClock, UTC=dt.UTC))
+    w.stamp = at(w, 17, 19)
+    with w.engine.connect() as conn:
+        assert daily_bars_ready(conn, OWNER, w.day) == (True, (f"daily_bars_missing:{CODES[0]}",))
+    w.empty_response = False
+    w.heartbeat()
+    w.stamp = at(w, 17, 30)
+    with w.engine.connect() as conn:
+        assert daily_bars_ready(conn, OWNER, w.day) == (True, ())
+    monkeypatch.setattr(daily, "_phase_now", lambda: w.stamp)
+    assert daily.analysis_task(w.settings, str(w.day)) == 1
+    assert daily.report_task(w.settings, str(w.day)) == 1
+    with w.engine.connect() as conn:
+        report = latest(conn, OWNER, w.day)
+        assert report.body["stocks"][0]["close"] is not None
+        assert report.summary["daily_bars_complete"] is True
+        assert report.summary["post_close_bar_recovery"] is False
