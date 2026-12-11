@@ -19,7 +19,8 @@ from alembic import command
 from alembic.config import Config
 from app.config import Settings
 from app.db.tables.accounts import accounts
-from app.db.tables.market import securities, trading_calendar
+from app.db.tables.licences import user_data_licences
+from app.db.tables.market import daily_bars, securities, trading_calendar
 from app.db.tables.realtime import (
     daily_reports,
     pipeline_runs,
@@ -40,6 +41,9 @@ from app.db.tables.strategy import (
 from app.db.tables.users import users
 from app.engine_policies import latest as latest_policy
 from app.engine_policies import load, seed
+from app.ingest.horizon_vendor_daily import produce_vendor_close
+from app.ingest.horizon_vendor_inputs import persist_hfq, persist_jnfh
+from app.marketdata.daily_snapshot import OWNED_VERSION, prepare_owned_snapshot
 from app.replay.baseline import VERSION, manifest_hash
 from app.workers import daily, jobs
 from pydantic import SecretStr
@@ -58,6 +62,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from tests.backend.daily_bars_t70_support import no_egress  # noqa: F401
+from tests.backend.unit.test_horizon_vendor_c2_pg import _bar, _clock, _event, _json
 
 ROOT = Path(__file__).resolve().parents[3]
 DAY = dt.date(2026, 12, 9)
@@ -442,6 +447,98 @@ def _replay(world: World, owner: uuid.UUID, role: str = "user") -> dict[str, Any
 
 def _receipt_by_code(outcome: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {row["security_code"]: row for row in outcome["receipts"]}
+
+
+def _owned_licence(conn: Connection, owner: uuid.UUID) -> uuid.UUID:
+    licence = uuid.uuid4()
+    conn.execute(insert(user_data_licences).values(
+        id=licence, user_id=owner, seal_key_version=1, ciphertext=b"fictional-fixture",
+        licence_hmac=licence.bytes, tier="diamond", status="active",
+    ))
+    return licence
+
+
+@pytest.mark.parametrize("proof", ["valid", "missing", "expired", "switched"])
+def test_t3_owned_adjustment_proof_is_required_for_archive(world: World, proof: str) -> None:
+    code = CODES[0]
+    first_day = DAY - dt.timedelta(days=2)
+    anchor = DAY - dt.timedelta(days=1) if proof == "expired" else DAY
+    _clock(world.monkeypatch, anchor)
+    with world.engine.begin() as conn:
+        owner, account = _owner(conn)
+        _mount(conn, owner, account, code, entry="f.close_qfq == 12")
+        licence = _owned_licence(conn, owner)
+        conn.execute(insert(trading_calendar).values(date=first_day, is_open=True))
+        calendar = [first_day + dt.timedelta(days=offset) for offset in range(3)]
+        # Only the isolated database receives these fictional final closes.
+        for day in calendar:
+            price = 24 if day < anchor else 12
+            conn.execute(insert(daily_bars).values(
+                code=code, trade_date=day, adj_type="none", source="mairui",
+                source_licence_id=licence, is_suspended=False,
+                open=price, high=price, low=price, close=price,
+                fetched_at=dt.datetime.combine(day, dt.time(17, 15), daily.BEIJING),
+            ))
+        conn.execute(insert(pipeline_runs).values(
+            kind="daily_batch", step="daily_bars.fetch", run_date=DAY, status="ok",
+            started_at=CLOSE - dt.timedelta(minutes=15), finished_at=CLOSE,
+            stats={"user_id": str(owner)},
+        ))
+        if proof != "missing":
+            seen = dt.datetime.combine(anchor, dt.time(17, 16), daily.BEIJING)
+            package = persist_jnfh(
+                conn, owner, licence, code, anchor,
+                _json([_event(anchor, first_day, give=10, send=0)]), seen,
+            )
+            assert persist_hfq(conn, owner, licence, code, anchor, first_day, _json([
+                _bar(day, "24", code) for day in calendar if day <= anchor
+            ]), seen)
+    if proof != "missing":
+        version = produce_vendor_close(
+            world.engine, owner=owner, licence=licence, code=code,
+            start=first_day, anchor=anchor, package=package,
+        )
+
+    with world.engine.begin() as conn:
+        source, _ = prepare_owned_snapshot(conn, owner, DAY, now=CLOSE)
+        assert source is not None
+        (instrument,) = source.items["instruments"]
+        assert source.items["schema_version"] == OWNED_VERSION
+        assert "factors" not in instrument
+        if proof == "expired":
+            previous_close = dt.datetime.combine(anchor, dt.time(17, 30), daily.BEIJING)
+            previous, _ = prepare_owned_snapshot(conn, owner, anchor, now=previous_close)
+            assert previous is not None
+            assert previous.items["instruments"][0]["report_adjustment"]["version_id"] == str(version)
+        if proof in {"valid", "switched"}:
+            assert instrument["report_adjustment"]["version_id"] == str(version)
+        else:
+            assert "report_adjustment" not in instrument
+        if proof == "switched":
+            conn.execute(update(user_data_licences).where(user_data_licences.c.id == licence).values(
+                status="invalid", deleted_at=SLOT, ciphertext=None, licence_hmac=None,
+            ))
+            _owned_licence(conn, owner)
+            # Deliver the real, previously built snapshot across a licence change.
+            world.monkeypatch.setattr(daily, "prepare_owned_snapshot", lambda *a, **k: (source, ()))
+
+    settings = world.settings.model_copy(update={"daily_bars_source": "mairui"})
+    assert jobs.beat_slots(settings, client=world.redis, now=SLOT) == [TASK]
+    assert jobs.worker_tick(settings, client=world.redis) == [(TASK, "ok")]
+    with world.engine.connect() as conn:
+        (run,) = _runs(conn, USER_STEP)
+        receipt = _receipt_by_code(run.stats)[code]
+        if proof == "valid":
+            assert receipt["state"] == "archived"
+            assert receipt["action"] == "buy"
+            assert _business(conn) == (1, 1, 2)
+            assert conn.scalar(
+                select(data_snapshots.c.hash).where(data_snapshots.c.id == source.id)
+            ) == source.hash
+        else:
+            assert receipt["state"] == "missing_input"
+            assert receipt["reason"] == "evaluation_inputs_incomplete"
+            assert _business(conn) == (0, 0, 0)
 
 
 def test_t1_default_off_closes_all_inputs_before_intents_locks_and_writes(

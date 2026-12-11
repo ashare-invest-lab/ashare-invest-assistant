@@ -35,6 +35,7 @@ from app.marketdata.daily_bars import daily_universe
 from app.marketdata.daily_finality import BACKFILL_LATEST_START
 from app.marketdata.daily_snapshot import (
     ANALYZE_AS_OF,
+    OWNED_VERSION,
     DailySource,
     build_owned_snapshot,
     daily_bars_ready,
@@ -43,6 +44,7 @@ from app.marketdata.daily_snapshot import (
     visible_final_bar_times,
 )
 from app.replay.baseline import VERSION, manifest_hash, require_isolated
+from app.reports.adjustments import frozen_factors
 from app.reports.service import DAILY_BAR_GAP_PREFIXES, build, canonical, covered, latest
 from app.risk.events import lock_risk
 from app.signals.locks import LockScope, ScopeChangedError, discover_before_write, prelock
@@ -836,6 +838,7 @@ def _prepare_strategy_eval(
     if batch.deduped or batch.source is None or policy is None:
         return batch
     source = batch.source
+    as_of = dt.datetime.combine(date, ANALYZE_AS_OF, BEIJING)
     pending = {
         (r["instance_id"], r["security_code"]): r
         for r in batch.receipts
@@ -851,16 +854,22 @@ def _prepare_strategy_eval(
             continue
         for key, value in (item.instance.param_overrides or {}).items():
             spec["params_schema"][key]["default"] = value
+        if source.items["schema_version"] == OWNED_VERSION:
+            factors = frozen_factors(
+                conn, owner, item.code, date, _phase_now(), instrument, eval_cutoff=as_of,
+            )
+        else:
+            factors = instrument.get("factors", [])
         result = evaluate_payload(
             source.items,
             snapshot_id=source.id,
             security_code=item.code,
-            as_of=dt.datetime.combine(date, ANALYZE_AS_OF, BEIJING),
+            as_of=as_of,
             card=item.card,
             spec=spec,
             registry=registry,
             market_rules=settings.business.market_rules,
-            factors=instrument.get("factors", []),
+            factors=factors,
             scalars=instrument.get("scalars", []),
             lots=instrument.get("lots", []),
             entry=instrument.get("entry"),
