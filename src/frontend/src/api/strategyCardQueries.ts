@@ -26,8 +26,8 @@ export interface StrategyCardReading {
 }
 
 const cardId = (card: StrategyCardSummary) => card.id;
-export const useStrategyCards = () => useCursorPages<StrategyCardSummary>({
-  queryKey: ['strategy-cards'], path: '/strategy-cards', idOf: cardId,
+export const useStrategyCards = (enabled = true) => useCursorPages<StrategyCardSummary>({
+  queryKey: ['strategy-cards'], path: '/strategy-cards', idOf: cardId, enabled,
 });
 
 export const useStrategyCardReading = (id: string) => useQuery({
