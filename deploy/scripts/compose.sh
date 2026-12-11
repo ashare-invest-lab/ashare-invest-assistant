@@ -13,6 +13,7 @@
 #   deploy/scripts/compose.sh --existing-only {--forward-existing|--restore-existing} EPOCH SHA256 [--stack-cwd] [-f 原叠加文件] <固定命令>
 #   限本机 dev 原栈，禁止补建、迁移和权限回退。摘要只核对身份，不能替代窗口、锁、停采与状态检查。
 #   跨版本维护须先核定两脚本的版本和完整性，cd 到已核定运行树，按绝对路径调用固定工具并传 --stack-cwd。
+#   17:06 单次维护在上述方向和摘要后只接受 s2-worker-recreate-1210，原三层与 S2 层由入口固定。
 #
 # 项目名与卷名的优先级（T-O03；多个工作树共用一个 compose 项目“aia”就是因为 shell 里导出的
 # COMPOSE_PROJECT_NAME 盖过了 .env）：
@@ -300,6 +301,11 @@ fi
 # 运行栈不匹配的分角色口令文件。直接报错，不创建/覆盖/删除任何文件（只读检查）。
 if [ "$existing" = 1 ]; then
   # 限定参数形状，避免 -p / --env-file / -f 或任意 Compose 子命令改变对象。
+  s2_root=/mnt/f/ashare-invest-assistant/.worktrees/main-live
+  s2_amount=/mnt/f/workspace/team/reports/DESKTOP-REPORT108-1202/chief/formal-fullmarket-1204/desk/site-state-1204/report-money-inputs/release-after-bj/amount-evidence-env.compose.yml
+  s2_d1=/mnt/f/workspace/team/runtime/d1-preflight/d1-override.yml
+  s2_gate=/var/lib/aia-maintenance/s2-worker-1210
+  s2_gate_uid=0
   extra=()
   if [ "${1-}" = -f ]; then
     [[ ${2-} = /* ]] || deny_existing "叠加文件须为绝对路径"
@@ -314,6 +320,10 @@ if [ "$existing" = 1 ]; then
     'config --images nginx'|'up -d --no-deps --pull never --no-build --force-recreate nginx')
       [[ ${#extra[@]} = 0 ]] || deny_existing "网页维护不叠加额外配置"
       target=frontend ;;
+    s2-worker-recreate-1210)
+      [[ "$#" = 1 && ${#extra[@]} = 0 && "$ROOT" = "$s2_root" ]] \
+        || deny_existing "S2 维护只接受原运行树和固定命令"
+      target=s2-worker ;;
     *) deny_existing "不支持的维护命令" ;;
   esac
   [[ "$project" = aia-local && "$PROFILE" = dev ]] || deny_existing "仅支持本机 dev 栈"
@@ -326,9 +336,38 @@ if [ "$existing" = 1 ]; then
   wd="$ROOT/deploy/compose"
   base="$wd/docker-compose.yml"
   dev="$wd/docker-compose.dev.yml"
+  s2_layer="$wd/docker-compose.s2-tdx-client.yml"
   key="$secrets_dir/app_master_key"
+  s2_files=()
+  if [[ "$target" = s2-worker ]]; then
+    [[ "$prefix" = aia-local ]] || deny_existing "S2 卷前缀不符"
+    for dir in "${s2_gate%/*}" "$s2_gate"; do
+      [[ "$(realpath -e -- "$dir" 2>/dev/null)" = "$dir" ]] \
+        && [[ -d "$dir" && "$(stat -c '%u:%a' -- "$dir")" = "$s2_gate_uid:700" ]] \
+        || deny_existing "S2 放行目录未受保护"
+    done
+    exec {s2_lock}<"$s2_gate"
+    flock -n "$s2_lock" || deny_existing "另一项 S2 维护正在执行"
+    s2_ready="$s2_gate/$phase.ready"
+    s2_used="$s2_gate/$phase.used"
+    [[ ! -e "$s2_gate/closed" && ! -L "$s2_gate/closed" ]] || deny_existing "S2 放行已撤回"
+    [[ ! -e "$s2_used" && ! -L "$s2_used" ]] || deny_existing "S2 单次放行已消耗"
+    if [[ "$phase" = restore ]]; then
+      [[ -d "$s2_gate/forward.used" && ! -L "$s2_gate/forward.used" ]] \
+        || deny_existing "S2 正向放行未使用"
+    fi
+    [[ "$(stat -c '%u:%a:%s' -- "$s2_ready" 2>/dev/null)" = "$s2_gate_uid:400:72" ]] \
+      && file_stamp "$s2_ready" >/dev/null \
+      && mapfile -t s2_approval < "$s2_ready" \
+      && [[ ${#s2_approval[@]} = 1 && ${s2_approval[0]} =~ ^sha256:[0-9a-f]{64}$ ]] \
+      || deny_existing "S2 缺少本方向的原镜像放行"
+    s2_files=("$s2_amount")
+    if [[ "$phase" = forward ]]; then s2_files+=("$s2_layer"); fi
+    set -- up -d --no-deps --pull never --no-build --force-recreate worker
+  fi
   required=("$ENV_FILE" "$base" "$dev" "${extra[@]}" "$key"
-    "$secrets_dir"/db_password_{aia_api,aia_ingest,aia_maint})
+    "$secrets_dir"/db_password_{aia_api,aia_ingest,aia_maint} "${s2_files[@]}")
+  if [[ "$target" = s2-worker ]]; then required+=("$s2_ready" "$s2_d1"); fi
   for file in "${required[@]}"; do
     [[ "$file" != *[[:cntrl:]\|,]* ]] || deny_existing "路径含分隔符"
   done
@@ -341,25 +380,43 @@ if [ "$existing" = 1 ]; then
   stack_stamp() {
     local services=(api worker beat signal-rt ingest postgres redis nginx)
     local ids id svc row head layers original_layers app_layers original_extra mount tpl observed all_ids
+    local worker_missing=0 worker_ids s2_worker_layers="$base,$dev,$s2_amount"
     local status image started tag=- digest records=()
     local names=() rows=() count=0
-    for svc in "${services[@]}"; do names+=("$project-$svc-1"); done
+    if [[ "$target:$phase" = s2-worker:restore ]]; then
+      worker_ids="$(docker ps -a --no-trunc --filter "label=com.docker.compose.project=$project" \
+        --filter label=com.docker.compose.service=worker --format '{{.ID}}')" || return 1
+      if [[ -z "$worker_ids" ]]; then worker_missing=1; fi
+    fi
+    for svc in "${services[@]}"; do
+      if [[ "$svc:$worker_missing" != worker:1 ]]; then names+=("$project-$svc-1"); fi
+    done
     # restart 也可能命中同名服务已停止的副本。只排除其他服务已退出的一次性作业。
     tpl='{{if or (ne .State "exited") (eq (.Label "com.docker.compose.service") "api" "ingest" "worker" "beat" "signal-rt" "nginx" "postgres" "redis")}}{{.ID}}{{end}}'
     ids="$(docker ps -a --no-trunc --filter "label=com.docker.compose.project=$project" --format "$tpl" | sed '/^$/d' | sort)" || return 1
     tpl='{{.Id}}|{{.Image}}|{{.State.StartedAt}}|{{.State.Status}}|{{index .Config.Labels "com.docker.compose.project"}}|{{index .Config.Labels "com.docker.compose.service"}}|'
     tpl+='{{index .Config.Labels "com.docker.compose.project.working_dir"}}|{{index .Config.Labels "com.docker.compose.project.environment_file"}}|{{index .Config.Labels "com.docker.compose.project.config_files"}}|'
     tpl+='{{range .Mounts}}{{if eq .Destination "/run/secrets/app_master_key"}}{{.Type}}:{{.RW}}:{{.Source}}|{{else if or (eq .Destination "/var/lib/postgresql/data") (eq .Destination "/data")}}{{.Type}}:{{.RW}}:{{.Destination}}:{{.Name}}|{{end}}{{end}}'
+    if [[ "$target" = s2-worker ]]; then
+      tpl+='{{if eq (index .Config.Labels "com.docker.compose.service") "worker"}}{{range .Mounts}}{{if eq .Destination "/run/aia/receipts"}}{{.Type}}:{{.RW}}:{{.Name}}|{{end}}{{end}}{{end}}'
+      tpl+='{{range .Mounts}}{{if eq .Destination "/run/aia/s2-tdx-client"}}{{.Type}}:{{.RW}}:{{.Name}}|{{end}}{{end}}'
+    fi
     observed="$(docker container inspect --format "$tpl" "${names[@]}")" || return 1
     mapfile -t rows <<< "$observed"
-    [[ ${#rows[@]} = ${#services[@]} ]] || return 1
+    [[ ${#rows[@]} = ${#names[@]} ]] || return 1
     for svc in "${services[@]}"; do
+      if [[ "$svc:$worker_missing" = worker:1 ]]; then
+        records+=("worker|missing|-|-")
+        continue
+      fi
       row=${rows[count++]}
       IFS='|' read -r id image started status _ <<< "$row"
       [[ "$id" =~ ^[0-9a-f]{64}$ && "$image" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
       [[ "$started" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]+(\.[0-9]+)?Z$ ]] || return 1
       head="$id|$image|$started|$status|$project|$svc|"
-      if [[ "$svc" = postgres || "$svc" = redis ]]; then
+      if [[ "$target" = s2-worker ]]; then
+        [[ "$status" = running || ( "$phase:$svc" = restore:worker && ( "$status" = exited || "$status" = created ) ) ]] || return 1
+      elif [[ "$svc" = postgres || "$svc" = redis ]]; then
         [[ "$status" = running ]] || return 1
       else
         [[ "$status" = running || ( "$phase" = restore && "$status" = exited ) ]] || return 1
@@ -377,8 +434,32 @@ if [ "$existing" = 1 ]; then
       [[ "$row" = "$head"* ]] || return 1
       row=${row#"$head"}
       layers=${row%%|*}
+      if [[ "$target" = s2-worker ]]; then
+        case "$svc" in
+          api) [[ "$row" = "$base,$dev,$s2_d1,$s2_amount|bind:false:$key|" ]] || return 1 ;;
+          ingest) [[ "$row" = "$base,$dev,$s2_d1|" ]] || return 1 ;;
+          worker)
+            [[ "$image" = "${s2_approval[0]}" ]] || return 1
+            if [[ "$phase" = restore && "$layers" = "$s2_worker_layers,$s2_layer" ]]; then
+              [[ "$row" = "$layers|bind:false:$key|volume:false:aia-local_aia_receipts|volume:false:aia-local_s2_tdx_client|" ]] || return 1
+            else
+              [[ "$row" = "$s2_worker_layers|bind:false:$key|volume:false:aia-local_aia_receipts|" ]] || return 1
+            fi ;;
+          postgres) [[ "$row" = "$base,$dev|volume:true:/var/lib/postgresql/data:${prefix}_pgdata|" ]] || return 1 ;;
+          *) [[ "$row" = "$base,$dev|" ]] || return 1 ;;
+        esac
+        continue
+      fi
+      # The S2 worker can retain its reviewed layer after the one-shot gate is withdrawn.
+      if [[ "$ROOT:$svc" = "$s2_root:worker" ]] && \
+        [[ "$row" = "$s2_worker_layers|bind:false:$key|" || "$row" = "$s2_worker_layers,$s2_layer|bind:false:$key|" ]]; then
+        continue
+      fi
       # Compose 给每个新容器标记整套配置文件；只接受一次精确的末尾覆盖层。
       original_layers=${layers%",$AMOUNT_OVERRIDE"}
+      if [[ "$ROOT:$svc" = "$s2_root:api" && "$original_layers" = "$base,$dev,$s2_d1,$s2_amount" ]]; then
+        original_layers="$base,$dev,$s2_d1"
+      fi
       [[ ",$original_layers," != *",$AMOUNT_OVERRIDE,"* ]] || return 1
       if [[ "$svc" = api ]]; then
         app_layers="$base,$dev"
@@ -405,7 +486,10 @@ if [ "$existing" = 1 ]; then
     done
     all_ids="$(cut -d '|' -f 1 <<< "$observed" | sort)" || return 1
     [[ "$ids" = "$all_ids" && "$ids" = "$(uniq <<< "$all_ids")" ]] || return 1
-    if [[ "$phase" = forward || "$target" = frontend ]]; then
+    if [[ "$target" = s2-worker ]]; then
+      tag="$(docker image inspect -f '{{.Id}}' "$AIA_BACKEND_IMAGE")" || return 1
+      [[ "$tag" = "${s2_approval[0]}" ]] || return 1
+    elif [[ "$phase" = forward || "$target" = frontend ]]; then
       tag="$(docker image inspect -f '{{.Id}}' "$AIA_FRONTEND_IMAGE")" || return 1
       [[ "$tag" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
     fi
@@ -487,6 +571,14 @@ case "$PROFILE" in
   *) echo "未知 AIA_PROFILE（可选 dev|live）" >&2; exit 2 ;;
 esac
 
-if [[ "$existing" = 1 ]]; then check_age; fi
+if [[ "$existing" = 1 ]]; then
+  check_age
+  if [[ "$target" = s2-worker ]]; then
+    for file in "${s2_files[@]}"; do FILES+=(-f "$file"); done
+    # Consume the permit before Docker. An interrupted or failed invocation cannot be retried.
+    [[ ! -e "$s2_gate/closed" && ! -L "$s2_gate/closed" ]] || deny_existing "S2 放行已撤回"
+    mkdir -m 0700 -- "$s2_used" || deny_existing "无法消耗 S2 单次放行"
+  fi
+fi
 # 覆盖层（OVERLAY_ARGS，-f 对）追加在 base/dev 之后；--existing-only 时为空（只用调用方给的 -f 原叠加文件）。
 exec "${DOCKER[@]}" compose -p "$project" --project-directory "$ROOT/deploy/compose" --env-file "$ENV_FILE" "${FILES[@]}" "${OVERLAY_ARGS[@]}" "$@"

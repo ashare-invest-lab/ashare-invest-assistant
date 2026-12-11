@@ -14,10 +14,19 @@
 
 ## 安装
 
-1. 用 `docker inspect aia-local-worker-1` 的字段格式化输出取项目名、工作目录、原 env 文件及原叠加列表，记录 worker 旧镜像 ID 和只读卷。原 Compose 工具采用当前运行树的 `deploy/scripts/compose.sh`，以原标签顺序保留原有外部成交额层，S2 层放最后。保持原项目、镜像、配置和绑定；用 `config --services` 与 `config --hash worker` 核对解析，避免打印完整配置。
+1. 用 `docker inspect aia-local-worker-1` 的字段格式化输出取项目名、工作目录、原 env 文件及原叠加列表，记录 worker 旧镜像 ID 和只读卷。核对原三层与已审的维护入口一致，并用 `config --services` 与 `config --hash worker` 核对解析，只记录服务名和摘要。
 2. 以现役 worker 的本地镜像 ID 初始化。核对已有回执卷、S2 专用子目录和 `aia-local_s2_tdx_client` 原料卷。回滚已保留的卷和目录经名称、权限核对后可复用。只创建缺失的原料卷或子目录。用一次性 `--network none --pull never --user 0:0` 容器挂已有 `aia-local_aia_receipts`，仅在卷根初始化 `s2-tdx-client`（root:root、0755）。写入器以 `volume-subpath=s2-tdx-client` 访问该子目录，并取得专用原料卷的写挂载。worker 保留原回执卷只读挂载，并独占 S2 原料的服务端只读挂载。采用固定的宿主安装路径，校验写入器、调度包装器及临时 Compose 层与 PR 头一致。
-3. 通过受控入口以原三层加 S2 层执行 `up -d --no-deps --pull never --no-build --force-recreate worker`。根据过滤后的容器元数据复核 worker 新 ID、同镜像、健康与两处只读挂载，其余容器 ID 与启动时刻逐一维持原样。重建或核验失败时先停用定时入口，按原三层回滚 worker，查健康并报 BLOCKED。
+3. 按「一次性 worker 维护」执行并撤回放行。根据过滤后的容器元数据复核 worker 新 ID、同镜像、健康与两处只读挂载，其余容器 ID 与启动时刻逐一维持原样。
 4. 安装调度脚本到与回执写入脚本相同的固定目录。按下节先保持禁用。已有手工回执留档，既有 S1 和用户派生保持原入口。验收使用合成输入，生产写入从下一次符合窗口的定时调用开始。
+
+## 一次性 worker 维护（17:06 MST 裁定）
+
+由原有凭据维护身份执行。固定工作树是 `/mnt/f/ashare-invest-assistant/.worktrees/main-live`，外部成交额层为现役 worker 标签中编排者保全的 `release-after-bj/amount-evidence-env.compose.yml` 绝对路径。入口只接受项目和卷前缀 `aia-local`、dev 配置、本地原后端镜像。正向依次使用 base、dev、原外部成交额、S2 四层，回滚使用前三层。两方向都固定转发一次 `up -d --no-deps --pull never --no-build --force-recreate worker`。
+
+1. 审核通过后，由原维护身份准备 `/var/lib/aia-maintenance` 和其下 `s2-worker-1210`，均为 root 所有的 0700 真实目录；并在子目录保存 root 所有的 0400 `forward.ready`，内容为审核快照里的原 worker 镜像 ID（单行 `sha256:…`，LF 结尾）。先从卡中核对被审核的八容器元数据。使用运行树内已核定的入口，或在该运行树目录用绝对路径调用经核定的工具，再附 `--stack-cwd`。
+2. 正式摘要首行为 `forward-v1|<建立摘要的 Unix 秒>|s2-worker|aia-local|<原后端镜像 ID>`。后接已审核的八行 `服务|完整容器 ID|完整镜像 ID|StartedAt`，顺序为 api、worker、beat、signal-rt、ingest、postgres、redis、nginx。用 LF 分隔并保留末尾 LF，再做 SHA-256。沿用既有 30 秒核验窗口。参数固定为 `--existing-only --forward-existing <秒> <摘要> s2-worker-recreate-1210`。入口在转发前原子建立 `forward.used`，正向放行即刻消耗。进程失败或超时也不得重发。
+3. 正向通过时，由原维护身份立即在同一目录建立 root 所有的 0700 `closed` 目录，并保留 `forward.used`。核对这两项再报告撤回。关闭后受控入口的 mutating 命令恢复为原 nginx 重建及后端 restart。
+4. 正向失败时先停用定时入口。若正向卡已消耗，保全报错现场并按原始七个其他容器的 ID、镜像、启动时刻复核，记下此刻 worker 身份。由原维护身份新增与正向同格式、同原镜像 ID 的 `restore.ready`。以 `restore-v1` 生成新的摘要，worker 已无容器时该行固定为 `worker|missing|-|-`，并使用 `--existing-only --restore-existing <秒> <摘要> s2-worker-recreate-1210`。只回滚 worker，核对原三层、同镜像、只读回执卷及健康，保留数据卷。回滚也仅一次。若正向尚未消耗、任何原对象核验失败或回滚失败，停下并报 BLOCKED。收尾建立 `closed`，保留两方向标记和回执。
 
 ## WSL 用户级定时
 
