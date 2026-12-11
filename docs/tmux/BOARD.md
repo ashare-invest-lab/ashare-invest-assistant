@@ -681,3 +681,5 @@ DAILY-MISS-1211｜DONE｜两只（MISS_A／MISS_B）17:15 例行 P1 实发均得
 - 2026-12-11 06:35 MST | PR #948（EXTERN-STUDY-LAST5@40858faf）已开并盯 CI；OPS-SMALL-BATCH@3aab88bd 本地就绪交 ai.0 非作者实跑复核，ai.3（Ctx 86%）写交接轮换
 - 2026-12-11 06:43 MST | ai.3 已写完第 8 节交接并轮换至顶层 /mnt/f 新会话就位（400K 0% ctx），待 ai.0 复核完 OPS-SMALL-BATCH 即推送
 - 2026-12-11 06:43 MST | ai.7 急查 #947 旧头 5a002e96 4 片 10 例红灯定位两处向后兼容签名（_transport_evidence 缺默认 clock 与 daily.py 无条件传关键字参数撞既有替身/mock），新头 f0447ad1 未改必撞同红；已急令 ai.4 收妥 C2 漏等修复后立即在 #947 本地实跑该 4 文件转绿并快进推 FIX2（省去 15m 空等）
+- 2026-12-11 06:46 MST | OPS-SMALL-BATCH@3aab88bd 经 ai.0 非作者实跑抓出 2 项边界必改（milestone-sync 全量 *.lock 枚举与目录校验、publish.lock 失败诊断加戳），已派新会话 ai.3 本地修妥补测
+- 2026-12-11 06:46 MST | PR #948（EXTERN-STUDY-LAST5@40858faf）经 Kimi 核验抓出 5 项事实/行号校正（review-kimi.md），返修单卡已备妥待 ai.7 收口 #947 差量核验后快进推送；Kimi（46% ctx）写交接轮换
