@@ -484,11 +484,15 @@ def test_owned_daily_qfq_exact_cross_page_scaling_after_dividend_and_bonus(
 ) -> None:
     """B1 regression: dividend + bonus published chain yields exact cross-page equality without tail drift."""
     monkeypatch.setattr(owned_daily_read, "_now", lambda: stamp(D2, 35))
-    # Pure unit check: factor/base == 1/2 with repeating Decimal representation must not drift.
+    # Pure unit check: factor/base == 1/2 with repeating Decimal representation must not drift,
+    # and >28-digit terminating decimal (1 / 2^45 = 1 / 35184372088832) must not round under default prec=28.
     f_prev = Decimal("1.111111111111111111111111111")
     f_base = Decimal("2.222222222222222222222222222")
     assert Decimal(owned_daily_read._scale_price(Decimal("9.0000"), f_prev, f_base)) == Decimal("4.5000")
     assert owned_daily_read._scale_price(Decimal("4.5000"), f_base, f_base) == "4.5000"
+    exact_2_45 = owned_daily_read._scale_price(Decimal("1"), Decimal("1"), Decimal("35184372088832"))
+    assert exact_2_45 == "0.000000000000028421709430404007434844970703125"
+    assert Decimal(exact_2_45) * Decimal("35184372088832") == Decimal("1")
 
     # Real PG published chain: cash dividend on D1 (10.00 -> 9.00) + 10-for-10 bonus on D2 (9.00 -> 4.50).
     # HFQ close stays 10.00 across [PREV, D1, D2], giving factor(D1)=10/9 and factor(D2)=20/9 (ratio = 1/2).

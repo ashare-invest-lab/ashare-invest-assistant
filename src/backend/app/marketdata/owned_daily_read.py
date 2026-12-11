@@ -173,7 +173,9 @@ def _scale_price(value: Decimal, factor: Decimal, base: Decimal) -> str:
     if den == 1:
         places = max(twos, fives)
         scaled = exact.numerator * (5 ** (places - fives)) * (2 ** (places - twos))
-        return format(Decimal(scaled).scaleb(-places), "f")
+        sign = 1 if scaled < 0 else 0
+        digits = tuple(int(c) for c in str(abs(scaled)))
+        return format(Decimal((sign, digits, -places)), "f")
     return format(Decimal(exact.numerator) / Decimal(exact.denominator), "f")
 
 
