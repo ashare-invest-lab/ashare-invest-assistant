@@ -1209,3 +1209,8 @@ ai.3 不换 mcode，改为 Antigravity 的 Gemini 4 Carbon high：`agy --dangero
 ## 2026-12-11 01:56 MST SYNC8080-1211B 忙标记裁定（编排者）
 - 选①：runtime/stack-busy-G-OPS-MAIRUI-FULLMKT-1201.txt 判过期（12-01 全市场补采已结束、无相关进程）。ai.0 先 `ps` 再确认一次无相关进程，原样 mv 到 runtime/stale/（不删、不改内容），记录前后 ls 与时间到结果文件，然后继续同步 65350545，再做 3 次麦蕊只读真调（按 21:28 节与 #939 入口）。
 - 防再犯：同步前列 stack-busy-* 写成同步脚本/runbook 的机械检查（有标记且无对应进程→报 DECIDE，不自动删），随下次 runbook 小改一并入库。
+
+## 2026-12-11 02:52 MST S2-C2 出口优先级裁定（编排者）
+- 选 A：仅收盘阶段、当日日线例行已就绪且无例行在途时，复权取数传 P1；出口规则 0 改动，HALT／限额不碰，P0 仍优先。
+- Kimi 两处小修（措辞收窄、测试替身与真实 outbox 矩阵）、拒因改记 mairui_egress_busy、方案上篇同步 4 行，一并并入 C2 修单，不另开单。
+- 验收必含：日线未就绪或有例行在途时仍走 P2 并正确记 mairui_egress_busy（不误记证照不可用）的用例。
