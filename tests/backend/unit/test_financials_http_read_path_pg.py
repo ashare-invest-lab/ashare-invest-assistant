@@ -144,7 +144,7 @@ def _values(body: dict[str, Any]) -> list[tuple[str, str | None, str | None]]:
 def test_the_same_user_reads_both_parent_net_profits(world: SimpleNamespace) -> None:
     body = _get(world, A, as_of=READY, limit="40")
     assert _values(body) == [
-        (THIS.isoformat(), "100", None),
+        (THIS.isoformat(), "100", "25"),
         (LAST.isoformat(), "80", None),
     ]
     assert (body["security_code"], body["name"]) == (STOCK, f"fictional {STOCK}")
@@ -158,12 +158,17 @@ def test_the_same_user_reads_both_parent_net_profits(world: SimpleNamespace) -> 
     # Only the parent net profit has a qualified number; every other field is named as missing.
     missing = [gap["key"] for gap in body["gaps"]]
     assert missing == [
-        f"financials.{period}.{field}"
-        for period in (THIS, LAST)
-        for field in (
-            "revenue", "revenue_yoy_pct", "net_profit_yoy_pct", "deducted_net_profit", "eps",
-            "bvps", "roe_pct", "gross_margin_pct", "debt_ratio_pct", "operating_cash_flow",
+        key
+        for key in (
+            f"financials.{period}.{field}"
+            for period in (THIS, LAST)
+            for field in (
+                "revenue", "revenue_yoy_pct", "net_profit_yoy_pct", "deducted_net_profit", "eps",
+                "bvps", "roe_pct", "gross_margin_pct", "debt_ratio_pct", "operating_cash_flow",
+            )
         )
+        # This year's figure is derived from last year's visible version, so it is no gap.
+        if key != f"financials.{THIS}.net_profit_yoy_pct"
     ]
     assert {gap["reason"] for gap in body["gaps"]} == {"no_source"}
     assert body["data_status"] == "partial"
@@ -188,13 +193,13 @@ def test_the_cutoff_decides_which_values_were_obtained(world: SimpleNamespace) -
     assert none["data_status"] == "unavailable"
     assert [(gap["key"], gap["reason"]) for gap in none["gaps"]] == [("financials", "no_source")]
     # Without a cutoff the route reads as of now, which is after all the evidence.
-    assert _values(_get(world, A))[:1] == [(THIS.isoformat(), "100", None)]
-    assert _values(_get(world, A, as_of=READY, limit="1")) == [(THIS.isoformat(), "100", None)]
+    assert _values(_get(world, A))[:1] == [(THIS.isoformat(), "100", "25")]
+    assert _values(_get(world, A, as_of=READY, limit="1")) == [(THIS.isoformat(), "100", "25")]
 
 
 def test_another_user_reads_only_that_user_s_own_rows(world: SimpleNamespace) -> None:
     assert _values(_get(world, B, as_of=READY)) == [
-        (THIS.isoformat(), "999", None),
+        (THIS.isoformat(), "999", "455"),
         (LAST.isoformat(), "180", None),
     ]
     stranger = _get(world, C, as_of=READY)

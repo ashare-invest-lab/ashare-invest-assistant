@@ -29,6 +29,7 @@ from app.common.errors import install_exception_handlers
 from app.config import Settings
 from app.db.tables.licences import mairui_egress_limits, user_data_licences
 from app.db.tables.market import (
+    daily_bars,
     financial_report_versions,
     reader_ingest_receipts,
     raw_payloads,
@@ -39,7 +40,7 @@ from app.db.tables.ops import ingest_request_log
 from app.db.tables.research import watchlist_items
 from app.ingest import daily_lists, egress, fund_flow_raw, income_statement_raw as income
 from app.marketdata.daily_finality import BEIJING
-from app.marketdata import financial_report_receipts
+from app.marketdata import daily_snapshot, financial_report_receipts
 from app.reports import service
 from app.reports.models import DailyReport
 from app.workers import daily, jobs
@@ -66,6 +67,13 @@ SHA256 = hashlib.sha256(PAYLOAD).hexdigest()
 FAILURE = b'{"message":"synthetic failure"}'
 MISSING = "refused=income_statement_scope_missing missing=owner,licence,endpoint,security,not_before,expires_at,max_calls"
 LATER = dt.timedelta(minutes=10)  # past the shared pause the exit writes after a failure
+OTHER_PATH = f"/hsstock/financial/income/{OTHER}/"
+ROWS_OTHER = (
+    {"jzrq": "2025-09-30", "plrq": "2025-10-31", "gsmgsyzzdjlr": "80"},
+    {"jzrq": "2026-09-30", "plrq": "2026-10-30", "gsmgsyzzdjlr": "100"},
+)
+PAYLOAD_OTHER = (" \n" + json.dumps(ROWS_OTHER, indent=2) + "\n").encode()
+SHA256_OTHER = hashlib.sha256(PAYLOAD_OTHER).hexdigest()
 
 
 def _fields(line: str) -> dict[str, str]:
@@ -203,6 +211,15 @@ def world(pg_engine, monkeypatch, tmp_path, capsys) -> Iterator[SimpleNamespace]
 
     w.run, w.dispatch = run, dispatch
     w.clock = lambda: w.now
+
+    def run_all(*args: str) -> tuple[int, list[str]]:
+        """Every line the command printed; a batch prints one line per security."""
+        rc = cli.COMMANDS["income-statement-raw"](
+            list(args), engine=pg_engine, settings=cfg, clock=w.clock
+        )
+        return rc, capsys.readouterr().out.strip().splitlines()
+
+    w.run_all = run_all
 
     def ledger() -> tuple[int, int, int, int, int]:
         """Attempt rows, markers, receipts, versions and the shared provider charge."""
@@ -614,3 +631,191 @@ def test_the_command_opens_its_own_engine(world: SimpleNamespace, monkeypatch) -
     assert requested is not None and abs((requested - real).total_seconds()) < 600
     assert probe == []  # the halt directory was probed and left as it was
     assert _values(w.get(user)) == [("2026-09-30", "0"), ("2025-09-30", "-13.25")]
+
+
+def test_a_batch_captures_each_authorised_security_once(world: SimpleNamespace) -> None:
+    """``--codes``: one request and one durable attempt per authorised security, then nothing."""
+    w = world
+    user, licence = w.owner()
+    w.scope(user, licence, code=..., codes=[STOCK, OTHER], max_calls=2)
+    w.reply = lambda number: ("ok", PAYLOAD if number == 1 else PAYLOAD_OTHER)
+    rc, lines = w.run_all("capture", "--codes", f"{STOCK},{OTHER}")
+    assert rc == 0, lines
+    assert [_fields(line)["code"] for line in lines] == [STOCK, OTHER]
+    first, second = (_fields(line) for line in lines)
+    assert (first["sha256"], first["inserted"], first["revised"], first["unchanged"]) == (
+        SHA256, "2", "0", "0",
+    )
+    assert (second["sha256"], second["inserted"], second["revised"], second["unchanged"]) == (
+        SHA256_OTHER, "2", "0", "0",
+    )
+    assert w.calls == [(PATH, ""), (OTHER_PATH, "")]
+    # Each security committed its own attempt before its own request went out.
+    assert w.seen == [(1, 1), (1, 1)]
+    assert w.ledger() == (2, 2, 2, 4, 2)
+    # The same batch again sends nothing: the per-security ledger is durable.
+    rc, lines = w.run_all("capture", "--codes", f"{STOCK},{OTHER}")
+    assert rc == 1 and len(lines) == 2, lines
+    assert [_fields(line)["refused"] for line in lines] == [
+        "income_statement_budget_exhausted", "income_statement_budget_exhausted",
+    ]
+    assert len(w.calls) == 2 and w.ledger() == (2, 2, 2, 4, 2)
+    # Both receipts are the owner's own, one per security.
+    assert _values(w.get(user)) == [("2026-09-30", "0"), ("2025-09-30", "-13.25")]
+    assert _values(w.get(user, OTHER)) == [("2026-09-30", "100"), ("2025-09-30", "80")]
+
+
+def test_a_batch_reports_one_security_refusal_and_goes_on(world: SimpleNamespace) -> None:
+    """A refusal that concerns one security alone is reported for it; the batch goes on."""
+    w = world
+    user, licence = w.owner()
+    w.scope(user, licence, code=..., codes=[STOCK, UNSEEDED], max_calls=2)
+    rc, lines = w.run_all("capture", "--codes", f"{STOCK},{UNSEEDED}")
+    assert rc == 1 and len(lines) == 2, lines
+    assert _fields(lines[0])["code"] == STOCK and _fields(lines[0])["sha256"] == SHA256
+    assert _fields(lines[1]) == {
+        "source": "mairui", "dataset": "financial_report", "code": UNSEEDED,
+        "refused": "income_statement_security_unknown",
+    }
+    assert len(w.calls) == 1 and w.ledger() == (1, 1, 1, 2, 1)
+
+
+def test_a_batch_stops_when_the_protection_window_opens(world: SimpleNamespace) -> None:
+    """The window is read again before every security, and a gate refusal stops the batch."""
+    w = world
+    user, licence = w.owner()
+    w.now = dt.datetime.combine(DAY, dt.time(17, 9, 58), BEIJING)
+    w.scope(user, licence, code=..., codes=[STOCK, OTHER], max_calls=2)
+    rc, lines = w.run_all("capture", "--codes", f"{STOCK},{OTHER}")
+    assert rc == 1 and len(lines) == 2, lines
+    assert _fields(lines[0])["code"] == STOCK
+    assert lines[1].startswith("refused=income_statement_protected_window")
+    assert len(w.calls) == 1 and w.ledger() == (1, 1, 1, 2, 1)
+
+
+def test_a_batch_never_starts_inside_the_closing_protection_window(world: SimpleNamespace) -> None:
+    """An open day's closing window is [17:10, 17:45); the single-security command is untouched."""
+    w = world
+    user, licence = w.owner()
+
+    def at(hour: int, minute: int, second: int = 0, day: dt.date = DAY) -> dt.datetime:
+        return dt.datetime.combine(day, dt.time(hour, minute, second), BEIJING)
+
+    def probe(moment: dt.datetime) -> tuple[int, list[str]]:
+        w.now = moment
+        w.scope(user, licence, code=..., codes=[STOCK], max_calls=1)
+        return w.run_all("capture", "--codes", STOCK)
+
+    # The window's first instant is inside it.
+    rc, lines = probe(at(17, 10))
+    assert rc == 1 and len(lines) == 1, lines
+    assert lines[0].startswith("refused=income_statement_protected_window")
+    assert w.calls == [] and w.ledger() == (0, 0, 0, 0, 0)
+    # One second earlier is outside it.
+    rc, lines = probe(at(17, 9, 59))
+    assert rc == 0 and len(lines) == 1, lines
+    assert _fields(lines[0])["code"] == STOCK and len(w.calls) == 1
+    # The last instant inside it, then the first one outside.
+    rc, lines = probe(at(17, 44, 59))
+    assert rc == 1 and lines[0].startswith("refused=income_statement_protected_window")
+    assert len(w.calls) == 1
+    rc, lines = probe(at(17, 45))
+    assert rc == 0 and _fields(lines[0])["code"] == STOCK and len(w.calls) == 2
+    # A closed day has no closing window.
+    closed = DAY - dt.timedelta(days=2)
+    assert closed.weekday() >= 5
+    rc, lines = probe(at(17, 20, day=closed))
+    assert rc == 0 and _fields(lines[0])["code"] == STOCK and len(w.calls) == 3
+    # The single-security command keeps the behaviour it always had inside the window.
+    w.now = at(17, 20)
+    w.scope(user, licence)
+    rc, out, line = w.run("capture", "--code", STOCK)
+    assert rc == 0 and out["code"] == STOCK, line
+    assert len(w.calls) == 4
+
+
+def test_a_batch_authorisation_shape_is_refused(world: SimpleNamespace) -> None:
+    """``codes`` names one to fifty distinct SH or SZ securities, and never more calls."""
+    w = world
+    user, licence = w.owner()
+    # More than fifty securities: only the five fictional codes may be named here.
+    listed = [STOCK] * 51
+    for changes in (
+        {"codes": [STOCK]},  # the security comes as one or the other, never both
+        {"code": ..., "codes": []},
+        {"code": ..., "codes": [STOCK, STOCK]},
+        {"code": ..., "codes": ["999991.BJ"]},
+        {"code": ..., "codes": STOCK},
+        {"code": ..., "codes": [STOCK, OTHER], "max_calls": 3},
+        {"code": ..., "codes": listed},
+    ):
+        w.scope(user, licence, **changes)
+        rc, lines = w.run_all("capture", "--codes", STOCK)
+        assert rc == 1 and lines == ["refused=income_statement_scope_invalid"], (changes, lines)
+    assert w.calls == [] and w.ledger() == (0, 0, 0, 0, 0)
+    # The single-security shape is exactly what it was.
+    w.scope(user, licence)
+    assert w.run("capture", "--code", STOCK)[0] == 0
+
+
+def test_batch_arguments_name_securities_and_grant_nothing(world: SimpleNamespace) -> None:
+    """The arguments ask for securities; an authorisation they do not match sends nothing."""
+    w = world
+    user, licence = w.owner()
+    w.scope(user, licence, code=..., codes=[STOCK, OTHER], max_calls=2)
+    many = ",".join([STOCK] * 51)  # more than fifty securities, from the fictional five
+    for asked, reason in (
+        (f"{STOCK},{UNSEEDED}", "income_statement_security_mismatch"),
+        (f"{STOCK},{STOCK}", "income_statement_codes_duplicated"),
+        ("", "income_statement_codes_invalid"),
+        ("999991", "income_statement_code_invalid"),
+        (many, "income_statement_codes_invalid"),
+    ):
+        rc, lines = w.run_all("capture", "--codes", asked)
+        assert rc == 1 and len(lines) == 1, (asked, lines)
+        assert _fields(lines[0])["refused"] == reason, (asked, lines)
+    assert w.calls == [] and w.ledger() == (0, 0, 0, 0, 0)
+    # One target or the other: never both, never neither.
+    for argv in (("capture", "--code", STOCK, "--codes", OTHER), ("capture",)):
+        with pytest.raises(SystemExit):
+            w.run_all(*argv)
+
+
+def test_the_owned_snapshot_reads_financials_at_the_fixed_report_cutoff(
+    world: SimpleNamespace, monkeypatch
+) -> None:
+    """Financial point-in-time stays at 17:30, whatever the bars' own cutoff allows."""
+    w = world
+    user, licence = w.owner()
+    item = {
+        "feature_key": "f.np_yoy_latest", "key": "f.np_yoy_latest", "unit": "pct",
+        "value": "25",
+    }
+    seen: list[tuple[uuid.UUID, uuid.UUID | None, tuple[str, ...], dt.datetime]] = []
+
+    def scalars(conn, owner, licence_id, codes, *, as_of) -> dict[str, list[dict[str, Any]]]:
+        seen.append((owner, licence_id, tuple(codes), as_of))
+        return {STOCK: [item]}
+
+    monkeypatch.setattr(daily_snapshot, "latest_np_yoy_scalars", scalars)
+    with w.engine.begin() as conn:
+        conn.execute(update(securities).where(securities.c.code == STOCK).values(board="main"))
+        conn.execute(insert(daily_bars).values(
+            code=STOCK, trade_date=DAY, adj_type="none", source="mairui",
+            source_licence_id=licence, is_suspended=False,
+            fetched_at=dt.datetime.combine(DAY, dt.time(17, 20), BEIJING),
+            open=8, high=8, low=8, close=8, pre_close=8, volume=100, amount=800,
+        ))
+    evening = dt.datetime.combine(DAY, dt.time(23, 0), BEIJING)
+    fixed = dt.datetime.combine(DAY, dt.time(17, 30), BEIJING)
+    with w.engine.begin() as conn:
+        source, issues = daily_snapshot.prepare_owned_snapshot(conn, user, DAY, now=evening)
+    assert issues == () and source is not None
+    assert seen == [(user, licence, (STOCK,), fixed)]
+    assert source.items["instruments"][0]["scalars"] == [item]
+    with w.engine.begin() as conn:
+        recovered, issues = daily_snapshot.prepare_owned_snapshot(
+            conn, user, DAY, now=evening, post_close_bar_recovery=True,
+        )
+    assert issues == () and recovered is not None
+    assert seen[-1][3] == fixed

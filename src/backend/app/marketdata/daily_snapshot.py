@@ -24,6 +24,7 @@ from app.features.horizon_zero_events import identifier, stamp
 from app.marketdata.daily_bars import TDX_LOCAL_SOURCE, daily_universe
 from app.marketdata.daily_finality import BACKFILL_LATEST_START, final_at
 from app.marketdata.daily_finality import FINAL_AFTER as FINAL_AFTER
+from app.marketdata.owned_financial_versions import latest_np_yoy_scalars
 from app.replay.baseline import manifest_hash
 from app.reports.service import covered
 
@@ -218,6 +219,7 @@ def _instrument(
     board: str,
     bars: list[dict[str, Any]],
     gaps: list[dict[str, str]],
+    scalars: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     return {
         "security_code": code,
@@ -229,6 +231,7 @@ def _instrument(
         "amount_unit": "CNY",
         "bars": bars,
         "gaps": gaps,
+        "scalars": list(scalars or []),
     }
 
 
@@ -365,6 +368,10 @@ def prepare_owned_snapshot(
     day_cutoff = same_day_bar_cutoff(
         trade_date, now, post_close_bar_recovery=post_close_bar_recovery,
     )
+    # Financial point-in-time never widens with the bars: it stays at the report window.
+    financial_scalars = latest_np_yoy_scalars(
+        conn, owner, active, codes, as_of=report_bar_cutoff(trade_date, now)
+    )
 
     def bar_cutoff(row: object) -> dt.datetime:
         if (
@@ -420,7 +427,9 @@ def prepare_owned_snapshot(
             elif _has_ohlc(row):
                 bars.append(_bar_item(row))
                 included_dates.append(row.trade_date)
-        instruments.append(_instrument(code, str(board), bars, gaps))
+        instruments.append(
+            _instrument(code, str(board), bars, gaps, financial_scalars.get(code, []))
+        )
 
     omitted.sort(key=lambda row: row["security_code"])
     issues = tuple(sorted({row["issue"] for row in omitted}))

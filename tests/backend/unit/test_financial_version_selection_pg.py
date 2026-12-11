@@ -27,8 +27,12 @@ from app.db.tables.market import (
 )
 from app.marketdata import financial_report_receipts as receipts
 from app.marketdata import owned_readers as readers
-from app.marketdata.owned_financial_versions import select_financial_versions
+from app.marketdata.owned_financial_versions import (
+    latest_np_yoy_scalars,
+    select_financial_versions,
+)
 from app.marketdata.subresource_read import project_read
+from app.reports import dimensions
 from app.schemas.enums import DataProvider, DataStatus, GapReason, ReportPeriod
 from sqlalchemy import Connection, Engine, text
 
@@ -332,14 +336,15 @@ def test_read_financials_projects_the_periods_and_names_what_is_missing(
     assert (item.period_end, item.report_period, item.announce_date, item.available_from) == (
         Q3, ReportPeriod.Q3, DISCLOSED, dt.date(2026, 10, 28),
     )
+    # Both periods of the pair are visible, so the comparison figure is a qualified number.
     assert (item.is_restated, item.net_profit, item.net_profit_yoy_pct, item.revenue) == (
-        False, Decimal("100"), None, None,
+        False, Decimal("100"), Decimal("25"), None,
     )
-    # Each field without a qualified number is named; the comparison figure is one of them.
+    # Each field without a qualified number is named.
     assert [gap.key for gap in stock.gaps] == [
         f"financials.{Q3}.{name}"
         for name in readers._FINANCIAL_UNITS
-        if name != "net_profit"
+        if name not in {"net_profit", "net_profit_yoy_pct"}
     ]
     assert {gap.message for gap in stock.gaps} == {"缺少合格数值"}
     assert stock.data_as_of == _obtained(SECOND_DAY)
@@ -350,5 +355,125 @@ def test_read_financials_projects_the_periods_and_names_what_is_missing(
     assert (reads[UNKNOWN].coverage, reads[UNKNOWN].items) == ("unavailable", ())
     [projected] = project_read(stock, FinancialPeriodShape)["items"]
     assert (projected["period_end"], projected["net_profit"], projected["net_profit_yoy_pct"]) == (
-        "2026-09-30", "100", None,
+        "2026-09-30", "100", "25",
     )
+
+
+def _scalars(
+    conn: Connection, owner: uuid.UUID, licence: uuid.UUID, as_of: dt.datetime, *codes: str
+) -> dict[str, list[dict[str, Any]]]:
+    return latest_np_yoy_scalars(conn, owner, licence, codes or (STOCK,), as_of=as_of)
+
+
+def _dimension(
+    conn: Connection, items: list[dict[str, Any]], cutoff: dt.datetime
+) -> tuple[Any, str | None, dt.datetime | None, list[dict[str, str]], dict[str, Any]]:
+    """The daily-report scalar reader, with the catalog entry this feature declares."""
+    return dimensions.scalar(
+        conn,
+        {
+            "cutoff": cutoff,
+            "day": cutoff.astimezone(readers.BEIJING).date(),
+            "registry": {"f.np_yoy_latest": {"unit": "pct"}},
+            "scalars": items,
+        },
+        "f.np_yoy_latest",
+    )
+
+
+def test_the_latest_figure_carries_both_periods_and_their_provenance(
+    isolated_pg: Engine, evidence: SimpleNamespace
+) -> None:
+    with isolated_pg.connect() as conn:
+        versions = {v.period_end: v for v in _select(conn, evidence.licence, READY)}
+        [item] = _scalars(conn, evidence.owner, evidence.licence, READY)[STOCK]
+        value, unit, at, gaps, basis = _dimension(conn, [item], READY)
+    current, prior = versions[Q3], versions[LAST_Q3]
+    figure = current.values["net_profit_yoy_pct"]
+    assert (figure.value, figure.unit) == (Decimal("25"), "pct")
+    assert figure.dependency_available_at == (current.available_at, prior.available_at)
+    assert (item["feature_key"], item["key"], item["unit"], item["value"]) == (
+        "f.np_yoy_latest", "f.np_yoy_latest", "pct", "25",
+    )
+    assert item["basis"] == {
+        "period": Q3.isoformat(),
+        "plrq": DISCLOSED.isoformat(),
+        "versions": [current.version_id, prior.version_id],
+        "pit_basis": "next_trading_day(plrq) 09:30",
+        "calc_version": "np-yoy-pit-v1",
+        "first_seen_at": max(current.first_seen_at, prior.first_seen_at).isoformat(),
+        "available_from": max(current.available_at, prior.available_at).isoformat(),
+    }
+    assert item["available_at"] == item["basis"]["available_from"]
+    # The report reader proves the seven keys and returns the figure without a gap.
+    assert (value, unit, gaps, basis) == ("25", "pct", [], item["basis"])
+    assert at is not None
+
+
+def test_a_missing_or_non_positive_prior_period_is_an_upstream_null(
+    isolated_pg: Engine, market: Engine
+) -> None:
+    with isolated_pg.begin() as conn:
+        owner, lid = _owner(conn)
+        # This security has only this year's period: no prior period was ever obtained.
+        receipts.record_income_receipt(
+            conn, licence_id=lid, code=OTHER, body=_body(_row(Q3, DISCLOSED, "100")),
+            **_times(SECOND_DAY),
+        )
+        # This one's prior period reported no profit at all.
+        receipts.record_income_receipt(
+            conn, licence_id=lid, code=STOCK,
+            body=_body(_row(LAST_Q3, LAST_DISCLOSED, "0"), _row(Q3, DISCLOSED, "100")),
+            **_times(THIRD_DAY),
+        )
+    with isolated_pg.connect() as conn:
+        items = latest_np_yoy_scalars(conn, owner, lid, (STOCK, OTHER), as_of=READY)
+        _, _, _, missing_gaps, _ = _dimension(conn, items[OTHER], READY)
+        _, _, _, zero_gaps, _ = _dimension(conn, items[STOCK], READY)
+    required = {
+        "period", "plrq", "versions", "pit_basis", "calc_version", "first_seen_at", "available_from",
+    }
+    for item, reason in (
+        (items[OTHER][0], "prior_period_unavailable"),
+        (items[STOCK][0], "prior_net_profit_not_positive"),
+    ):
+        assert item["value"] is None and item["basis"]["null_reason"] == reason
+        # The provenance stays complete, so the report names the upstream reason.
+        assert required <= item["basis"].keys()
+        assert all(item["basis"][key] for key in required)
+    assert [gap["message"] for gap in missing_gaps] == ["六维事实缺口：upstream_null_reason"]
+    assert [gap["message"] for gap in zero_gaps] == ["六维事实缺口：upstream_null_reason"]
+
+
+def test_a_statement_captured_after_the_report_window_stays_out_of_it(
+    isolated_pg: Engine, evidence: SimpleNamespace
+) -> None:
+    late = dt.datetime(2026, 11, 30, 10, tzinfo=UTC)  # 18:00 Beijing, after the 17:30 window
+    with isolated_pg.begin() as conn:
+        receipts.record_income_receipt(
+            conn, licence_id=evidence.licence, code=OTHER,
+            body=_body(_row(LAST_Q3, LAST_DISCLOSED, "80"), _row(Q3, DISCLOSED, "100")),
+            requested_at=late, received_at=late + MINUTE, ingested_at=late + 6 * MINUTE,
+        )
+    window = dt.datetime.combine(dt.date(2026, 11, 30), dt.time(17, 30), readers.BEIJING)
+    with isolated_pg.connect() as conn:
+        assert _scalars(conn, evidence.owner, evidence.licence, window, OTHER) == {}
+        later = _scalars(
+            conn, evidence.owner, evidence.licence, window + dt.timedelta(hours=2), OTHER
+        )
+    assert [item["value"] for item in later[OTHER]] == ["25"]
+
+
+def test_a_later_disclosure_replaces_the_figure_from_its_own_evidence_on(
+    isolated_pg: Engine, evidence: SimpleNamespace
+) -> None:
+    with isolated_pg.begin() as conn:
+        receipts.record_income_receipt(
+            conn, licence_id=evidence.licence, code=STOCK,
+            body=_body(_row(Q3, LATER_DISCLOSED, "101")), **_times(THIRD_DAY),
+        )
+    with isolated_pg.connect() as conn:
+        [item] = _scalars(conn, evidence.owner, evidence.licence, READY)[STOCK]
+    # The restated current period replaces the figure; the prior period stays as it was.
+    assert item["value"] == "26.25"
+    assert item["basis"]["plrq"] == LATER_DISCLOSED.isoformat()

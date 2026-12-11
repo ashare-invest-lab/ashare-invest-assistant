@@ -29,14 +29,14 @@ import json
 import os
 import re
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Final
 
 from sqlalchemy import Connection, Engine, delete, func, insert, select, update
 
-from app.db.tables.market import raw_payloads, securities
+from app.db.tables.market import raw_payloads, securities, trading_calendar
 from app.db.tables.ops import ingest_request_log
 from app.ingest import daily_bars, daily_lists, egress
 from app.ingest.core import IngestCore
@@ -44,6 +44,7 @@ from app.ingest.state import Priority
 from app.ingest.upstream import Signal
 from app.marketdata import financial_report_receipts
 from app.marketdata.daily_bars import _approved_owners
+from app.marketdata.daily_finality import BEIJING
 from app.marketdata.daily_snapshot import active_licence_id
 from app.marketdata.financial_report_receipts import (
     IncomeReceiptError,
@@ -60,6 +61,11 @@ AUTHORIZATION = Path("/run/aia/receipts/mairui-financial-income.json")
 HALT = Path("/run/aia/state/halt/mairui-financial-income.HALTED")
 CODE = re.compile(r"[0-9]{6}\.(SH|SZ)")
 CALLS_PER_RUN: Final = 1
+#: The batch shape names at most this many securities, each requested at most once.
+MAX_CODES: Final = 50
+#: An open day's closing protection window; a batch never starts a request inside it.
+PROTECTED_START: Final = dt.time(17, 10)
+PROTECTED_END: Final = dt.time(17, 45)
 #: What the authorisation has to name; the balance is judged apart so that its absence is said.
 IDENTITY_FIELDS: Final[frozenset[str]] = frozenset(
     {
@@ -74,6 +80,22 @@ IDENTITY_FIELDS: Final[frozenset[str]] = frozenset(
     }
 )
 MISSING_ITEMS: Final = "owner,licence,endpoint,security,not_before,expires_at,max_calls"
+#: The identity every authorisation names; the security comes as ``code`` or as ``codes``.
+_BASE_FIELDS: Final[frozenset[str]] = IDENTITY_FIELDS - {"code"}
+#: Refusals about the whole authorisation or the shared gates; a batch stops at them.
+_FATAL: Final[frozenset[str]] = frozenset(
+    {
+        "income_statement_scope_missing",
+        "income_statement_scope_invalid",
+        "income_statement_scope_changed",
+        "income_statement_scope_not_yet_valid",
+        "income_statement_scope_expired",
+        "income_statement_endpoint_mismatch",
+        "income_statement_balance_unproven",
+        "income_statement_halted",
+        "income_statement_protected_window",
+    }
+)
 
 
 class IncomeStatementError(ValueError):
@@ -85,13 +107,24 @@ class IncomeStatementError(ValueError):
         super().__init__(reason)
 
 
+class BatchStoppedError(IncomeStatementError):
+    """A refusal about the authorisation or the shared gates stopped the batch.
+
+    What the batch had already captured stays reported: the outcomes are carried here.
+    """
+
+    def __init__(self, reason: str, outcomes: tuple[Outcome, ...], **shown: object) -> None:
+        self.outcomes = outcomes
+        super().__init__(reason, **shown)
+
+
 @dataclass(frozen=True)
 class Scope:
     user_id: uuid.UUID
     licence_id: uuid.UUID
     authorization_id: uuid.UUID
     endpoint: str
-    code: str
+    codes: tuple[str, ...]
     not_before: dt.datetime
     expires_at: dt.datetime
     max_calls: int
@@ -112,6 +145,16 @@ class Captured:
     sha256: str
 
 
+@dataclass(frozen=True)
+class Outcome:
+    """What one requested security left behind; a refusal names its fixed reason."""
+
+    code: str
+    captured: Captured | None
+    refused: str | None
+    shown: tuple[tuple[str, object], ...] = ()
+
+
 def _uuid(value: str) -> uuid.UUID:
     return uuid.UUID(value)
 
@@ -128,24 +171,38 @@ def scope() -> Scope:
         d = json.loads(raw)
         if len(raw) > 8192 or not isinstance(d, dict):
             raise ValueError
-        if not IDENTITY_FIELDS <= set(d) <= IDENTITY_FIELDS | {"max_calls"}:
+        if not _BASE_FIELDS <= set(d) <= _BASE_FIELDS | {"code", "codes", "max_calls"}:
+            raise ValueError
+        if ("code" in d) == ("codes" in d):
+            # The security comes as one ``code`` or as a list of ``codes``, never both.
             raise ValueError
         if d["kind"] != KIND or not all(
-            isinstance(d[field], str) for field in IDENTITY_FIELDS - {"kind"}
+            isinstance(d[field], str) for field in _BASE_FIELDS - {"kind"}
         ):
             raise ValueError
+        if "code" in d:
+            if not isinstance(d["code"], str):
+                raise ValueError
+            codes: tuple[str, ...] = (d["code"],)
+        else:
+            listed = d["codes"]
+            if not isinstance(listed, list) or not all(isinstance(item, str) for item in listed):
+                raise ValueError
+            codes = tuple(listed)
         grant = Scope(
             _uuid(d["user_id"]),
             _uuid(d["licence_id"]),
             _uuid(d["authorization_id"]),
             d["endpoint"],
-            d["code"],
+            codes,
             dt.datetime.fromisoformat(d["not_before"]),
             dt.datetime.fromisoformat(d["expires_at"]),
             0,
         )
         if (
-            not CODE.fullmatch(grant.code)
+            any(not CODE.fullmatch(code) for code in grant.codes)
+            or len(set(grant.codes)) != len(grant.codes)
+            or not 1 <= len(grant.codes) <= MAX_CODES
             or grant.not_before.tzinfo is None
             or grant.expires_at.tzinfo is None
             or grant.not_before >= grant.expires_at
@@ -158,6 +215,9 @@ def scope() -> Scope:
     balance = d.get("max_calls")
     if type(balance) is not int or balance < 0:
         raise IncomeStatementError("income_statement_balance_unproven")
+    if "codes" in d and balance > len(grant.codes):
+        # A batch never holds more calls than the securities it names.
+        raise IncomeStatementError("income_statement_scope_invalid")
     return replace(grant, max_calls=balance)
 
 
@@ -189,7 +249,7 @@ def _check_halt() -> None:
 
 def _bound(conn: Connection, grant: Scope, code: str, now: dt.datetime) -> None:
     """The security is the authorised one; the owner is approved and holds that licence now."""
-    if code != grant.code:
+    if code not in grant.codes:
         raise IncomeStatementError("income_statement_security_mismatch")
     stock = conn.execute(
         select(securities.c.code).where(securities.c.code == code, securities.c.type == "stock")
@@ -202,14 +262,14 @@ def _bound(conn: Connection, grant: Scope, code: str, now: dt.datetime) -> None:
         raise IncomeStatementError("income_statement_licence_mismatch")
 
 
-def _identity(grant: Scope) -> dict[str, str]:
+def _identity(grant: Scope, code: str) -> dict[str, str]:
     return {
         "source": "mairui",
         "dataset": DATASET,
         "endpoint": ENDPOINT,
         "owner": str(grant.user_id),
         "licence": str(grant.licence_id),
-        "code": grant.code,
+        "code": code,
         "authorization": str(grant.authorization_id),
     }
 
@@ -239,28 +299,88 @@ def _budget(grant: Scope, used: int) -> None:
         )
 
 
+def _attempts_for(conn: Connection, grant: Scope, code: str) -> int:
+    """Attempts the pre-send ledger holds for this authorisation and this security."""
+    used = conn.scalar(
+        select(func.count())
+        .select_from(raw_payloads)
+        .where(
+            raw_payloads.c.endpoint == ENDPOINT,
+            raw_payloads.c.body["scope_id"].astext == str(grant.authorization_id),
+            raw_payloads.c.body["request"]["code"].astext == code,
+        )
+    )
+    return int(used or 0)
+
+
+def _batch_budget(grant: Scope, used: int, used_code: int) -> None:
+    """Each authorised security is requested once, and never beyond the proven balance."""
+    if used_code or used >= grant.max_calls:
+        raise IncomeStatementError(
+            "income_statement_budget_exhausted", used=used, max_calls=grant.max_calls
+        )
+
+
+def _spent_for(grant: Scope, code: str) -> Callable[[Connection], None]:
+    """This security's own budget, read from the durable ledger before anything is sent."""
+
+    def spent(conn: Connection) -> None:
+        _batch_budget(grant, _attempts(conn, grant), _attempts_for(conn, grant, code))
+
+    return spent
+
+
+def _requested(codes: Sequence[str], grant: Scope) -> tuple[str, ...]:
+    """What this run asks for: authorised securities, well formed, and each asked once."""
+    requested = tuple(codes)
+    if not 1 <= len(requested) <= MAX_CODES:
+        raise IncomeStatementError("income_statement_codes_invalid", count=len(requested))
+    if len(set(requested)) != len(requested):
+        raise IncomeStatementError("income_statement_codes_duplicated")
+    for code in requested:
+        if not CODE.fullmatch(code):
+            raise IncomeStatementError("income_statement_code_invalid")
+        if code not in grant.codes:
+            raise IncomeStatementError("income_statement_security_mismatch")
+    return requested
+
+
+def _refuse_protected_window(conn: Connection, now: dt.datetime) -> None:
+    """An open day's closing protection window: no batch request starts inside it."""
+    local = now.astimezone(BEIJING)
+    if not PROTECTED_START <= local.time() < PROTECTED_END:
+        return
+    if not conn.scalar(
+        select(trading_calendar.c.is_open).where(trading_calendar.c.date == local.date())
+    ):
+        return
+    raise IncomeStatementError(
+        "income_statement_protected_window",
+        now=now.isoformat(),
+        window=f"{PROTECTED_START.isoformat()}-{PROTECTED_END.isoformat()}",
+    )
+
+
 def _reflects(secret: str, raw: bytes, body: object) -> bool:
     return secret.encode() in raw or secret in json.dumps(body, default=str, ensure_ascii=False)
 
 
-def capture_income_statement(
-    engine: Engine, core: IngestCore, code: str, clock: Callable[[], dt.datetime]
+def _capture(
+    engine: Engine, core: IngestCore, grant: Scope, code: str,
+    clock: Callable[[], dt.datetime], *, spent: Callable[[Connection], None],
 ) -> Captured:
     """#657's income statement request and the shared exit, with a durable attempt and receipt."""
-    grant = scope()
-    if not CODE.fullmatch(code):
-        raise IncomeStatementError("income_statement_code_invalid")
     now = clock()
     _window(grant, now)
     _check_halt()
     with engine.connect() as conn:
         # Said before any lease, pacing or admission: an authorisation never sends twice.
-        _budget(grant, _attempts(conn, grant))
+        spent(conn)
         _bound(conn, grant, code, now)
     with egress.single_egress(engine) as lease:
         if lease is None:
             raise IncomeStatementError("income_statement_shared_egress_busy")
-        identity = _identity(grant)
+        identity = _identity(grant, code)
         key = _key(identity)
         marker, attempt = uuid.uuid4(), uuid.uuid4()
         details: dict[str, object] = {"request": identity, "scope_id": str(grant.authorization_id)}
@@ -283,7 +403,7 @@ def capture_income_statement(
             with engine.begin() as conn:
                 _bound(conn, grant, code, moment)
                 # The ledger row is committed before the wire, under the same lease.
-                _budget(grant, _attempts(conn, grant))
+                spent(conn)
                 conn.execute(
                     insert(ingest_request_log).values(
                         id=attempt,
@@ -445,3 +565,49 @@ def capture_income_statement(
             arrived,
             digest,
         )
+
+
+def capture_income_statement(
+    engine: Engine, core: IngestCore, code: str, clock: Callable[[], dt.datetime]
+) -> Captured:
+    """One authorised security, exactly as #657 wrote it: one request, one attempt."""
+    grant = scope()
+    if not CODE.fullmatch(code):
+        raise IncomeStatementError("income_statement_code_invalid")
+    return _capture(
+        engine, core, grant, code, clock,
+        spent=lambda conn: _budget(grant, _attempts(conn, grant)),
+    )
+
+
+def capture_income_statements(
+    engine: Engine, core: IngestCore, codes: Sequence[str], clock: Callable[[], dt.datetime]
+) -> tuple[Outcome, ...]:
+    """Each authorised security once, outside an open day's closing protection window.
+
+    Every security reserves its own durable attempt under the shared exit before its request,
+    so a re-run spends nothing twice. A refusal that concerns this security alone is reported
+    for it and the batch goes on; a refusal about the authorisation or the shared gates stops it
+    as :class:`BatchStoppedError`, which still carries what was captured before the stop.
+    """
+    grant = scope()
+    requested = _requested(codes, grant)
+    _window(grant, clock())
+    _check_halt()
+    with engine.connect() as conn:
+        _refuse_protected_window(conn, clock())
+    outcomes: list[Outcome] = []
+    for code in requested:
+        try:
+            with engine.connect() as conn:
+                _refuse_protected_window(conn, clock())
+            captured = _capture(engine, core, grant, code, clock, spent=_spent_for(grant, code))
+        except IncomeStatementError as exc:
+            if exc.reason in _FATAL:
+                raise BatchStoppedError(exc.reason, tuple(outcomes), **exc.shown) from None
+            outcomes.append(Outcome(code, None, exc.reason, tuple(exc.shown.items())))
+        except egress.EgressDenied as exc:
+            outcomes.append(Outcome(code, None, exc.code))
+        else:
+            outcomes.append(Outcome(code, captured, None))
+    return tuple(outcomes)
