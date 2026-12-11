@@ -517,3 +517,4 @@ DEPLOY-8080-BE-RETRY-ACCEPT-1210｜PASS｜同步 e6babf98 到 ebf7414f；库 005
 2026-12-10 22:25 MST｜ROLES v2.2 生效（orch/tmux-direction@899deb46、1cd42c04）｜已读照办｜编排者修 4 处小口径后生效，v1 存档；按新 ROLES 调度，无需回报。组长交接改为常备滚动：handoff/ai5-1210.md 第六节已更新（在途 8 项、通道与坑）。
 2026-12-10 22:20 MST｜DAILY-ADJ-S2-T-DECODER-A（PR #937@bafb0371）｜MERGED｜ai.6（send id=d80153d3）同头 25 过／1 跳过／0 红＋ai.0 非作者 PASS，--match-head-commit 合入 05:20:55Z，main → da5624dc。21:12 节①完成（默认不切换、S1 现链不动）。SYNC8080-1210D 目标仍为 b66990ef（#937 opt-in 默认关，下一轮同步带上）。放行 #932 v4.1 推送（send id=5bf3883a），ai.6 盯。
 2026-12-10 22:21 MST｜DAILY-ADJ-S2-DEPLOY-WSL-FIX-1210（PR #936@65935b94）｜同头全绿｜ai.6（send id=e6327816）25 过／1 跳过／0 红；ai.4 只复核放行一项后合入。同时放行 ai.4 推 PROBE-ENTRY 76bb1956（CI 席 #938、#932 v4.1、PROBE-ENTRY）。ai.1 v4.1 放行消息交叉，已补发。
+2026-12-10 22:23 MST｜LEAD-SWITCH（ai.5）｜DONE｜qwatch 自动切 gemini-4-carbon-high（Claude 5h=5% 周=53%），上下文与 ai:0.5 回执地址保留；已直报编排者。
