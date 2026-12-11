@@ -159,4 +159,20 @@ grep -F 'exec docker run' "$wrapper" >/dev/null || fail '回执包装器被改�
 if grep -qE '\bstamp\b' "$writer" "$wrapper"; then fail '时间戳逻辑不应进入写入器'; fi
 ok '写入器与回执包装器未改，输出行仍为纯原因码'
 
+# 12. a publish.lock that cannot be opened (a directory here) fails with a stamped
+#     scheduler diagnostic of its own; the writer is never called.
+install="$(new_install lockdir)"; clock="$(fake_clock lockdir 202612111705)"; state="$(new_state lockdir)"
+mkdir -p "$state/publish.lock"
+export FAKE_ARGS="$tmp/args-lockdir" FAKE_STDOUT='s2_tdx_client: source_not_updated' FAKE_STDERR='' FAKE_RC=0
+run_schedule "$install" "$clock" --once "$state" /abs/gbbq /abs/cal.json
+[[ $rc == 1 ]] || fail "publish.lock 打不开时退出码 $rc，预期 1：$output"
+[[ -n "$output" ]] || fail 'publish.lock 打不开时没有任何诊断输出'
+while IFS= read -r line; do
+  [[ "$line" =~ $stamp_re ]] || fail "调度器诊断行缺少时间戳：$line"
+done <<< "$output"
+[[ "$output" == *publish.lock* ]] || fail "诊断未提到 publish.lock：$output"
+[[ ! -e "$FAKE_ARGS" ]] || fail '锁打不开仍调用了写入器'
+[[ ! -e "$state/last-minute" ]] || fail '锁打不开仍写了 last-minute'
+ok 'publish.lock 打不开：调度器自身诊断带时间戳、退出码 1、不调用写入器'
+
 printf 's2 tdx client schedule selftest: %s passed\n' "$passed"

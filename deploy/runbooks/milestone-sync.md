@@ -65,28 +65,81 @@ git diff 2dbfdee origin/main -- deploy/compose/
 
 以下命令由编排者和 DS 在用户电脑、用户本人批准的维护窗口执行。本单不执行。
 
-1. 进入 `main-live` 工作树，先核对当前维护窗口。`/workspace/team/runtime` 取自 `restart-guard.sh` 默认值，`stack-busy-*.txt` 的文件名约定未验证。检查 `/workspace/team/runtime/stack-busy-*.txt`、`/workspace/team/runtime/mairui-backfill.lock` 以及 `/run/aia/state/halt/`。任一 busy 或 backfill 锁存在就停止。HALT 目录和其中的文件只读检查，不移动、不删除、不解除。
+1. 进入 `main-live` 工作树，先核对当前维护窗口。`/workspace/team/runtime` 取自 `restart-guard.sh` 默认值，`stack-busy-*.txt` 的文件名约定未验证。检查 `/workspace/team/runtime/stack-busy-*.txt`、`/workspace/team/runtime/` 下任意 `*.lock`（含 `mairui-backfill.lock`）以及 `/run/aia/state/halt/`。任一 busy 标记或任一 `*.lock` 存在就停止。HALT 目录和其中的文件只读检查，不移动、不删除、不解除。
 
-   同步前先跑下面这段只读机械检查。它只列目录、读标记内容和列进程，不启动容器、不改任何文件。本机运行目录是 `/mnt/f/workspace/team/runtime`，其余机器按 `AIA_RUNTIME_LOCK_DIR` 或 `restart-guard.sh` 默认值取值。
+   同步前先跑下面这段只读机械检查。它先验证探查目录存在且可读可遍历，再列出全部 `stack-busy-*.txt` 与全部 `*.lock`（含 `mairui-backfill.lock` 和任意其他 `*.lock`）、只读列出 `/run/aia/state/halt/`、读标记内容并列进程；不启动容器、不改任何文件。本机运行目录是 `/mnt/f/workspace/team/runtime`，其余机器按 `AIA_RUNTIME_LOCK_DIR` 或 `restart-guard.sh` 默认值取值。检查在子 shell 里执行：探查目录不存在、不可读或不可遍历，HALT 路径不是目录或不可读，标记不可读，或 `ps` 失败，都会打印诊断并以非 0 退出码停手，不会与「目录里没有标记和锁」混为同一种结果。
 
    ```bash
    runtime="${AIA_RUNTIME_LOCK_DIR:-/workspace/team/runtime}"   # 本机：/mnt/f/workspace/team/runtime
-   ls -l -- "$runtime"/stack-busy-*.txt "$runtime/mairui-backfill.lock" 2>/dev/null
-   ls -l /run/aia/state/halt/ 2>/dev/null
-   for marker in "$runtime"/stack-busy-*.txt; do
-     [ -e "$marker" ] || continue
-     printf '%s\n' "== $marker"
-     cat -- "$marker"
-   done
-   ps -eo pid,lstart,args
+   halt=/run/aia/state/halt
+   (
+     # 1) 探查目录必须存在且可读可遍历；任一不满足即打印诊断并返回非 0。
+     if [ ! -d "$runtime" ]; then
+       printf '预检失败：运行目录不存在：%s\n' "$runtime" >&2
+       exit 3
+     fi
+     if [ ! -r "$runtime" ] || [ ! -x "$runtime" ]; then
+       printf '预检失败：运行目录不可读或不可遍历：%s\n' "$runtime" >&2
+       exit 3
+     fi
+
+     # 2) 列出全部 stack-busy-*.txt 并读出内容；标记不可读即停手。
+     markers=0
+     for marker in "$runtime"/stack-busy-*.txt; do
+       [ -e "$marker" ] || continue
+       markers=$((markers + 1))
+       printf '%s\n' "== $marker"
+       if [ ! -r "$marker" ]; then
+         printf '预检失败：标记不可读：%s\n' "$marker" >&2
+         exit 3
+       fi
+       ls -l -- "$marker"
+       cat -- "$marker"
+     done
+     if [ "$markers" -eq 0 ]; then printf '无 stack-busy 标记：%s\n' "$runtime"; fi
+
+     # 3) 列出全部 *.lock（mairui-backfill.lock 与任意其他 *.lock 都算），不只回补锁。
+     locks=0
+     for lock in "$runtime"/*.lock; do
+       [ -e "$lock" ] || continue
+       locks=$((locks + 1))
+       printf '%s\n' "== $lock"
+       ls -l -- "$lock"
+     done
+     if [ "$locks" -eq 0 ]; then printf '无 *.lock：%s\n' "$runtime"; fi
+
+     # 4) HALT 只读：存在就只列目录；不存在也显式打一行，不静默吞错。
+     if [ -e "$halt" ] && [ ! -d "$halt" ]; then
+       printf '预检失败：HALT 路径存在但不是目录：%s\n' "$halt" >&2
+       exit 3
+     fi
+     if [ -d "$halt" ]; then
+       if [ ! -r "$halt" ] || [ ! -x "$halt" ]; then
+         printf '预检失败：HALT 目录不可读或不可遍历：%s\n' "$halt" >&2
+         exit 3
+       fi
+       printf '%s\n' "== $halt（只读列出）"
+       ls -l -- "$halt"/
+     else
+       printf 'HALT 目录不存在：%s\n' "$halt"
+     fi
+
+     # 5) 进程列表，用来核对标记和锁对应的任务进程。
+     printf '%s\n' '== 进程列表'
+     ps -eo pid,lstart,args
+   )
+   rc=$?
+   printf '预检退出码：%s（0 ＝ 目录可读、枚举完成；非 0 ＝ 停手，不得进入第 2 步）\n' "$rc"
+   (exit "$rc")
    ```
 
    按输出逐条判定，不得跳过：
 
-   - 没有 `stack-busy-*` 标记、也没有 `mairui-backfill.lock`：继续第 2 步。
+   - 预检退出码非 0（运行目录不存在、不可读或不可遍历；HALT 路径不是目录或不可读；标记不可读；`ps` 失败）：停手，不得继续第 2 步，也不得当作「没有标记和锁」。先修正路径或权限，仍失败就报 `DECIDE`。
+   - 预检退出码为 0，没有任何 `stack-busy-*` 标记，也没有任何 `*.lock`（含 `mairui-backfill.lock`）：继续第 2 步。
    - 发现任一 `stack-busy-*` 标记：先读标记里的操作者、开始时间、目标提交和预计结束时间，再用上面的 `ps` 输出查对应任务进程。查得到进程就停手，等对方释放后再开始。查不到对应进程也一律停手，报 `DECIDE` 由编排者裁定是否原样 `mv` 到 `runtime/stale/`（不删、不改内容，移动前后的 `ls` 与时间记入结果文件）；执行者不得自行判定过期，严禁删除或改写他人标记。
-   - 存在 `mairui-backfill.lock` 或其他 `*.lock`：停止。`restart-guard.sh` 只检查 `*.lock`，不检查 `stack-busy-*`，所以上面的标记检查不能省略，也不能用 `restart-guard.sh` 代替。
-   - `/run/aia/state/halt/` 只读查看，不移动、不删除、不解除。
+   - 存在任一 `*.lock`（含 `mairui-backfill.lock` 与任意其他 `*.lock`）：停止。`restart-guard.sh` 只检查 `*.lock`，不检查 `stack-busy-*`，所以上面的标记检查不能省略，也不能用 `restart-guard.sh` 代替。
+   - `/run/aia/state/halt/` 只读查看，不移动、不删除、不解除。预检会显式打印该目录是否存在，不静默跳过。
 
 2. 写入维护标记并保留内容，例如 `/workspace/team/runtime/stack-busy-T-O131.txt`。记录操作者、开始时间、目标提交和预计结束时间。
 3. 记录旧状态。至少保存 `git -C main-live rev-parse HEAD`、postgres 容器的镜像名和 digest、`SELECT version_num FROM public.alembic_version` 的结果。不要把口令写入记录。
