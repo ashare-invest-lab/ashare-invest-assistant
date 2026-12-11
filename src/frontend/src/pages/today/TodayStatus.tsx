@@ -1,11 +1,16 @@
 import { labelOf } from '../../lib/explanations';
 /** T-F34：today 页顶部状态条、账户总览（A1/A2）、日报缺口行与无候选信号空态（契约 today-view.md §2） */
 import { Link } from 'react-router';
+import type { AllPages } from '../../api/strategyQueries';
+import type { StrategyInstance } from '../../api/strategyTypes';
 import type { CachedTodayResponse, DailyReport } from '../../api/types';
 import { fmtNum, pctClass, signed } from '../../lib/format';
+import {
+  INSTANCE_LIST_INCOMPLETE, INSTANCE_READ_ERROR, NO_SIGNAL_YET, summarizeInstances,
+} from '../../lib/signalEmptyState';
 import { ArchivedValuation } from '../../features/daily/ArchivedValuation';
 import { safeInternalRoute } from './todayRoutes';
-import { A1_TEXT, R2_TEXT, S4_SIGNALS_UPDATED, STATE_TEXT, hasSuggestion, type GlobalState, type ReportGapView } from './todayView';
+import { A1_TEXT, GAP_CODES, R2_TEXT, S4_SIGNALS_UPDATED, STATE_TEXT, hasSuggestion, type GlobalState, type ReportGapView } from './todayView';
 
 const reportLink = (date: string) => <Link to={`/daily-reports/${encodeURIComponent(date)}`} data-testid="today-status-report-link">查看日报 ›</Link>;
 
@@ -59,6 +64,9 @@ export function ReportGaps({ view }: { view: ReportGapView }) {
         <li key={l.text} data-testid="report-gap-general">
           <span>{l.text}</span>
           {l.route ? <> <Link className="small" to={l.route} data-testid="report-gap-route">去处理 ›</Link></> : null}
+          {l.text === GAP_CODES.active_instances_missing.text ? (
+            <> <Link className="small" to="/strategies">去策略库 ›</Link> <Link className="small" to="/strategy-cards">阅读策略知识卡 ›</Link></>
+          ) : null}
         </li>
       ))}
       {view.securities.map((s) => (
@@ -77,7 +85,35 @@ export function ReportGaps({ view }: { view: ReportGapView }) {
   );
 }
 
+export interface InstancesQueryState {
+  isPending: boolean;
+  isError: boolean;
+  isSuccess: boolean;
+  data: AllPages<StrategyInstance> | undefined;
+}
+
 /** R2：所有 focus 行都没有候选信号，且全局状态为 S9 */
-export function NoSignals() {
-  return <div className="muted small today-empty" data-testid="today-no-signals">{R2_TEXT}</div>;
+export function NoSignals({ instances }: { instances: InstancesQueryState }) {
+  let detail;
+  if (instances.isError) {
+    detail = `（${INSTANCE_READ_ERROR}）`;
+  } else if (instances.isPending || !instances.isSuccess || !instances.data) {
+    detail = '（正在核对策略实例状态…）';
+  } else {
+    const s = summarizeInstances(instances.data);
+    if (s.confirmedZeroActive) {
+      detail = (
+        <>
+          （当前没有运行中的策略实例{s.pausedOrProposedCount > 0 ? `，另有 ${s.pausedOrProposedCount} 个已暂停或待确认实例` : ''}）{' '}
+          <Link to="/strategies">去策略库 ›</Link> · <Link to="/strategy-cards">阅读策略知识卡 ›</Link>
+          {s.pausedOrProposedCount > 0 ? <> · <Link to="/strategy-instances">查看我的策略实例 ›</Link></> : null}
+        </>
+      );
+    } else if (s.activeCount > 0) {
+      detail = `（已有 ${s.activeCount}${s.truncated ? '+' : ''} 个运行中的策略实例，${NO_SIGNAL_YET}）`;
+    } else {
+      detail = <>（{INSTANCE_LIST_INCOMPLETE}） <Link to="/strategy-instances">查看我的策略实例 ›</Link></>;
+    }
+  }
+  return <div className="muted small today-empty" data-testid="today-no-signals">{R2_TEXT}{detail}</div>;
 }

@@ -3,6 +3,7 @@ import type { ColumnsType } from 'antd/es/table';
 import type { ReactNode } from 'react';
 import { Link } from 'react-router';
 import { useDailyReport, useToday } from '../../api/queries';
+import { useStrategyInstances } from '../../api/strategyQueries';
 import { QuoteStreamFallback } from '../../components/QuoteStreamFallback';
 import { securityTypeOf, type CachedTodayFocusRow, type CachedTodayResponse } from '../../api/types';
 import { ActionBadge, ConsensusBadge, DataStatusTag, ErrorBox, Loading } from '../../components/common';
@@ -94,20 +95,22 @@ export function TodayPage() {
   // T-F34：只有 daily_report.status 为 ready 时才请求 /daily-reports/{date}（其余状态不请求，避免 404）
   const reportDate = q.data ? reportDateToFetch(q.data) : undefined;
   const rq = useDailyReport(reportDate);
+  const t = q.data;
+  // T-F34 全局状态（契约 §2.1）：先看不依赖日报的 S1–S5；日报 ready 时由日报 gaps 判 S6–S8/S9；日报未取回前不判定
+  const report = t && reportDate && rq.data ? rq.data : null;
+  const reportFaults = report?.gaps.filter((g) => g.reason !== 'suspended') ?? [];
+  const reportSuspensions = report?.gaps.filter((g) => g.reason === 'suspended') ?? [];
+  const pre = t ? preReportState(t) : null;
+  // §7 ③：S9 只能来自日报判定（ready 且读取成功）；未 ready 且前置状态都不命中（如 15:00 前）时不判定，不显示状态条与 R2
+  const state: GlobalState | null = t ? (pre ?? (report ? reportState({ gaps: reportFaults }) : null)) : null;
+  const needInstances = Boolean(t && state === 'S9' && !hasSuggestion(t));
+  const iq = useStrategyInstances(needInstances);
   if (q.isLoading) return <Loading />;
   // 评审 M1：只有一次都没拿到数据时才整页报错；轮询失败时保留已有数据，只在顶部显示错误条
-  if (!q.data) return <div className="page-scroll"><ErrorBox error={q.error ?? new Error('加载失败')} /></div>;
-  const t = q.data;
+  if (!t) return <div className="page-scroll"><ErrorBox error={q.error ?? new Error('加载失败')} /></div>;
   const range = t.market.regime_position_range;
   const rec = Object.hasOwn(RECONCILIATION, t.reconciliation.status) ? RECONCILIATION[t.reconciliation.status] : { text: '未知状态', color: undefined };
   const dr = t.daily_report;
-  // T-F34 全局状态（契约 §2.1）：先看不依赖日报的 S1–S5；日报 ready 时由日报 gaps 判 S6–S8/S9；日报未取回前不判定
-  const report = reportDate && rq.data ? rq.data : null;
-  const reportFaults = report?.gaps.filter((g) => g.reason !== 'suspended') ?? [];
-  const reportSuspensions = report?.gaps.filter((g) => g.reason === 'suspended') ?? [];
-  const pre = preReportState(t);
-  // §7 ③：S9 只能来自日报判定（ready 且读取成功）；未 ready 且前置状态都不命中（如 15:00 前）时不判定，不显示状态条与 R2
-  const state: GlobalState | null = pre ?? (report ? reportState({ gaps: reportFaults }) : null);
   const names = new Map([...(report?.stocks ?? []).map((x) => [x.security_code, x.name] as const), ...t.focus.items.map((r) => [r.security_code, r.name] as const)]);
   const reportGaps = report ? buildReportGaps(reportFaults, state ?? 'S9', (c) => names.get(c) ?? null, new Set(t.data_gaps.items.map((g) => g.key))) : null;
   const reportGapCount = reportGaps ? reportGaps.securities.length + reportGaps.general.length : 0;
@@ -176,7 +179,7 @@ export function TodayPage() {
           aria-label="重点关注列表"
         />
       </Section>
-      {state === 'S9' && !hasSuggestion(t) ? <NoSignals /> : null}
+      {needInstances ? <NoSignals instances={iq} /> : null}
 
       <WatchlistSection />
 

@@ -5,10 +5,13 @@
  */
 import type { TView } from '../../api/types';
 import { DataStatusTag, GapNote } from '../../components/common';
+import { GAP_REASON } from '../../i18n/labels';
+import { labelOf } from '../../lib/explanations';
 import {
   T_VIEW_CHECKING, T_VIEW_UNAVAILABLE, availableBase, fmtDevPct, fmtShanghai, fmtShanghaiHm, isDec, notApplicableText, tViewHints, withThousands,
 } from './tViewModel';
 
+const COMPACT_UNAVAILABLE_REASONS = new Set(['no_source', 'user_input_missing']);
 const devClass = (v: string) => (v.trim().startsWith('-') ? 'down' : /^[+]?0*(\.0*)?$/.test(v.trim()) ? 'flat' : 'up');
 
 export function TViewCell({ code, t, nonTradingDay = false }: { code: string; t: TView | null | undefined; nonTradingDay?: boolean }) {
@@ -27,6 +30,15 @@ export function TViewCell({ code, t, nonTradingDay = false }: { code: string; t:
     );
   }
   if (t.data_status === 'unavailable') {
+    if (gaps.every((g) => COMPACT_UNAVAILABLE_REASONS.has(g.reason))) {
+      const details = gaps.map((g) => g.message || labelOf(GAP_REASON, g.reason) || '未知').filter(Boolean);
+      return (
+        <span className="muted small" data-testid={testId} data-state="unavailable">
+          {T_VIEW_UNAVAILABLE}
+          {details.length ? <span className="muted" data-testid={`${testId}-gaps`}>（{details.join('；')}）</span> : null}
+        </span>
+      );
+    }
     return (
       <span className="muted small" data-testid={testId} data-state="unavailable">
         {T_VIEW_UNAVAILABLE}

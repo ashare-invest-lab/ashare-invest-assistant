@@ -1,3 +1,4 @@
+import type { Gap } from '../../api/types';
 import { DIMENSION } from '../../i18n/labels';
 import { labelOf } from '../../lib/explanations';
 
@@ -96,4 +97,12 @@ export function isPlannedFeatureGap(
     return PLANNED_NO_PRODUCER.has(pair);
   }
   return false;
+}
+
+// Remove this predicate in the same PR that ships approved G-02 regime parameters.
+export function isPlannedMarketGap(gap: Gap): boolean {
+  return gap.reason === 'no_source'
+    && gap.key === 'market.regime'
+    && gap.message.includes('F25/G-02')
+    && gap.message.includes('参数未批准');
 }
