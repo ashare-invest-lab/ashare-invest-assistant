@@ -10,7 +10,6 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-
 from app.cli import adjustment_evidence as cli
 from app.ingest import adjustment_sources as sources
 from app.ingest import daily_bars, daily_lists, egress
@@ -64,7 +63,9 @@ class Probe:
         mp.setattr(cli.ingest, "master_key_present", lambda: False)
         mp.setattr(cli, "_approved_owners", lambda _: self.owners)
         mp.setattr(cli, "daily_universe", lambda *args: self.universe)
-        mp.setattr(sources, "active_licence_id", lambda *args: self.bound)
+        mp.setattr(sources, "active_licence_id", lambda *args, **kwargs: self.bound)
+        mp.setattr(sources.egress_limiter, "pause", lambda _: None)
+        mp.setattr(egress, "_check_operator_pause", lambda: None)
         mp.setattr(sources, "_halted", lambda *_, **__: self.uncertain)
         mp.setattr(daily_lists, "credential", self.credential)
         mp.setattr(daily_lists, "STOP", tmp_path / "STOP")

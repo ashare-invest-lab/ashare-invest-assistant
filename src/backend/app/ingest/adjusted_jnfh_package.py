@@ -394,6 +394,70 @@ def verify_jnfh_dependency_proof(
     ) == terms
 
 
+
+@dataclass(frozen=True)
+class PriceEdge:
+    prior: date
+    current: date
+    events: tuple[date, ...]
+    observed: Decimal
+    expected: Decimal
+    implied_ref: Decimal
+    expected_ref: Decimal
+
+    def audit(self) -> dict[str, object]:
+        return {
+            "prev_date": self.prior.isoformat(), "date": self.current.isoformat(),
+            "events": [d.isoformat() for d in self.events],
+            "observed_step": str(self.observed.quantize(_EVENT_QUANT)),
+            "expected_step": str(self.expected.quantize(_EVENT_QUANT)),
+            "implied_ref": str(self.implied_ref.quantize(_EVENT_QUANT)),
+            "expected_ref": str(self.expected_ref.quantize(_EVENT_QUANT)),
+            "diff_yuan": str(abs(self.implied_ref - self.expected_ref).quantize(_EVENT_QUANT)),
+        }
+
+
+def reconcile_price_edges(
+    days: Sequence[date],
+    pairs: Mapping[date, tuple[Decimal, Decimal, Decimal | None]],
+    events: Sequence[ParsedJnfhEvent | VerifiedJnfhEvent],
+    *, cumulative: bool = True,
+) -> list[PriceEdge]:
+    """Return unrounded per-edge factors after the observed ratios meet both tolerances."""
+    if not days or any(pairs[d][0] <= 0 or pairs[d][1] <= 0 for d in days):
+        raise ValueError("mairui_reconcile_mismatch")
+    ordered = sorted(events, key=lambda ev: (ev.ex_date, ev.event_digest))
+    steps = []
+    total_expected = Decimal(1)
+    limit = RECONCILE_TOLERANCE_YUAN
+    for prior, current in pairwise(days):
+        raw_prior, hfq_prior, _ = pairs[prior]
+        raw_cur, hfq_cur, pre_close = pairs[current]
+        observed = (hfq_cur / raw_cur) / (hfq_prior / raw_prior)
+        edge = [ev for ev in ordered if prior < ev.ex_date <= current]
+        expected_ref = raw_prior
+        for ev in edge:
+            expected_ref = ref_price(
+                expected_ref, ev.cash_per_share, ev.rights_price, ev.bonus_ratio, ev.rights_ratio,
+            )
+            if expected_ref <= 0:
+                raise ValueError("mairui_reconcile_mismatch")
+        expected = raw_prior / expected_ref
+        implied_ref = raw_prior / observed
+        if (abs(implied_ref - expected_ref) > limit
+                or (not edge and pre_close is not None and abs(pre_close - raw_prior) > limit)):
+            raise ValueError("mairui_reconcile_mismatch")
+        steps.append(PriceEdge(prior, current, tuple(ev.ex_date for ev in edge),
+                               observed, expected, implied_ref, expected_ref))
+        total_expected *= expected
+    if cumulative:
+        raw_first, hfq_first, _ = pairs[days[0]]
+        raw_last, hfq_last, _ = pairs[days[-1]]
+        ratio = (hfq_last / raw_last) / (hfq_first / raw_first) / total_expected
+        if abs(raw_first * ratio - raw_first) > limit or abs(raw_last / ratio - raw_last) > limit:
+            raise ValueError("mairui_reconcile_mismatch")
+    return steps
+
 def reconcile_bars(
     conn: Connection, *, code: str, licence_id: UUID,
     pkg: VerifiedJnfhPackage | None, seen: datetime,
@@ -457,35 +521,9 @@ def reconcile_bars(
         if idx == 0 or cal_days[idx - 1] not in paired:
             return None
 
-    edge_audits: list[dict[str, object]] = []
-    for prev_day, cur_day in pairwise(cal_days):
-        prev_raw, prev_hfq, _ = paired[prev_day]
-        cur_raw, cur_hfq, _ = paired[cur_day]
-        observed_step = (cur_hfq / cur_raw) / (prev_hfq / prev_raw)
-        edge_events = [ev for ev in effective if prev_day < ev.ex_date <= cur_day]
-        expected_step, expected_ref = Decimal(1), prev_raw
-        for ev in edge_events:
-            next_ref = ref_price(
-                expected_ref, ev.cash_per_share, ev.rights_price, ev.bonus_ratio, ev.rights_ratio
-            )
-            if next_ref <= 0:
-                return None
-            expected_step *= expected_ref / next_ref
-            expected_ref = next_ref
-        implied_ref = prev_raw / observed_step
-        diff_yuan = abs(implied_ref - expected_ref)
-        if diff_yuan > RECONCILE_TOLERANCE_YUAN:
-            return None
-        edge_audits.append(
-            {
-                "prev_date": prev_day.isoformat(),
-                "date": cur_day.isoformat(),
-                "events": [ev.ex_date.isoformat() for ev in edge_events],
-                "observed_step": str(observed_step.quantize(_EVENT_QUANT)),
-                "expected_step": str(expected_step.quantize(_EVENT_QUANT)),
-                "implied_ref": str(implied_ref.quantize(_EVENT_QUANT)),
-                "expected_ref": str(expected_ref.quantize(_EVENT_QUANT)),
-                "diff_yuan": str(diff_yuan.quantize(_EVENT_QUANT)),
-            }
-        )
-    return ReconciledSpan(cal_days, paired, effective, edge_audits)
+    closes = {day: (raw, hfq, None) for day, (raw, hfq, _) in paired.items()}
+    try:
+        edges = reconcile_price_edges(cal_days, closes, effective, cumulative=False)
+    except (ValueError, ArithmeticError):
+        return None
+    return ReconciledSpan(cal_days, paired, effective, [edge.audit() for edge in edges])
