@@ -44,7 +44,6 @@ JSON_LIMIT = 8 * 1024 * 1024
 ZIP_LIMIT = 16 * 1024 * 1024
 TIMEOUT_SECONDS = 60
 LIST_LIMIT = 100  # 运行列表一页的上限；不翻页
-MAX_CANDIDATES = 60  # 默认最多试这么多轮：近几轮可能因归档缺失被跳过
 TEST_DEFINITION = re.compile(r"^\s*(?:async\s+)?def\s+(test_\w+)", re.M)
 IDENTIFIER = re.compile(r"[0-9]+")
 REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -371,8 +370,10 @@ def collect_run(get, run: dict, out: Path, shards: int) -> str:
 def fetch(out: Path, *, count: int, shards: int, branch: str, repo: str | None,
           api: str = API, reader: Callable = api_reader,
           run_ids: Iterable[str] = ()) -> int:
-    """取最近 count 轮完整的；中间哪一轮不完整就跳过并报告，取不够 count 轮退出 1。
+    """取最近 count 轮完整的；哪一轮取不到或六片不齐，当场退出 1 并报是哪一轮，不跳过它凑数。
 
+    方案 §3.1「失败要响」：接口失败、归档缺失、六片不齐都算这次取数失败，不悄悄少算一轮；
+    取不够 count 轮也退出 1。
     给了 ``run_ids``（复算某张表时用）就只取这几轮，它们仍须在最近一页成功的 main push 里。
     ``reader`` 默认是真接口，离线单测用它换上假的。
     """
@@ -393,7 +394,7 @@ def fetch(out: Path, *, count: int, shards: int, branch: str, repo: str | None,
         query = f"branch={branch}&event=push&status=success&per_page=100"
         body = get(f"/actions/workflows/{WORKFLOW}/runs?{query}")
         listed = select_runs(body.get("workflow_runs", []), count=LIST_LIMIT, branch=branch)
-        candidates = listed[:MAX_CANDIDATES]
+        candidates = listed
         if wanted:
             by_id = {str(run["id"]): run for run in listed}
             missing = [run_id for run_id in wanted if run_id not in by_id]
@@ -406,18 +407,20 @@ def fetch(out: Path, *, count: int, shards: int, branch: str, repo: str | None,
         print(f"shard_durations: {error}", file=sys.stderr)
         return 1
     done: list[str] = []
-    problems: list[str] = []
     for run in candidates:
         try:
             done.append(collect_run(get, run, out, shards))
         except TableError as error:
-            problems.append(str(error))
+            for line in done:
+                print(line)
+            print(f"shard_durations: {error}", file=sys.stderr)
+            print("shard_durations: 这一轮没取全，这次取数失败；不拿其余的轮凑数，修好后重取",
+                  file=sys.stderr)
+            return 1
         if len(done) >= count:
             break
     for line in done:
         print(line)
-    for line in problems:
-        print("跳过 " + line, file=sys.stderr)
     if len(done) < count:
         print(f"shard_durations: 只取到 {len(done)} 轮，要 {count} 轮", file=sys.stderr)
         return 1

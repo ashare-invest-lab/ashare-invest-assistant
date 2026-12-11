@@ -384,19 +384,54 @@ def fetch_into(tmp_path: Path, monkeypatch, capsys, get: object, *, count: int,
     return code, captured.out, captured.err
 
 
-def test_fetch_skips_a_run_that_is_not_whole_and_reports_it(tmp_path, monkeypatch, capsys):
+def test_fetch_fails_at_a_run_that_is_not_whole_instead_of_skipping_it(tmp_path, monkeypatch,
+                                                                      capsys):
+    # 最新的 21 六片不齐；后面的 20、10 本来凑得够数，也不许拿它们凑。
     code, out, err = fetch_into(tmp_path, monkeypatch, capsys,
                                 fake_listing("21", "20", "10"), count=2)
-    assert code == 0
-    assert [line.split(" ")[1] for line in out.splitlines()] == ["20", "10"]
-    assert err.strip() == "跳过 运行 21：backend-shard (1) 没有成功"
-    assert sorted(path.name for path in (tmp_path / "out").iterdir()) == ["10", "20"]
+    assert code == 1 and out == ""
+    assert "运行 21：backend-shard (1) 没有成功" in err and "跳过" not in err
+    assert not (tmp_path / "out").exists()
 
 
-def test_fetch_fails_loudly_when_too_few_runs_are_whole(tmp_path, monkeypatch, capsys):
-    code, out, err = fetch_into(tmp_path, monkeypatch, capsys, fake_listing("21", "20"), count=2)
-    assert code == 1 and "运行 20 " in out
-    assert "跳过 运行 21" in err and "只取到 1 轮，要 2 轮" in err
+def test_fetch_stops_at_the_first_broken_run_and_asks_for_nothing_after_it(tmp_path, monkeypatch,
+                                                                          capsys):
+    # 列表按创建时间新的在前：20 齐全、11 缺片、10 齐全。取到 11 就停，10 不再碰。
+    listing = fake_listing("20", "11", "10")
+    asked: list[str] = []
+
+    def get(path: str, *, binary: bool = False):
+        asked.append(path)
+        return listing(path, binary=binary)
+
+    code, out, err = fetch_into(tmp_path, monkeypatch, capsys, get, count=2)
+    assert code == 1 and [line.split(" ")[1] for line in out.splitlines()] == ["20"]
+    assert "运行 11：backend-shard (1) 没有成功" in err
+    assert sorted(path.name for path in (tmp_path / "out").iterdir()) == ["20"]
+    assert not any("/runs/10/" in path for path in asked)
+
+
+def test_fetch_fails_when_one_run_hits_an_api_error_even_if_later_runs_fill_the_count(
+        tmp_path, monkeypatch, capsys):
+    # 评审探针：最新一轮的 jobs 接口 503，后面五轮都齐全——凑够了数也还是失败。
+    listing = fake_listing("61", "60", "50", "40", "30", "20")
+
+    def get(path: str, *, binary: bool = False):
+        if path.startswith("/actions/runs/61/"):
+            raise durations.TableError(f"接口 {path.split('?')[0]} 返回 503")
+        return listing(path, binary=binary)
+
+    code, out, err = fetch_into(tmp_path, monkeypatch, capsys, get, count=5)
+    assert code == 1 and out == ""
+    assert "/actions/runs/61/jobs" in err and "503" in err
+    assert BEARER not in err
+    assert not (tmp_path / "out").exists()
+
+
+def test_fetch_fails_loudly_when_too_few_runs_are_listed(tmp_path, monkeypatch, capsys):
+    code, out, err = fetch_into(tmp_path, monkeypatch, capsys, fake_listing("20", "10"), count=3)
+    assert code == 1 and "运行 20 " in out and "运行 10 " in out
+    assert "只取到 2 轮，要 3 轮" in err
 
 
 def test_fetch_reports_an_api_failure_and_writes_nothing(tmp_path, monkeypatch, capsys):
@@ -443,9 +478,18 @@ def test_fetch_still_refuses_a_named_run_that_is_not_whole(tmp_path, monkeypatch
     named = ("11", *NAMED[:4])
     code, out, err = fetch_into(tmp_path, monkeypatch, capsys, fake_listing(*named), count=5,
                                 run_ids=named)
-    assert code == 1
-    assert "跳过 运行 11：backend-shard (1) 没有成功" in err
-    assert "只取到 4 轮，要 5 轮" in err
+    assert code == 1 and out == ""
+    assert "运行 11：backend-shard (1) 没有成功" in err
+    assert not (tmp_path / "out").exists()
+
+
+def test_fetch_does_not_fill_a_named_list_past_a_broken_run(tmp_path, monkeypatch, capsys):
+    named = ("90", "11", "80", "70", "60")
+    code, out, err = fetch_into(tmp_path, monkeypatch, capsys, fake_listing(*named), count=5,
+                                run_ids=named)
+    assert code == 1 and [line.split(" ")[1] for line in out.splitlines()] == ["90"]
+    assert "运行 11：backend-shard (1) 没有成功" in err
+    assert [path.name for path in (tmp_path / "out").iterdir()] == ["90"]
 
 
 @pytest.mark.parametrize("value", ["1,2,3,4", "1,1,2,3,4", "1,2,3,4,x"])
