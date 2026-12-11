@@ -58,7 +58,7 @@ NAMES = dict(
 )
 
 
-def at(offset: int = 0, hour: int = 18, minute: int = 0) -> dt.datetime:
+def at(offset: int = 0, hour: int = 17, minute: int = 10) -> dt.datetime:
     return dt.datetime.combine(DAY + dt.timedelta(days=offset), dt.time(hour, minute), BEIJING)
 
 
@@ -100,6 +100,20 @@ def env(db_conn: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Any:
         .where(securities.c.code.in_(CODES))
         .values(listing_status="listed", risk_flag=None, field_sources={})
     )
+    for market, source in (("SH", "sse_list"), ("SZ", "szse_list")):
+        sid = conn.scalar(insert(master_snapshots).values(
+            source=source, url="synthetic:exchange-list", fetched_at=at(-1),
+            trade_date=DAY - dt.timedelta(days=1), row_count=2,
+            sha256=uuid.uuid4().hex * 2, parse_status="ok",
+        ).returning(master_snapshots.c.id))
+        conn.execute(insert(listing), [
+            {
+                "code": code, "listing_status": "listed", "reason": "exchange_list",
+                "valid_from": DAY - dt.timedelta(days=1), "recorded_at": at(-1),
+                "snapshot_id": sid,
+            }
+            for code in CODES if code.endswith("." + market)
+        ])
     for offset in range(-1, 5):
         conn.execute(
             pg_insert(trading_calendar)
@@ -155,16 +169,10 @@ def flags(
     )
 
 
-def test_real_queue_worker_persistence_pit_and_consumer(
-    env: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_split_source_persistence_pit_and_consumer(env: Any) -> None:
     e = env
-    monkeypatch.setattr(
-        jobs, "_mairui_delivery", lambda *_: delivery({**NAMES, CODES[0]: "*ST合成智芯"})
-    )
-    assert jobs.beat_slots(e.settings, client=e.redis, now=at()) == [TASK]
-    assert jobs.beat_slots(e.settings, client=e.redis, now=at()) == []
-    assert jobs.worker_tick(e.settings, client=e.redis) == [(TASK, "ok")]
+    assert jobs.slot_jobs(e.settings, at())[0][:2] == (TASK, f"{DAY:%Y%m%d}:1710")
+    apply(e, delivery({**NAMES, CODES[0]: "*ST合成智芯"}))
     run = e.conn.execute(
         select(master_runs).where(master_runs.c.stats["task"].astext == TASK)
     ).one()
@@ -200,10 +208,16 @@ def test_real_queue_worker_persistence_pit_and_consumer(
     assert TASK not in jobs.RETRY_TASKS
 
 
-def test_fail_closed_worker_without_authorization_or_input(env: Any) -> None:
+def test_fail_closed_worker_without_authorization_or_input(
+    env: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.master import daily_delivery
+
     e = env
-    jobs.beat_slots(e.settings, client=e.redis, now=at())
-    assert jobs.worker_tick(e.settings, client=e.redis) == [(TASK, "ok")]
+    monkeypatch.setattr(daily_delivery, "read_grant", lambda: None)
+    assert jobs.beat_slots(e.settings, client=e.redis, now=at()) == []
+    assert jobs.mairui_snapshot_task(e.settings, DAY.isoformat()) == 0
+    apply(e, None)
     run = e.conn.execute(
         select(master_runs).where(master_runs.c.stats["task"].astext == TASK)
     ).one()
@@ -249,7 +263,7 @@ def test_diff_idempotence_immutable_snapshot_and_no_backfill(env: Any) -> None:
         (DAY + dt.timedelta(days=2), None, "st"),
     ]
     assert flags(e, 2)["f.is_st"] is True
-    assert flags(e, 2, CODES[1])["f.is_delisting_period"] is True
+    assert flags(e, 2, CODES[1])["f.is_delisting_period"] is False
     old_again = e.conn.execute(
         select(master_snapshots).where(master_snapshots.c.id == old.id)
     ).one()
@@ -349,18 +363,13 @@ def test_source_cutover_opens_equal_value_interval_without_rewrite(env: Any) -> 
         )
         .returning(master_snapshots.c.id)
     ).scalar_one()
-    for table, key, val in [(risk, "risk_flag", None), (listing, "listing_status", "listed")]:
-        args = {"reason": "exchange_list"} if table is listing else {}
-        e.conn.execute(
-            insert(table).values(
-                code=CODES[0],
-                valid_from=DAY - dt.timedelta(days=1),
-                snapshot_id=sid,
-                **{key: val},
-                **args,
-            )
-        )
+    e.conn.execute(insert(risk).values(
+        code=CODES[0], valid_from=DAY - dt.timedelta(days=1),
+        snapshot_id=sid, risk_flag=None,
+    ))
+    listing_rows = e.conn.execute(select(listing).where(listing.c.code == CODES[0])).all()
     apply(e, delivery())
+    assert e.conn.execute(select(listing).where(listing.c.code == CODES[0])).all() == listing_rows
     rows = e.conn.execute(
         select(risk).where(risk.c.code == CODES[0]).order_by(risk.c.valid_from)
     ).all()
@@ -410,8 +419,8 @@ def test_same_day_history_conflict_rolls_back_all_fields(env: Any) -> None:
 
 def test_calendar_slot_and_no_legacy_official_retry(env: Any) -> None:
     e = env
-    assert jobs.slot_jobs(e.settings, at(0, 7, 30)) == []
-    assert jobs.slot_jobs(e.settings, at(0, 17, 59)) == []
+    assert all(task != TASK for task, _, _ in jobs.slot_jobs(e.settings, at(0, 7, 30)))
+    assert all(task != TASK for task, _, _ in jobs.slot_jobs(e.settings, at(0, 17, 9)))
     assert jobs.slot_jobs(e.settings, at().astimezone(dt.UTC))[0][0] == TASK
     e.conn.execute(
         update(trading_calendar).where(trading_calendar.c.date == DAY).values(is_open=False)
@@ -476,8 +485,8 @@ def test_old_day_not_backfilled_and_diff_is_traceable(env: Any) -> None:
     assert changed["changes"] == [
         {
             "code": CODES[0],
-            "before": {"risk_flag": None, "listing_status": "listed"},
-            "after": {"risk_flag": "st", "listing_status": "listed"},
+            "before": {"risk_flag": None},
+            "after": {"risk_flag": "st"},
         }
     ]
 
@@ -493,8 +502,8 @@ def test_known_calendar_hole_and_expired_slot_fail_closed(env: Any) -> None:
     assert latest_visible_flags(e.conn, CODES[0], as_of=at(10, 9))["f.is_st"] is None
     with pytest.raises(ValueError, match="snapshot_slot_expired"):
         jobs.mairui_snapshot_task(e.settings, str(DAY - dt.timedelta(days=1)))
-    with pytest.raises(ValueError, match="before_beijing_1800"):
-        apply_delivery(e.conn, delivery(), now=at(0, 17), cfg=e.cfg, root=e.root)
+    with pytest.raises(ValueError, match="before_beijing_1710"):
+        apply_delivery(e.conn, delivery(), now=at(0, 17, 9), cfg=e.cfg, root=e.root)
     with pytest.raises(ValueError, match="timezone_required"):
         read_flags(e.conn, CODES[0], DAY, as_of=at().replace(tzinfo=None))
 

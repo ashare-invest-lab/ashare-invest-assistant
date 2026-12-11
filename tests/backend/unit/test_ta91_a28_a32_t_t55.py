@@ -818,8 +818,8 @@ def test_a32_existing_temp_second_batch_new_trade_day(monkeypatch: pytest.Monkey
     """A32：用新交易日触发第二次批次（不用 owner 把 failed 改回 requested）；
     残留普通文件被替换为 0600 并在成功后清掉；非普通文件 temp_path_not_regular。
     """
-    from selfchecks.test_tb89_full_migrations import AT, DAY
-    from selfchecks.test_tb90_daily_pipeline import run_synthetic
+    from selfchecks.test_tb89_full_migrations import DAY
+    from selfchecks.test_tb90_daily_pipeline import AT, run_synthetic
     from app.ingest.daily_lists import temporary, DailyHaltError
     from app.master import daily_delivery as daily
     from app.db.tables.market import trading_calendar

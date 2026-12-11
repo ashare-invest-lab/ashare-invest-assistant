@@ -774,7 +774,11 @@ def test_backfill_cli_apply_enqueues_once(temp_db: Engine) -> None:
     assert client.llen(jobs_mod.QUEUE_KEY) == 1
     body = json.loads(client.lrange(jobs_mod.QUEUE_KEY, 0, 0)[0])
     assert body["task"] == "daily_bars_fetch"
-    assert body["args"] == {"trade_date": "2026-11-10", "window_trading_days": window}
+    assert body["args"] == {
+        "trade_date": "2026-11-10",
+        "window_trading_days": window,
+        "batch_kind": "backfill",
+    }
     # 日历不足
     with temp_db.begin() as conn:
         conn.execute(text("TRUNCATE market.trading_calendar"))

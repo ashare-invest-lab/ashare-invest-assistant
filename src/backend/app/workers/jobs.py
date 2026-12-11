@@ -556,6 +556,7 @@ def _roster_slots(
 
 def slot_jobs(settings: Settings, now: dt.datetime) -> list[tuple[str, str, dict[str, Any]]]:
     """当前北京时间落在哪些钟点窗口：``[(任务名, HHMM, args)]``。"""
+    from app.master.daily_delivery import EARLIEST_START, LATEST_START
     from app.master.sync import BEIJING
 
     bj = now.astimezone(BEIJING)
@@ -572,13 +573,15 @@ def slot_jobs(settings: Settings, now: dt.datetime) -> list[tuple[str, str, dict
         plan.append(
             (DAILY_BARS_FETCH, DAILY_BARS_FETCH_TIME, {"trade_date": str(bj.date())}, is_open)
         )
-    start1800 = dt.datetime.combine(bj.date(), dt.time(18), BEIJING)
-    if start1800 <= bj < start1800 + dt.timedelta(seconds=SLOT_WINDOW_S):
+    if EARLIEST_START <= bj.time() < LATEST_START:
         from app.reports.service import covered
 
         with _engine(settings).connect() as conn:
             is_open = covered(conn, bj.date())
-        plan.append((MAIRUI_SNAPSHOT, "18:00", {"trade_date": str(bj.date())}, is_open))
+        snapshot_slot = EARLIEST_START.strftime("%H:%M")
+        plan.append(
+            (MAIRUI_SNAPSHOT, snapshot_slot, {"trade_date": str(bj.date())}, is_open)
+        )
     report_start = dt.datetime.combine(bj.date(), dt.time(17, 30), BEIJING)
     in_report_window = report_start <= bj < report_start + dt.timedelta(seconds=SLOT_WINDOW_S)
     recon_slot = next(

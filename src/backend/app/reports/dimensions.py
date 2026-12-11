@@ -102,9 +102,11 @@ def _daily_amount_basis(
     now: dt.datetime,
     seen: dt.datetime,
     amount: Decimal,
+    *,
+    post_close_bar_recovery: bool = False,
 ) -> tuple[bool, dict[str, str]]:
     """Bind an owned frame observation to its normalized source row at generation."""
-    from app.marketdata.daily_snapshot import active_licence_id, report_bar_cutoff
+    from app.marketdata.daily_snapshot import active_licence_id, same_day_bar_cutoff
 
     bar = daily_bars.c
     active = active_licence_id(conn, owner, now)
@@ -137,9 +139,9 @@ def _daily_amount_basis(
         "first_seen_at": seen.isoformat(),
     }
     if active is not None and amount.is_finite() and amount >= 0:
-        cutoff = report_bar_cutoff(day, now)
-        scope = load_amount_unit(cutoff)
-        proof = proved_amount_unit(conn, scope, owner, active, code, day, seen, as_of=cutoff)
+        bar_cutoff = same_day_bar_cutoff(day, now, post_close_bar_recovery=post_close_bar_recovery)
+        scope = load_amount_unit(bar_cutoff)
+        proof = proved_amount_unit(conn, scope, owner, active, code, day, seen, as_of=bar_cutoff)
         if proof is not None:
             basis.update(proof.unit.basis())
             basis["receipt_completed_at"] = proof.completed_at.isoformat()
@@ -153,6 +155,8 @@ def load_inputs(
     day: dt.date,
     now: dt.datetime,
     registry: dict[str, Any] | None = None,
+    *,
+    post_close_bar_recovery: bool = False,
 ) -> dict[str, Any]:
     cutoff = min(now, dt.datetime.combine(day, dt.time.max, BEIJING))
     if registry is None:
@@ -162,8 +166,11 @@ def load_inputs(
         OWNED_VERSION,
         adjustment_context,
         report_bar_cutoff,
+        same_day_bar_cutoff,
     )
 
+    standard_cutoff = report_bar_cutoff(day, now)
+    bar_cutoff = same_day_bar_cutoff(day, now, post_close_bar_recovery=post_close_bar_recovery)
     sources = []
     suspended_today = False
     raw, factors, scalars, sessions = None, [], [], []
@@ -236,6 +243,10 @@ def load_inputs(
             for r in raw["bars"]
             if r.get("is_final") is True
             and instant(r["first_seen_at"]) <= cutoff
+            and (
+                not post_close_bar_recovery or r["trade_date"] == str(day)
+                or instant(r["first_seen_at"]) <= standard_cutoff
+            )
             and instant(r["first_seen_at"])
             >= dt.datetime.combine(dt.date.fromisoformat(r["trade_date"]), FINAL_AFTER, BEIJING)
         ],
@@ -253,12 +264,13 @@ def load_inputs(
         if amount is not None and frame["visible_dates"] and frame["visible_dates"][-1] == str(day):
             observation = next(r for r in raw["bars"] if r["trade_date"] == str(day))
             seen = instant(observation["first_seen_at"])
-            visible = seen <= report_bar_cutoff(day, now)
+            visible = seen <= bar_cutoff
             if visible and sources[0]["kind"] == OWNED_VERSION:
                 visible, amount_basis = _daily_amount_basis(
-                    conn, owner, code, day, now, seen, amount
+                    conn, owner, code, day, now, seen, amount,
+                    post_close_bar_recovery=post_close_bar_recovery,
                 )
-            if not visible:
+            if not visible or (seen > standard_cutoff and amount_basis.get("source") != "mairui"):
                 frame["features"]["f.amount"] = None
         closes = frame["series"]["f.close_qfq"]
         # Mapping explicitly excludes the flat-series RSI; do not alter card votes.
@@ -283,7 +295,7 @@ def load_inputs(
                 factors_found=bool(factors), in_snapshot=from_selected,
             )
     return {
-        "cutoff": cutoff,
+        "cutoff": standard_cutoff if post_close_bar_recovery else cutoff,
         "owner": owner,
         "suspended_today": suspended_today,
         "registry": registry,
@@ -635,6 +647,7 @@ def build_with_suspension(
     *,
     index_signal: IndexRegime | None = None,
     limit_facts: dict[str, LimitObservation] | None = None,
+    post_close_bar_recovery: bool = False,
 ) -> tuple[uuid.UUID, list[dict[str, Any]], list[dict[str, Any]], bool]:
     """Also report whether the selected owned inputs confirm suspension for the day."""
     if (
@@ -649,7 +662,10 @@ def build_with_suspension(
     load_error = None
     try:
         with conn.begin_nested():
-            data = load_inputs(conn, owner, code, day, now, registry=registry)
+            data = load_inputs(
+                conn, owner, code, day, now, registry=registry,
+                **({"post_close_bar_recovery": True} if post_close_bar_recovery else {}),
+            )
     except (ValueError, KeyError, TypeError, ArithmeticError, SQLAlchemyError) as exc:
         load_error = type(exc).__name__
         data = {

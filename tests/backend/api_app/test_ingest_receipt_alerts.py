@@ -292,10 +292,10 @@ def test_t02_recovery_after_supply_and_renewal(monitor, monkeypatch, budget) -> 
     install(F4)  # 续签
     monitor.publish()  # 重发
     assert monitor.read().json()["alerts"] == full(missing(F7))
-    # 预算函数仍返回各自原值；真实的预算闩没有被解除。
+    # 告警桩不改变实际生效的三名单限额。
     assert rm.live_budget_issue() == budget
-    assert daily_delivery.live_budget_issue() == "daily_http_budget_unresolved"
-    assert len(daily_delivery.LISTS) > daily_delivery.DAILY_HTTP_LIMIT
+    assert daily_delivery.live_budget_issue() is None
+    assert len(daily_delivery.LISTS) == daily_delivery.DAILY_HTTP_LIMIT == 3
 
 
 # ---------------------------------------------------------------- T04

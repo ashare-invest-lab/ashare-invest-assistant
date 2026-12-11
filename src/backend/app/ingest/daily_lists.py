@@ -9,6 +9,7 @@ never persisted batches/history or their results. No retries or redirects.
 from __future__ import annotations
 
 import datetime as dt
+import inspect
 import json
 import os
 import re
@@ -21,7 +22,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
-from sqlalchemy import Engine, insert, select, update
+from sqlalchemy import Connection, Engine, insert, select, update
 
 from app.db.tables.licences import user_data_licences
 from app.db.tables.market import master_runs, securities
@@ -31,14 +32,18 @@ from app.ingest.upstream import Signal, classify, scalar_business_code
 from app.ingest.vault import LicenceVault, SealedLicence
 from app.master.daily_delivery import (
     APPLY,
+    DAILY_HTTP_LIMIT,
     KIND,
+    LATEST_START,
     LISTS,
+    READ_DEADLINE,
     STREAM,
     Grant,
     eligible,
     live_budget_issue,
     read_grant,
 )
+from app.master.sync import BEIJING
 
 PATHS = dict(zip(LISTS, ("/hslt/list/", "/bj/list/all/", "/kc/list/all/"), strict=True))
 TEMP = Path("/run/aia/tmp/mairui-daily.tmp")
@@ -49,6 +54,10 @@ GROUP = "mairui-daily-v1"
 
 class DailyHaltError(RuntimeError):
     """Fixed diagnostic only; never chain an upstream exception or URL."""
+
+
+class DailyDeadlineError(DailyHaltError):
+    """The dispatch window closed before a request could be sent."""
 
 
 def limited(status: int, body: object) -> bool:
@@ -160,6 +169,14 @@ def normalize(body: object, known: dict[str, list[str]]) -> list[tuple[str, str]
     return sorted(found.items())
 
 
+def _expire_batch(conn: Connection, bid: uuid.UUID) -> None:
+    conn.execute(
+        update(batches)
+        .where(batches.c.id == bid, batches.c.status == "requested")
+        .values(status="expired", error_code="deadline_exceeded")
+    )
+
+
 def process(
     engine: Engine,
     bid: uuid.UUID,
@@ -210,6 +227,14 @@ def process(
                     return "not_daily"
                 if b.status != "requested":
                     return "noop"
+                now = clock()
+                day = dt.date.fromisoformat(p.stats["trade_date"])
+                attempted = p.stats.get("attempted")
+                if now >= b.deadline_at or (
+                    not attempted and now >= dt.datetime.combine(day, LATEST_START, BEIJING)
+                ):
+                    _expire_batch(conn, bid)
+                    return "expired"
                 issue = None
                 current_grant = read_grant()
                 if (
@@ -217,14 +242,12 @@ def process(
                     or grant is None
                     or grant.digest != p.stats.get("receipt_digest")
                     or grant.licence_id != b.source_licence_id
-                    or not eligible(conn, grant, clock())
+                    or not eligible(conn, grant, now)
                 ):
                     issue = "authorization_unavailable"
                 elif stop.exists() or halt.exists():
                     issue = "STOP_or_halt_present"
-                elif clock() >= b.deadline_at:
-                    issue = "deadline_exceeded"
-                elif p.stats.get("attempted"):
+                elif attempted:
                     issue = "uncertain_prior_attempt_no_retry"
                 if issue:
                     conn.execute(
@@ -240,12 +263,21 @@ def process(
                 parent_id = p.id
             if grant is None:
                 raise DailyHaltError("authorization_unavailable")
+            read_deadline = dt.datetime.combine(day, READ_DEADLINE, BEIJING)
+            parameters = inspect.signature(mairui_get).parameters
+            supports_read_deadline = "read_deadline" in parameters or any(
+                param.kind is inspect.Parameter.VAR_KEYWORD for param in parameters.values()
+            )
+            if not supports_read_deadline and upstream is None:
+                raise DailyHaltError("read_deadline_unavailable")
             secret = secret_loader(engine, lid)
             identity = temporary(temp, secret)
             all_rows: list[dict[str, Any]] = []
             summaries = []
             for index, dataset in enumerate(LISTS):
                 if index:
+                    if clock() + dt.timedelta(seconds=60) >= b.deadline_at:
+                        raise DailyDeadlineError
                     pause(60)  # At most one request/minute, even override=1.
                 if stop.exists() or halt.exists():
                     raise DailyHaltError("STOP_or_halt_present")
@@ -255,16 +287,18 @@ def process(
                     parent = conn.execute(
                         select(master_runs).where(master_runs.c.id == parent_id).with_for_update()
                     ).one()
+                    now = clock()
+                    if now >= b.deadline_at:
+                        raise DailyDeadlineError
                     current = read_grant()
                     if (
                         current is None
                         or current.digest != grant.digest
-                        or clock() >= b.deadline_at
-                        or not eligible(conn, grant, clock())
+                        or not eligible(conn, grant, now)
                     ):
                         raise DailyHaltError("authorization_expired_or_licence_paused")
                     attempts = list(parent.stats.get("attempted", []))
-                    if dataset in attempts or len(attempts) >= 3:
+                    if dataset in attempts or len(attempts) >= DAILY_HTTP_LIMIT:
                         raise DailyHaltError("daily_budget_exhausted")
                     attempts.append(dataset)
                     conn.execute(
@@ -287,14 +321,19 @@ def process(
                         "secret": secret,
                         "priority": Priority.P1,
                         "before_send": lambda: _check_grant(engine, grant, b.deadline_at, clock),
+                        "wire_deadline": b.deadline_at,
                         "clock": clock,
                         "stop": stop,
                         "halt": halt,
                     }
+                    if supports_read_deadline:
+                        get_kwargs["read_deadline"] = read_deadline
                     if upstream is not None:
                         get_kwargs["transport"] = upstream
                     result = mairui_get(**get_kwargs)  # type: ignore[arg-type]
                 except EgressDenied as denied:
+                    if denied.code == "wire_authorization_denied":
+                        raise DailyDeadlineError from None
                     raise DailyHaltError(denied.code) from None
                 status, body = result.status, result.body
                 if result.signal != Signal.OK:
@@ -333,6 +372,10 @@ def process(
                     )
                 )
             return "fetched"
+        except DailyDeadlineError:
+            with engine.begin() as conn:
+                _expire_batch(conn, bid)
+            return "expired"
         except Exception:  # noqa: BLE001 - sanitize upstream/credential exceptions, never log them
             with engine.begin() as conn:
                 conn.execute(
@@ -395,9 +438,12 @@ def response_signal(status: int, body: object) -> tuple[Signal, str | None]:
 def _check_grant(
     engine: Engine, grant: Grant, deadline: dt.datetime, clock: Callable[[], dt.datetime]
 ) -> None:
-    current, now = read_grant(), clock()
+    now = clock()
+    if now >= deadline:
+        raise DailyDeadlineError
+    current = read_grant()
     with engine.connect() as conn:
-        if current != grant or now >= deadline or not eligible(conn, grant, now):
+        if current != grant or not eligible(conn, grant, now):
             raise DailyHaltError("authorization_expired_or_licence_paused")
 
 
