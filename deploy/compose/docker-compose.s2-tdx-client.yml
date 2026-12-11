@@ -1,6 +1,13 @@
 # Explicit opt-in layer for the local worker only.
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 services:
   worker:
+    logging: *default-logging
     environment:
       AIA_S2_TDX_CLIENT_RECEIPT_DIR: /run/aia/receipts/s2-tdx-client
       AIA_S2_TDX_CLIENT_SNAPSHOT_DIR: /run/aia/s2-tdx-client

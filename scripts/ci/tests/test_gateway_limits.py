@@ -372,6 +372,30 @@ def test_repo_compose_dir_has_no_extra_files() -> None:
     assert cgl.extra_compose_files(REPO) == []
 
 
+def test_registered_s2_tdx_client_overlay_has_only_scoped_worker_changes(gw_repo: Path) -> None:
+    rel = cgl.S2_TDX_CLIENT_OVERLAY
+    body = (REPO / rel).read_text(encoding="utf-8")
+    write(gw_repo, rel, body)
+    assert cgl.check_dynamic_upstream(gw_repo) == []
+
+
+@pytest.mark.parametrize(("original", "changed"), [
+    ("read_only: true", "read_only: false"),
+    ("source: s2_tdx_client", "source: aia_receipts"),
+    ("external: true", "external: false"),
+    ("    logging: *default-logging", "    logging: *default-logging\n    network_mode: host"),
+    ("AIA_S2_TDX_CLIENT_RECEIPT_DIR", "AIA_UNDECLARED_PATH"),
+])
+def test_registered_s2_tdx_client_overlay_rejects_changes_outside_scope(
+    gw_repo: Path, original: str, changed: str,
+) -> None:
+    rel = cgl.S2_TDX_CLIENT_OVERLAY
+    body = (REPO / rel).read_text(encoding="utf-8")
+    assert original in body
+    write(gw_repo, rel, body.replace(original, changed, 1))
+    assert any(error.startswith(f"{rel}: 只允许 worker") for error in cgl.check_dynamic_upstream(gw_repo))
+
+
 # ---------- T-A04 ⑤：证券搜索限流 + Cache-Control（规则 11）----------
 
 def test_search_rule_ok_on_repo(gw_repo: Path) -> None:

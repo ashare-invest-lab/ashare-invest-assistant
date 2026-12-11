@@ -135,6 +135,7 @@ LIMITS_PROD = "deploy/nginx/limits.conf"
 LIMITS_DEV = "deploy/nginx/limits.dev.conf"
 COMPOSE_BASE = "deploy/compose/docker-compose.yml"
 COMPOSE_DEV = "deploy/compose/docker-compose.dev.yml"
+S2_TDX_CLIENT_OVERLAY = "deploy/compose/docker-compose.s2-tdx-client.yml"
 # 可选覆盖层的服务和字段白名单。environment 按变量名，volumes 按容器内挂载点收口。
 AMOUNT_EVIDENCE_FIELDS = {
     "logging": None,
@@ -144,6 +145,7 @@ AMOUNT_EVIDENCE_FIELDS = {
 COMPOSE_OVERLAYS = {
     "deploy/compose/docker-compose.amount-evidence.yml": dict.fromkeys(("api", "worker"), AMOUNT_EVIDENCE_FIELDS),
 }
+REGISTERED_OVERLAYS = (*COMPOSE_OVERLAYS, S2_TDX_CLIENT_OVERLAY)
 LIMITS_TARGET = "/etc/nginx/aia-limits.conf"
 ZONES = ("aia_api", "aia_auth", "aia_import", "aia_search")
 ZONE_KEY = {"aia_api": "$binary_remote_addr", "aia_auth": "$binary_remote_addr", "aia_import": "$aia_import_key",
@@ -318,7 +320,7 @@ def extra_compose_files(repo: Path) -> list[str]:
     d = repo / COMPOSE_DIR
     if not d.is_dir():
         return []
-    known = {Path(COMPOSE_BASE).name, Path(COMPOSE_DEV).name, *(Path(o).name for o in COMPOSE_OVERLAYS)}
+    known = {Path(COMPOSE_BASE).name, Path(COMPOSE_DEV).name, *(Path(o).name for o in REGISTERED_OVERLAYS)}
     return sorted(f"{COMPOSE_DIR}/{f.name}" for f in d.iterdir()
                   if f.is_file() and f.suffix in (".yml", ".yaml") and f.name not in known)
 
@@ -386,6 +388,32 @@ def _check_overlay(rel: str, doc: dict, errs: list[str]) -> None:
                         errs.append(f"{field}: 挂载目标 {target!r} 未登记")
 
 
+def _check_s2_tdx_client_overlay(doc: dict, errs: list[str]) -> None:
+    logging = {"driver": "json-file", "options": {"max-size": "10m", "max-file": "5"}}
+    expected = {
+        "x-logging": logging,
+        "services": {"worker": {
+            "logging": logging,
+            "environment": {
+                "AIA_S2_TDX_CLIENT_RECEIPT_DIR": "/run/aia/receipts/s2-tdx-client",
+                "AIA_S2_TDX_CLIENT_SNAPSHOT_DIR": "/run/aia/s2-tdx-client",
+            },
+            "volumes": [{
+                "type": "volume",
+                "source": "s2_tdx_client",
+                "target": "/run/aia/s2-tdx-client",
+                "read_only": True,
+            }],
+        }},
+        "volumes": {"s2_tdx_client": {
+            "external": True,
+            "name": "${AIA_VOLUME_PREFIX:?use the original compose project}_s2_tdx_client",
+        }},
+    }
+    if doc != expected:
+        errs.append(f"{S2_TDX_CLIENT_OVERLAY}: 只允许 worker 的统一日志、两个 S2 路径与专用只读外部卷")
+
+
 def check_dynamic_upstream(repo: Path) -> list[str]:
     errors: list[str] = []
     f = repo / NGINX_CONF
@@ -431,9 +459,9 @@ def check_dynamic_upstream(repo: Path) -> list[str]:
     extras = extra_compose_files(repo)
     for rel in extras:
         errors.append(f"{rel}: {COMPOSE_DIR} 下只允许 {Path(COMPOSE_BASE).name}、{Path(COMPOSE_DEV).name} 和登记的覆盖层"
-                      f"（{', '.join(Path(o).name for o in COMPOSE_OVERLAYS)}）"
+                      f"（{', '.join(Path(o).name for o in REGISTERED_OVERLAYS)}）"
                       f"（在该目录直接跑 docker compose 会自动加载 docker-compose.override.yml 等文件，绕过 compose.sh）")
-    present = [o for o in COMPOSE_OVERLAYS if (repo / o).is_file()]  # 覆盖层可选，缺失不算错
+    present = [o for o in REGISTERED_OVERLAYS if (repo / o).is_file()]  # 覆盖层可选，缺失不算错
     for rel in (COMPOSE_BASE, COMPOSE_DEV, *present, *extras):
         cf = repo / rel
         if not cf.is_file():
@@ -445,6 +473,8 @@ def check_dynamic_upstream(repo: Path) -> list[str]:
             continue
         if rel in COMPOSE_OVERLAYS:
             _check_overlay(rel, doc, errors)
+        elif rel == S2_TDX_CLIENT_OVERLAY:
+            _check_s2_tdx_client_overlay(doc, errors)
         services = doc.get("services")
         nginx = services.get("nginx") if isinstance(services, dict) else None
         if not isinstance(nginx, dict):
