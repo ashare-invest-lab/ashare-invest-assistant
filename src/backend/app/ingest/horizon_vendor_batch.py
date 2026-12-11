@@ -23,7 +23,7 @@ from app.features.horizon_adjust_publication import BATCH_STEP, BEIJING, decisio
 from app.ingest import adjustment_sources, egress
 from app.ingest.core import IngestCore
 from app.ingest.daily_bars_consumer import _halted
-from app.ingest.daily_bars_routine import routine_close_pending
+from app.ingest.daily_bars_routine import reference_close_pending, routine_close_pending
 from app.ingest.daily_lists import DailyHaltError
 from app.ingest.horizon_vendor_daily import material_window, produce_vendor_close
 from app.ingest.horizon_vendor_inputs import (
@@ -335,8 +335,8 @@ class PhaseContext:
                 except VendorRefusedError as exc:
                     if not can_wait or str(exc) != "reference_bar_required":
                         raise
-                    pending = routine_close_pending(
-                        conn, now, owner=self.owner, licence=self.licence, code=code,
+                    pending = reference_close_pending(
+                        conn, days[-1], now, owner=self.owner, licence=self.licence, code=code,
                     )
                 else:
                     return hfq_rows(conn, self.licence, code, days), waits

@@ -122,17 +122,20 @@ def _ready(conn: Connection) -> None:
     ))
 
 
-def _enqueue(conn: Connection, status: str) -> None:
+def _enqueue(conn: Connection, status: str, *, plan_code: str | None = None) -> UUID:
+    stats: dict[str, object] = {"user_id": str(OWNER)}
+    if plan_code is not None:
+        stats = {**stats, "plan": [[plan_code, D2.isoformat(), D2.isoformat()]]}
     run = conn.scalar(insert(pipeline_runs).values(
         kind="daily_batch", step="daily_bars.fetch", status="running", run_date=D2,
-        started_at=stamp(D2, 12), stats={"user_id": str(OWNER)},
+        started_at=stamp(D2, 12), stats=stats,
     ).returning(pipeline_runs.c.id))
-    conn.execute(insert(outbox).values(
+    return conn.execute(insert(outbox).values(
         pipeline_run_id=run, idempotency_key=f"{OWNER}:{D2}:None:daily:1",
         kind="mairui_daily_bars", trade_date=D2, user_id=OWNER, batch_kind="daily", batch_seq=1,
         source_licence_id=LICENCE, receipt_id=uuid4(), receipt_digest="a" * 64, status=status,
         created_at=stamp(D2, 15),
-    ))
+    ).returning(outbox.c.id)).scalar_one()
 
 
 def _phase(engine: Engine, wire: Wire, phase: batch.Phase = "close") -> batch.PhaseContext:
@@ -199,13 +202,15 @@ def test_close_batch_records_busy_instead_of_stopping(world: Engine, wire: Wire,
         )) is None
 
 
-def _inflight_b1(conn: Connection, code: str = CODE) -> UUID:
+def _inflight_b1(
+    conn: Connection, code: str = CODE, *, attempted: bool = True, reserved: int = 1,
+) -> UUID:
     deadline = batch._at(D2, 17, 20, 30)
     sent = batch._at(D2, 17, 20, 29)
     run = conn.scalar(insert(pipeline_runs).values(
         kind="daily_batch", step="daily_bars.fetch", status="running", run_date=D2,
         started_at=stamp(D2, 19), stats={
-            "user_id": str(OWNER), "codes_filter": [code], "reserved": 1, "settled": 0,
+            "user_id": str(OWNER), "codes_filter": [code], "reserved": reserved, "settled": 0,
             "b1_retry": {"slot": "17:19", "wire_deadline": deadline.isoformat()},
         },
     ).returning(pipeline_runs.c.id))
@@ -214,7 +219,8 @@ def _inflight_b1(conn: Connection, code: str = CODE) -> UUID:
         idempotency_key=f"{OWNER}:{D2}:None:daily:1:b1_slot=1719:codes={code}",
         kind="mairui_daily_bars", trade_date=D2, user_id=OWNER, batch_kind="daily", batch_seq=1,
         source_licence_id=LICENCE, receipt_id=uuid4(), receipt_digest="a" * 64,
-        status="running", created_at=stamp(D2, 19), attempted_at=sent,
+        status="running" if attempted or reserved else "pending", created_at=stamp(D2, 19),
+        attempted_at=sent if attempted else None,
     ).returning(outbox.c.id)).scalar_one()
 
 
@@ -282,7 +288,10 @@ def test_pending_b1_never_sends_and_wait_is_bounded(
 
 
 @pytest.mark.parametrize(
-    "outcome", ["recovered", "never_commits", "other_code", "near_cutoff", "lease_still_held"],
+    "outcome", [
+        "recovered", "never_commits", "other_code", "near_cutoff", "lease_still_held",
+        "other_routine_page", "same_routine_page", "expired_unsent_b1", "reserved_b1",
+    ],
 )
 def test_cached_jnfh_batch_waits_for_missing_reference_bar(
     world: Engine, wire: Wire, outcome: str,
@@ -294,13 +303,23 @@ def test_cached_jnfh_batch_waits_for_missing_reference_bar(
         conn.execute(delete(daily_bars).where(
             bars.code == CODE, bars.trade_date == D2, bars.adj_type == "none",
         ))
-        b1 = _inflight_b1(conn, "999992.SH" if outcome == "other_code" else CODE)
+        if outcome in {"other_routine_page", "same_routine_page"}:
+            item_id = _enqueue(
+                conn, "running", plan_code="999992.SH" if outcome == "other_routine_page" else CODE,
+            )
+        else:
+            item_id = _inflight_b1(
+                conn, "999992.SH" if outcome == "other_code" else CODE,
+                attempted=outcome not in {"expired_unsent_b1", "reserved_b1"},
+                reserved=int(outcome != "expired_unsent_b1"),
+            )
 
     wire.now = stamp(D2, 21) if outcome != "near_cutoff" else batch._at(D2, 17, 28, 29)
     if outcome == "near_cutoff":
         wire.wait(0.6)
     wire.response.return_value.read.return_value = _json([_bar(day) for day in DAYS])
     waits = []
+    recovered = outcome in {"recovered", "same_routine_page", "reserved_b1"}
     with ExitStack() as b1_transport:
         assert b1_transport.enter_context(egress.single_egress(world)) is not None
 
@@ -308,7 +327,7 @@ def test_cached_jnfh_batch_waits_for_missing_reference_bar(
             waits.append(seconds)
             wire.send.assert_not_called()
             wire.wait(seconds)
-            if outcome not in {"recovered", "lease_still_held"} or len(waits) != 1:
+            if not (recovered or outcome == "lease_still_held") or len(waits) != 1:
                 return
             with world.begin() as conn:
                 assert batch.routine_close_pending(conn, wire.now)
@@ -317,22 +336,22 @@ def test_cached_jnfh_batch_waits_for_missing_reference_bar(
                     source_licence_id=LICENCE, fetched_at=wire.now, is_suspended=False,
                     open=21, high=22, low=19, close=20,
                 ))
-                run = conn.scalar(select(outbox.c.pipeline_run_id).where(outbox.c.id == b1))
-                conn.execute(update(outbox).where(outbox.c.id == b1).values(
+                run = conn.scalar(select(outbox.c.pipeline_run_id).where(outbox.c.id == item_id))
+                conn.execute(update(outbox).where(outbox.c.id == item_id).values(
                     status="done", finished_at=wire.now,
                 ))
                 conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == run).values(
                     status="ok", finished_at=wire.now,
                     stats=pipeline_runs.c.stats.concat({"settled": 1}),
                 ))
-            if outcome == "recovered":
+            if recovered:
                 b1_transport.close()
 
         result = batch.run_vendor_adjustment_batch(
             world, wire.core, owner=OWNER, anchor=D2, start=D1, phase="close",
             enabled=lambda: True, clock=wire.clock, pause=wait, source_factory=wire.source,
         )
-    if outcome == "recovered":
+    if recovered:
         assert (result.status, result.requests, result.passed) == ("ok", 1, 1)
         assert result.outcomes == {CODE: "adjustment_factor_registered"}
         assert waits == [0.5] and wire.priorities == [Priority.P1]
@@ -351,7 +370,7 @@ def test_cached_jnfh_batch_waits_for_missing_reference_bar(
         wire.send.assert_not_called()
     with world.connect() as peer:
         _lease_released(peer)
-        assert len(_versions(peer, "adjust_factor")) == (outcome == "recovered")
+        assert len(_versions(peer, "adjust_factor")) == recovered
 
 
 def test_real_prefetch_stays_p2_and_close_leaves_queued_p0(world: Engine, wire: Wire) -> None:
