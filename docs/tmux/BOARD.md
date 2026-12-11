@@ -683,3 +683,4 @@ DAILY-MISS-1211｜DONE｜两只（MISS_A／MISS_B）17:15 例行 P1 实发均得
 - 2026-12-11 06:43 MST | ai.7 急查 #947 旧头 5a002e96 4 片 10 例红灯定位两处向后兼容签名（_transport_evidence 缺默认 clock 与 daily.py 无条件传关键字参数撞既有替身/mock），新头 f0447ad1 未改必撞同红；已急令 ai.4 收妥 C2 漏等修复后立即在 #947 本地实跑该 4 文件转绿并快进推 FIX2（省去 15m 空等）
 - 2026-12-11 06:46 MST | OPS-SMALL-BATCH@3aab88bd 经 ai.0 非作者实跑抓出 2 项边界必改（milestone-sync 全量 *.lock 枚举与目录校验、publish.lock 失败诊断加戳），已派新会话 ai.3 本地修妥补测
 - 2026-12-11 06:46 MST | PR #948（EXTERN-STUDY-LAST5@40858faf）经 Kimi 核验抓出 5 项事实/行号校正（review-kimi.md），返修单卡已备妥待 ai.7 收口 #947 差量核验后快进推送；Kimi（46% ctx）写交接轮换
+- 2026-12-11 07:03 MST | PR #947 返修新头 b863e2fb 已推（旧 CI 四失败文件本地 524/524 全过＋17:19→17:30 无参消缺通过，run 48797464603 在跑），已派 ai.0＋Kimi 同头差量复核、ai.6 转盯新头 CI；ai.4 在本地 S2-C2 收窄参考日线等待范围剔除两类无效空等
