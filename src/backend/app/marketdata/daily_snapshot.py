@@ -292,9 +292,22 @@ def _snapshot_id(
     return uuid.uuid5(uuid.NAMESPACE_URL, key)
 
 
+@dataclass(frozen=True)
+class AdjustmentContext:
+    licence_id: uuid.UUID | None
+    cutoff: dt.datetime
+    eligible_ids: frozenset[uuid.UUID]
+    batch_receipt_id: uuid.UUID | None
+
+
 def adjustment_context(
     row: RowMapping, owner: uuid.UUID, trade_date: dt.date,
-) -> tuple[frozenset[uuid.UUID], dt.datetime] | None:
+) -> AdjustmentContext | None:
+    items = row["items"]
+    if (row["user_id"] != owner or items.get("schema_version") != OWNED_VERSION
+            or items.get("trade_date") != trade_date.isoformat()
+            or manifest_hash(items) != row["hash"]):
+        raise ValueError("owned_adjustment_context_invalid")
     context = row["known_events"]
     if context is None:
         return None
@@ -302,8 +315,22 @@ def adjustment_context(
             or context.get("trade_date") != trade_date.isoformat()
             or row["id"] != _snapshot_id(owner, trade_date, row["hash"], context)):
         raise ValueError("owned_adjustment_context_invalid")
-    return (frozenset(identifier(item) for item in context["eligible_version_ids"]),
-            stamp(context["eval_cutoff"]))
+    licence = context["licence_id"]
+    receipt = context["batch_receipt_id"]
+    ids = context["eligible_version_ids"]
+    cutoff = stamp(context["eval_cutoff"])
+    if (not isinstance(ids, list) or (licence is None and ids)
+            or cutoff > report_bar_cutoff(trade_date, row["created_at"])):
+        raise ValueError("owned_adjustment_context_invalid")
+    parsed = frozenset(identifier(value) for value in ids)
+    if ids != sorted(map(str, parsed)):
+        raise ValueError("owned_adjustment_context_invalid")
+    return AdjustmentContext(
+        identifier(licence) if licence is not None else None,
+        cutoff,
+        parsed,
+        identifier(receipt) if receipt is not None else None,
+    )
 
 
 def active_licence_id(
@@ -463,7 +490,7 @@ def prepare_owned_snapshot(
         "schema": "s2.mairui.report.v1", "trade_date": trade_date.isoformat(),
         "licence_id": str(active) if active is not None else None,
         "eval_cutoff": cutoff.astimezone(dt.UTC).isoformat(timespec="microseconds"),
-        "eligible_version_ids": sorted(str(row.id) for row in selected),
+        "eligible_version_ids": sorted({str(row.id) for row in selected}),
         "batch_receipt_id": str(batch_id) if batch_id is not None else None,
     }
     ident = _snapshot_id(owner, trade_date, digest, context)
