@@ -10,4 +10,4 @@ def test_s2_tdx_client_schedule_bash() -> None:
         ["bash", str(script)], capture_output=True, text=True, timeout=120
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "s2 tdx client schedule selftest: 12 passed" in result.stdout
+    assert "s2 tdx client schedule selftest: 13 passed" in result.stdout

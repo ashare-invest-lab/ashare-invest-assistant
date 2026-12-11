@@ -45,6 +45,21 @@ CLOCK
   printf '%s\n' "$file"
 }
 
+# A BASH_ENV file whose Beijing minute read fails with a diagnostic on stderr.
+failing_clock() {
+  local file="$tmp/clock-fail-$1.sh"
+  cat > "$file" <<'CLOCK'
+date() {
+  case "${1:-}" in
+    '+%Y%m%d%H%M') printf '%s\n' 's2_tdx_client: clock read failed' >&2; return 1 ;;
+    '+%S') printf '59\n' ;;
+    *) command date "$@" ;;
+  esac
+}
+CLOCK
+  printf '%s\n' "$file"
+}
+
 new_state() {
   local dir="$tmp/state-$1"
   mkdir -p "$dir"
@@ -174,5 +189,21 @@ done <<< "$output"
 [[ ! -e "$FAKE_ARGS" ]] || fail '锁打不开仍调用了写入器'
 [[ ! -e "$state/last-minute" ]] || fail '锁打不开仍写了 last-minute'
 ok 'publish.lock 打不开：调度器自身诊断带时间戳、退出码 1、不调用写入器'
+
+# 13. a failing Beijing minute read fails with a stamped diagnostic before any lock,
+#     minute marker or writer is touched.
+install="$(new_install clockfail)"; clock="$(failing_clock clockfail)"; state="$(new_state clockfail)"
+export FAKE_ARGS="$tmp/args-clockfail" FAKE_STDOUT='s2_tdx_client: source_not_updated' FAKE_STDERR='' FAKE_RC=0
+run_schedule "$install" "$clock" --once "$state" /abs/gbbq /abs/cal.json
+[[ $rc == 1 ]] || fail "分钟时钟读取失败时退出码 $rc，预期 1：$output"
+[[ -n "$output" ]] || fail '分钟时钟读取失败时没有任何诊断输出'
+while IFS= read -r line; do
+  [[ "$line" =~ $stamp_re ]] || fail "时钟诊断行缺少时间戳：$line"
+done <<< "$output"
+[[ "$output" == *'s2_tdx_client: clock read failed'* ]] || fail "诊断内容不符：$output"
+[[ ! -e "$FAKE_ARGS" ]] || fail '时钟读取失败仍调用了写入器'
+[[ ! -e "$state/last-minute" ]] || fail '时钟读取失败仍写了 last-minute'
+[[ ! -e "$state/publish.lock" ]] || fail '时钟读取失败仍打开了 publish.lock'
+ok '分钟时钟读取失败：诊断带时间戳、退出码 1、不碰锁与写入器'
 
 printf 's2 tdx client schedule selftest: %s passed\n' "$passed"
