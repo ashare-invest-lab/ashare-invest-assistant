@@ -1,5 +1,5 @@
 import { labelOf, tagOf } from '../../lib/explanations';
-import { useMemo, useState } from 'react';
+import { createContext, useContext, useMemo, useState } from 'react';
 import { Segmented, Tooltip } from 'antd';
 import { StarFilled } from '@ant-design/icons';
 import { securityTypeOf, type CachedTerminalRow, type TerminalAccount, type TerminalScope } from '../../api/types';
@@ -60,6 +60,15 @@ const weightOf = (r: CachedTerminalRow) => finiteDecimal(r.holding?.weight_pct);
 const amountOf = (r: CachedTerminalRow) => finiteDecimal(r.quote?.amount);
 const weightFormat = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2, useGrouping: false });
 
+const WatchSignalState = createContext<'no-active' | 'incomplete' | undefined>(undefined);
+
+function EmptyWatchSignal() {
+  const state = useContext(WatchSignalState);
+  return <span className="muted small" title={state === 'incomplete' ? INSTANCE_LIST_INCOMPLETE : undefined}>
+    {state === 'no-active' ? '未启用策略' : '暂无候选信号卡'}
+  </span>;
+}
+
 export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, onOpen, serverTime, session, tradeDate, staleThresholdS, terminalError, instanceSummary }: {
   rows: CachedTerminalRow[];
   loading: boolean;
@@ -75,8 +84,8 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
   terminalError?: boolean;
   instanceSummary?: InstanceSummary;
 }) {
-  const noActive = instanceSummary?.confirmedZeroActive === true;
-  const incomplete = instanceSummary?.truncated && instanceSummary.activeCount === 0;
+  const signalState = instanceSummary?.confirmedZeroActive ? 'no-active'
+    : instanceSummary?.truncated && instanceSummary.activeCount === 0 ? 'incomplete' : undefined;
   const freshness = useMemo(() => ({ now: serverTime, session, tradeDate, staleThresholdS }), [serverTime, session, tradeDate, staleThresholdS]);
   const columns = useMemo<DataColumn<CachedTerminalRow>[]>(() => [
     {
@@ -146,11 +155,9 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
     },
     {
       key: 'actions', header: '各策略候选信号', width: 170, sortable: false,
-      render: (r) => r.suggestion && r.suggestion.actions.length ? (
+      render: (r) => !r.suggestion ? <EmptyWatchSignal /> : r.suggestion.actions.length ? (
         <div className="badges">{r.suggestion.actions.map((a) => <ActionBadge key={a.strategy_key} action={a.action} strategyName={a.strategy_name} tLeg={a.t_leg} lifecycle={a.lifecycle} />)}</div>
-      ) : <span className="muted small" title={!r.suggestion && incomplete ? INSTANCE_LIST_INCOMPLETE : undefined}>
-        {r.suggestion ? '本卡暂无策略结论' : noActive ? '未启用策略' : '暂无候选信号卡'}
-      </span>,
+      ) : <span className="muted small">本卡暂无策略结论</span>,
     },
     { key: 'consensus', header: '共识', width: 56, sortable: false, render: (r) => (r.suggestion ? <ConsensusBadge status={r.suggestion.consensus} /> : <ConsensusBadge status="none" />) },
     { key: 'score', header: '满足度', width: 60, numeric: true, value: (r) => r.suggestion?.top_score ?? null, render: (r) => r.suggestion?.top_score ?? '—' },
@@ -181,7 +188,7 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
           : <DataStatusTag status={status} asOf={r.data_as_of} />;
       },
     },
-  ], [freshness, incomplete, noActive]);
+  ], [freshness]);
   const emptyText = terminalError ? '终端列表加载失败，请稍后重试'
     : scope === 'holdings' ? '当前筛选（持仓）为空'
       : scope === 'watchlist' ? '当前筛选（自选）为空' : '暂无自选或持仓';
@@ -199,24 +206,27 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
         <Segmented size="small" options={SCOPES} value={scope} onChange={(v: string | number) => onScope(v as TerminalScope)} />
         <span className="muted small" style={{ marginLeft: 'auto' }}>{rows.length} 只</span>
       </div>
-      <DataGrid<CachedTerminalRow>
-        key={gridEmptyText}
-        testId="watch-table"
-        rows={rows}
-        columns={columns}
-        rowHeight={36}
-        loading={loading}
-        getRowId={rowIdOf}
-        batchUpdates
-        selectedId={selected}
-        onRowClick={onSelect}
-        onRowDoubleClick={onOpen}
-        rowClass={(r) => {
-          const { pendingClose, aged, stale, status } = terminalQuoteDisplay(r, freshness);
-          return !pendingClose && (stale || aged || status === 'unavailable') ? 'row-stale' : undefined;
-        }}
-        emptyText={gridEmptyText}
-      />
+      {/* Instance results update the empty signal cells without rebuilding the grid columns. */}
+      <WatchSignalState value={signalState}>
+        <DataGrid<CachedTerminalRow>
+          key={gridEmptyText}
+          testId="watch-table"
+          rows={rows}
+          columns={columns}
+          rowHeight={36}
+          loading={loading}
+          getRowId={rowIdOf}
+          batchUpdates
+          selectedId={selected}
+          onRowClick={onSelect}
+          onRowDoubleClick={onOpen}
+          rowClass={(r) => {
+            const { pendingClose, aged, stale, status } = terminalQuoteDisplay(r, freshness);
+            return !pendingClose && (stale || aged || status === 'unavailable') ? 'row-stale' : undefined;
+          }}
+          emptyText={gridEmptyText}
+        />
+      </WatchSignalState>
       <div className="table-foot muted small">单击切换图表与右侧卡片 · 双击进入候选信号卡详情 · 过期行情在现价列标记「已过期」，不可用见数据列</div>
     </>
   );
