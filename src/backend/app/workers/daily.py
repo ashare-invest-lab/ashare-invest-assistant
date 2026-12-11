@@ -125,12 +125,16 @@ def analyze(
     if batch.source:
         store_owned_snapshot(conn, owner, batch.source)
     elif not batch.instances and settings.daily_bars_source != "off":
-        ready, ready_issues = daily_bars_ready(
-            conn, owner, date, now=now, post_close_bar_recovery=post_close_bar_recovery,
+        ready, ready_issues = (
+            daily_bars_ready(conn, owner, date, now=now, post_close_bar_recovery=True)
+            if post_close_bar_recovery
+            else daily_bars_ready(conn, owner, date)
         )
         if ready:
-            snapshot, build_issues = build_owned_snapshot(
-                conn, owner, date, now=now, post_close_bar_recovery=post_close_bar_recovery,
+            snapshot, build_issues = (
+                build_owned_snapshot(conn, owner, date, now=now, post_close_bar_recovery=True)
+                if post_close_bar_recovery
+                else build_owned_snapshot(conn, owner, date)
             )
             batch.output["owned_snapshot_id"] = str(snapshot) if snapshot else None
             batch.output["issues"].extend((*ready_issues, *build_issues))
@@ -192,12 +196,16 @@ def _prepare_analysis(
     owned_ready = False
     owned_source = None
     if instances and settings.daily_bars_source != "off":
-        owned_ready, ready_issues = daily_bars_ready(
-            conn, owner, date, now=now, post_close_bar_recovery=post_close_bar_recovery,
+        owned_ready, ready_issues = (
+            daily_bars_ready(conn, owner, date, now=now, post_close_bar_recovery=True)
+            if post_close_bar_recovery
+            else daily_bars_ready(conn, owner, date)
         )
         if owned_ready:
-            owned_source, build_issues = prepare_owned_snapshot(
-                conn, owner, date, now=now, post_close_bar_recovery=post_close_bar_recovery,
+            owned_source, build_issues = (
+                prepare_owned_snapshot(conn, owner, date, now=now, post_close_bar_recovery=True)
+                if post_close_bar_recovery
+                else prepare_owned_snapshot(conn, owner, date, now=now)
             )
             issues.extend(ready_issues)
             issues.extend(build_issues)

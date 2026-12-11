@@ -329,7 +329,7 @@ def _finish_with_issue(conn: Connection, item: RowMapping, issue: str,
 
 def _transport_evidence(
     engine: Engine, item_id: uuid.UUID, item: RowMapping,
-    audit: dict[str, object], priority: Priority, clock: fetcher.Clock,
+    audit: dict[str, object], priority: Priority, clock: fetcher.Clock = intents.utcnow,
 ) -> Callable[[str, dict[str, object]], None]:
     """Keep one lifecycle row per attempt; evidence failures never retry or resend."""
     def observe(phase: str, data: dict[str, object]) -> None:
