@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+import hashlib
+import json
 import uuid
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from decimal import Decimal
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
 
-from sqlalchemy import Connection, Row, insert, select, text, true, update
+from sqlalchemy import Connection, Row, func, insert, select, text, true, update
 
 from app.aggregates.service import select_account
 from app.api.v1.portfolio import _account, _Pos
@@ -17,6 +20,7 @@ from app.db.tables.market import securities, trading_calendar
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.research import watchlist_items
 from app.db.tables.reviews import data_snapshots
+from app.db.tables.signals import candidate_signals
 from app.db.tables.strategy import (
     feature_catalog,
     strategies,
@@ -42,8 +46,11 @@ from app.replay.baseline import VERSION, manifest_hash, require_isolated
 from app.reports.service import DAILY_BAR_GAP_PREFIXES, build, canonical, covered, latest
 from app.risk.events import lock_risk
 from app.signals.locks import LockScope, ScopeChangedError, discover_before_write, prelock
+from app.signals.models import SignalInput
+from app.signals.screen import screen_membership
 from app.signals.service import candidate_inputs_scope
 from app.strategy.runtime import runnable
+from app.strategy.universe_norm import board_in_universe, normalize_universe
 from app.workers.assembly import (
     PreparedArchive,
     PreparedConclusion,
@@ -60,7 +67,14 @@ if TYPE_CHECKING:
 ANALYZE = "daily_analysis"
 REPORT = "daily_report"
 RECOVER = "daily_recover"
+STRATEGY_EVAL = "daily_strategy_eval"
+STRATEGY_EVAL_TIME = "18:00"
+STRATEGY_EVAL_USER = "tb76.daily_strategy_eval.user"
 BEIJING = dt.timezone(dt.timedelta(hours=8))
+
+
+def strategy_eval_enabled(settings: Settings | None) -> bool:
+    return getattr(settings, "post_close_strategy_eval_enabled", False) is True
 
 
 def _analysis_scope(
@@ -412,6 +426,633 @@ def _prepare_analysis(
     return AnalysisBatch(owned_source, signals, archives, output, instance_ids)
 
 
+class _ScreenInputs(TypedDict):
+    universe: dict[str, object] | None
+    quantity: Decimal | int
+    on_watchlist: bool
+    mount_policy: str
+
+
+@dataclass
+class StrategyInput:
+    instance: Row[Any]
+    version: Row[Any]
+    card: dict[str, Any]
+    code: str
+    position: _Pos | None
+    membership: _ScreenInputs
+
+
+class StrategyBatch:
+    """A read-only plan until each qualifying conclusion can be committed together."""
+
+    def __init__(self) -> None:
+        self.receipts: list[dict[str, Any]] = []
+        self.inputs: list[tuple[StrategyInput, dict[str, Any]]] = []
+        self.signals: list[PreparedConclusion] = []
+        self.archives: list[PreparedArchive] = []
+        self.source: DailySource | None = None
+        self.active_hash = ""
+        self.deduped = False
+
+
+def _strategy_hash(value: object) -> str:
+    return hashlib.sha256(canonical(value).encode()).hexdigest()
+
+
+def _strategy_source(
+    conn: Connection,
+    settings: Settings,
+    owner: uuid.UUID,
+    date: dt.date,
+) -> tuple[DailySource | None, str]:
+    if settings.daily_bars_source != "off":
+        now = _phase_now()
+        ready, _ = daily_bars_ready(conn, owner, date, now=now)
+        if not ready:
+            return None, "daily_bars_not_ready"
+        owned, _ = prepare_owned_snapshot(conn, owner, date, now=now)
+        return owned, "owned_source_or_card_missing"
+
+    if settings.app_env != "test":
+        return None, "owned_market_cache_adapter_missing"
+    try:
+        require_isolated(conn, app_env=settings.app_env)
+    except ValueError:
+        return None, "owned_market_cache_adapter_missing"
+    offline = conn.execute(
+        select(data_snapshots)
+        .where(
+            data_snapshots.c.user_id == owner,
+            data_snapshots.c.purpose == "report",
+            data_snapshots.c.licence_id.is_(None),
+            data_snapshots.c["items"]["schema_version"].astext == VERSION,
+            data_snapshots.c["items"]["simulation"].astext == "true",
+        )
+        .order_by(data_snapshots.c.created_at.desc(), data_snapshots.c.id.desc())
+        .limit(1)
+    ).first()
+    if offline is None or manifest_hash(offline.items) != offline.hash:
+        return None, "owned_source_or_card_missing"
+    return DailySource(offline.id, offline.hash, offline.items), ""
+
+
+def _strategy_targets(
+    instance: Row[Any],
+    version: Row[Any] | None,
+    card: dict[str, Any] | None,
+    role: str,
+    approved: bool,
+    account_id: uuid.UUID | None,
+    positions: dict[str, _Pos],
+    codes: set[str],
+    watches: set[str],
+    market: dict[str, Row[Any]],
+    registry: dict[str, dict[str, Any]],
+) -> list[tuple[str | None, StrategyInput | None, str | None]]:
+    from app.strategy.cards.source_reviews import required_features, source_issues
+
+    code = instance.security_code
+    if not approved:
+        return [(code, None, "user_not_approved")]
+    if instance.account_id != account_id:
+        return [(code, None, "account_scope_mismatch")]
+    if version is None:
+        return [(code, None, "version_unavailable")]
+    if not runnable(version.lifecycle, role):
+        return [(code, None, "runtime_lifecycle_blocked:" + str(instance.id))]
+    fields = card or {}
+    config = version.config
+    spec = config.get("spec", config)
+    rules = spec.get("rules", [])
+    exit_only = bool(rules) and all(
+        rule["role"] in {"weakening", "exit", "counter", "invalidation"} for rule in rules
+    )
+    if config.get("source_hash"):
+        gaps = source_issues(
+            registry, required_features(spec, fields), version.lifecycle
+        )
+        if gaps:
+            return [
+                (code, None, "runtime_source_gate:" + g["path"] + ":" + g["issue"]) for g in gaps
+            ]
+    if instance.scope == "watch_group":
+        return [(code, None, "scope_deferred")]
+    if instance.scope == "security" and code in codes:
+        targets = [code]
+    elif instance.scope == "account" and codes:
+        targets = sorted(codes)
+    else:
+        return [(code, None, "scope_mismatch")]
+
+    universe = normalize_universe(
+        fields.get("universe", config.get("universe")),
+        screen=config.get("screen", fields.get("screen")),
+    )
+    mount = str(fields.get("mount_policy", config.get("mount_policy", "user")) or "user")
+    out: list[tuple[str | None, StrategyInput | None, str | None]] = []
+    for code in targets:
+        master = market.get(code)
+        position = positions.get(code)
+        quantity = position.qty if position else 0
+        membership: _ScreenInputs = {
+            "universe": universe,
+            "quantity": quantity,
+            "on_watchlist": code in watches,
+            "mount_policy": mount,
+        }
+        # Holding eligibility is independent of the eventual proposed action.
+        problem = screen_membership(**membership, proposed_action="reduce")
+        if (exit_only or mount == "system_only") and quantity <= 0:
+            problem = "system_exit_only"
+        if not problem and (
+            master is None
+            or master.type != "stock"
+            or master.listing_status != "listed"
+            or master.type not in (universe or {}).get("security_types", [])
+            or not board_in_universe((universe or {}).get("boards"), master.board)
+        ):
+            problem = "security_not_eligible:" + code
+        out.append(
+            (
+                code,
+                StrategyInput(instance, version, fields, code, position, membership),
+                str(problem) if problem else None,
+            )
+        )
+    return out
+
+
+def _strategy_plan(
+    conn: Connection,
+    scope: LockScope,
+    settings: Settings,
+    owner: uuid.UUID,
+    date: dt.date,
+    role: str,
+    policy: Row[Any] | None,
+    require_report: bool,
+) -> tuple[StrategyBatch, dict[str, dict[str, Any]]]:
+    batch = StrategyBatch()
+    account_id, positions, codes, instances = _analysis_scope(conn, owner, date)
+    scope.parents(conn, owner, codes, {i.id for i in instances})
+    user = conn.execute(select(users.c.role, users.c.status).where(users.c.id == owner)).first()
+    approved = user is not None and user.status == "approved" and user.role == role
+    watches = set(
+        conn.scalars(
+            select(watchlist_items.c.security_code).where(
+                watchlist_items.c.user_id == owner,
+                watchlist_items.c.removed_at.is_(None),
+            )
+        )
+    )
+    market = {
+        r.code: r for r in conn.execute(select(securities).where(securities.c.code.in_(codes)))
+    }
+    registry = {
+        r.feature_key: {"unit": r.unit, "status": r.status, "source": r.source}
+        for r in conn.execute(select(feature_catalog))
+    }
+    ready = not require_report or latest(conn, owner, date) is not None
+    issue = "daily_report_not_ready" if not ready else "owned_source_or_card_missing"
+    instance_groups: dict[uuid.UUID, list[Any]] = {}
+    targets = []
+    for instance in instances:
+        version_id = instance.derived_strategy_version_id or instance.strategy_version_id
+        instance_groups.setdefault(version_id, []).append(
+            (
+                str(instance.id),
+                instance.scope,
+                instance.security_code,
+                instance.param_overrides or {},
+            )
+        )
+        version = conn.execute(
+            select(strategy_versions)
+            .join(strategies, strategies.c.id == strategy_versions.c.strategy_id)
+            .where(
+                strategy_versions.c.id == version_id,
+                (strategies.c.owner_user_id.is_(None) | (strategies.c.owner_user_id == owner)),
+            )
+        ).one_or_none()
+        card = (
+            conn.scalar(
+                select(strategy_card_versions.c.fields).where(
+                    strategy_card_versions.c.id == version.card_version_id,
+                )
+            )
+            if version
+            else None
+        )
+        for code, item, gate in _strategy_targets(
+            instance,
+            version,
+            card,
+            role,
+            approved,
+            account_id,
+            positions,
+            codes,
+            watches,
+            market,
+            registry,
+        ):
+            targets.append(
+                (
+                    instance.id,
+                    version_id,
+                    version.config_hash if version else None,
+                    code,
+                    item,
+                    gate,
+                    card is not None,
+                )
+            )
+
+    if ready and any(gate is None for _, _, _, _, _, gate, _ in targets):
+        batch.source, issue = _strategy_source(conn, settings, owner, date)
+    instruments = (
+        {
+            instrument["security_code"]: instrument
+            for instrument in batch.source.items["instruments"]
+        }
+        if batch.source
+        else {}
+    )
+    group_hashes = {key: _strategy_hash(rows) for key, rows in instance_groups.items()}
+    for instance_id, version_id, config_hash, code, item, gate, has_card in targets:
+        missing = None
+        if gate is None:
+            if batch.source is None or not has_card:
+                missing = issue or "owned_source_or_card_missing"
+            elif code not in instruments:
+                missing = "owned_source_security_missing:" + str(code)
+            elif policy is None:
+                missing = "engine_policy_seed_missing:" + str(code)
+        receipt = {
+            "key": [
+                str(owner),
+                date.isoformat(),
+                str(version_id),
+                batch.source.hash if batch.source else "missing:" + (missing or gate or issue),
+            ],
+            "instance_id": str(instance_id),
+            "security_code": code,
+            "instances_hash": group_hashes[version_id],
+            "config_hash": config_hash,
+            "state": "gate_rejected" if gate else "missing_input" if missing else "eligible",
+            "reason": gate or missing,
+        }
+        batch.receipts.append(receipt)
+        if item is not None and gate is None and missing is None:
+            batch.inputs.append((item, instruments[item.code]))
+
+    if not targets:
+        batch.receipts.append(
+            {"state": "missing_input", "reason": issue if not ready else "active_instances_missing"}
+        )
+    batch.active_hash = _strategy_hash(
+        (
+            batch.receipts,
+            role,
+            account_id,
+            sorted(watches),
+            sorted((code, pos.qty, pos.sellable) for code, pos in positions.items()),
+            {str(i.version.id): (i.version.lifecycle, i.card) for i, _ in batch.inputs},
+            str(policy.id) if policy else None,
+            registry,
+        )
+    )
+    scope.bindings.append(batch.active_hash)
+
+    if any(r["state"] != "eligible" for r in batch.receipts):
+        return batch, registry
+    p = pipeline_runs.c
+    previous = conn.scalar(
+        select(p.stats)
+        .where(
+            p.step == STRATEGY_EVAL_USER,
+            p.run_date == date,
+            p.stats["user_id"].astext == str(owner),
+            p.status.in_(("ok", "partial")),
+        )
+        .order_by(p.finished_at.desc(), p.id.desc())
+        .limit(1)
+    )
+    if (
+        previous
+        and previous["active_versions_hash"] == batch.active_hash
+        and not any(r["state"] == "gate_rejected" for r in previous["receipts"])
+    ):
+        batch.receipts = previous["receipts"]
+        batch.deduped = True
+    return batch, registry
+
+
+def _strategy_outcome(
+    item: StrategyInput,
+    result: dict[str, Any],
+) -> tuple[str, str | None]:
+    action = result["action"]
+    problem = screen_membership(**item.membership, proposed_action=action)
+    if problem:
+        return "gate_rejected", str(problem)
+    refs = result["rule_refs"]
+    if not result["evidence"] or not {"counter", "invalidation"} <= {r["role"] for r in refs}:
+        return "missing_input", "rule_evidence_counter_invalidation_missing"
+    if action in {"hold", "wait"}:
+        if result["gaps"] or any(r["passed"] is None for r in refs):
+            return "missing_input", "evaluation_inputs_incomplete"
+        return "zero_hit", None
+    return "archived", None
+
+
+def _reuse_frozen_strategy_signal(
+    conn: Connection,
+    owner: uuid.UUID,
+    prepared: PreparedConclusion,
+) -> PreparedConclusion:
+    signal = prepared.row.signal
+    cooldown_key = "same_template_cooldown"
+    if not any(gap.key == cooldown_key for gap in signal.gaps):
+        return prepared
+
+    # A candidate already frozen at 17:30 can now be its own cooldown predecessor.
+    # With incomplete calendar coverage that adds a gap and changes the snapshot UUID.
+    # Reuse the original identity only if that one derived gap accounts for the difference.
+    c, snapshot = candidate_signals.c, data_snapshots.c
+    items = snapshot["items"]
+    prior = conn.execute(
+        select(c.id, items)
+        .join(data_snapshots, snapshot.id == c.snapshot_id)
+        .where(
+            c.user_id == owner,
+            c.instance_id == prepared.row.instance_id,
+            c.strategy_version_id == prepared.row.strategy_version_id,
+            c.security_code == signal.security_code,
+            c.created_at == signal.created_at,
+            c.snapshot_id != signal.snapshot_id,
+            snapshot.user_id == owner,
+            snapshot.purpose == "signal",
+            items["source_snapshot_id"].astext == prepared.items["source_snapshot_id"],
+            items["source_hash"].astext == prepared.items["source_hash"],
+        )
+        .order_by(c.id)
+    )
+    for identifier, saved in prior:
+        candidate = json.loads(canonical(prepared.items))
+        for block in ("signal_input", "data_status_block"):
+            new, previous = candidate[block], saved[block]
+            new["gaps"] = [gap for gap in new["gaps"] if gap["key"] != cooldown_key]
+            if not new["gaps"]:
+                new["data_status"] = previous["data_status"]
+        candidate["signal_input"]["snapshot_id"] = saved["signal_input"]["snapshot_id"]
+        if candidate == saved:
+            prepared.row = prepared.row.model_copy(
+                update={
+                    "signal": SignalInput.model_validate(saved["signal_input"]),
+                    "candidate_signal_id": identifier,
+                },
+            )
+            prepared.items = saved
+            break
+    return prepared
+
+
+def _prepare_strategy_eval(
+    conn: Connection,
+    scope: LockScope,
+    settings: Settings,
+    owner: uuid.UUID,
+    date: dt.date,
+    role: str,
+    policy: Row[Any] | None,
+    require_report: bool,
+    nonce: uuid.UUID,
+) -> StrategyBatch:
+    batch, registry = _strategy_plan(
+        conn, scope, settings, owner, date, role, policy, require_report
+    )
+    if batch.deduped or batch.source is None or policy is None:
+        return batch
+    source = batch.source
+    pending = {
+        (r["instance_id"], r["security_code"]): r
+        for r in batch.receipts
+        if r["state"] == "eligible"
+    }
+    assembled: dict[str, list[PreparedConclusion]] = {}
+    predecessors: set[tuple[uuid.UUID, str]] = set()
+    for item, instrument in batch.inputs:
+        spec = copy.deepcopy(item.version.config.get("spec", item.version.config))
+        receipt = pending[(str(item.instance.id), item.code)]
+        if not (item.instance.param_overrides or {}).keys() <= spec.get("params_schema", {}).keys():
+            receipt.update(state="gate_rejected", reason="instance_parameter_not_declared")
+            continue
+        for key, value in (item.instance.param_overrides or {}).items():
+            spec["params_schema"][key]["default"] = value
+        result = evaluate_payload(
+            source.items,
+            snapshot_id=source.id,
+            security_code=item.code,
+            as_of=dt.datetime.combine(date, ANALYZE_AS_OF, BEIJING),
+            card=item.card,
+            spec=spec,
+            registry=registry,
+            market_rules=settings.business.market_rules,
+            factors=instrument.get("factors", []),
+            scalars=instrument.get("scalars", []),
+            lots=instrument.get("lots", []),
+            entry=instrument.get("entry"),
+            holding={
+                "qty": item.position.qty if item.position else 0,
+                "sellable": item.position.sellable if item.position else 0,
+            },
+        )
+        state, reason = _strategy_outcome(item, result)
+        receipt.update(state=state, reason=reason, action=result["action"], gaps=result["gaps"])
+        if state != "archived":
+            continue
+        strategy = conn.execute(
+            select(strategies).where(
+                strategies.c.id == item.version.strategy_id,
+            )
+        ).one()
+        conclusion = prepare_conclusion(
+            conn,
+            owner=owner,
+            instance=item.instance,
+            version=item.version,
+            strategy=strategy,
+            result=result,
+            registry=registry,
+            source=source,
+            policy=policy,
+            settings=settings,
+            predecessors=predecessors,
+        )
+        conclusion = _reuse_frozen_strategy_signal(conn, owner, conclusion)
+        receipt["gaps"] = [gap.key for gap in conclusion.row.signal.gaps]
+        assembled.setdefault(item.code, []).append(conclusion)
+        batch.signals.append(conclusion)
+
+    candidate_inputs_scope(
+        conn, scope, owner, [(s.row.instance_id, s.row.signal) for s in batch.signals]
+    )
+    for code, rows in assembled.items():
+        batch.archives.append(
+            prepare_archive(
+                conn,
+                scope,
+                owner,
+                code,
+                [s.row for s in rows],
+                policy,
+                settings=settings,
+                nonce=nonce,
+                snapshots={s.row.signal.snapshot_id: s.items for s in rows},
+            )
+        )
+    scope.bindings.append((batch.signals, batch.receipts))
+    return batch
+
+
+def _run_strategy_eval(
+    conn: Connection,
+    settings: Settings,
+    owner: uuid.UUID,
+    date: dt.date,
+    role: str,
+    policy: Row[Any] | None,
+    *,
+    require_report: bool,
+    parent_run_id: uuid.UUID | None,
+) -> dict[str, Any]:
+    lock_risk(conn, owner)
+    nonce = uuid.uuid4()
+    started = _phase_now()
+
+    def attempt() -> tuple[StrategyBatch, LockScope]:
+        scope = LockScope()
+        _prepare_strategy_eval(
+            conn,
+            scope,
+            settings,
+            owner,
+            date,
+            role,
+            policy,
+            require_report,
+            nonce,
+        )
+        prelock(conn, scope)
+        checked = LockScope()
+        batch = _prepare_strategy_eval(
+            conn,
+            checked,
+            settings,
+            owner,
+            date,
+            role,
+            policy,
+            require_report,
+            nonce,
+        )
+        if scope != checked:
+            raise ScopeChangedError
+        return batch, checked
+
+    batch, locked = discover_before_write(conn, attempt)
+    issues = {r["reason"] for r in batch.receipts if r.get("reason")}
+    issues.update(
+        "evaluated_input_gaps:" + r["security_code"]
+        for r in batch.receipts
+        if r["state"] == "archived" and r["gaps"]
+    )
+    output: dict[str, Any] = {
+        "user_id": str(owner),
+        "parent_run_id": str(parent_run_id) if parent_run_id else None,
+        "active_versions_hash": batch.active_hash,
+        "receipts": batch.receipts,
+        "issues": sorted(issues),
+        "deduped": batch.deduped,
+        "suggestion_ids": [],
+    }
+    if batch.deduped:
+        return output
+    if batch.archives and batch.source and settings.daily_bars_source != "off":
+        store_owned_snapshot(conn, owner, batch.source)
+    for signal in batch.signals:
+        signal.write(conn, owner, settings, locked)
+    for archive in batch.archives:
+        suggestion = write_archive(conn, owner, archive)["suggestion"]
+        output["suggestion_ids"].append(suggestion["id"])
+        if suggestion["gaps"]:
+            issues.add("evaluated_input_gaps:" + suggestion["security_code"])
+    output["issues"] = sorted(issues)
+    conn.execute(
+        insert(pipeline_runs).values(
+            id=uuid.uuid4(),
+            kind="daily_batch",
+            run_date=date,
+            step=STRATEGY_EVAL_USER,
+            status="partial" if issues else "ok",
+            started_at=started,
+            finished_at=func.clock_timestamp(),
+            stats=json.loads(canonical(output)),
+        )
+    )
+    return output
+
+
+def strategy_eval(
+    conn: Connection,
+    settings: Settings,
+    owner: uuid.UUID,
+    date: dt.date,
+    role: str,
+    policy: Row[Any] | None = None,
+    *,
+    parent_run_id: uuid.UUID | None = None,
+) -> dict[str, Any] | Literal[0]:
+    if not strategy_eval_enabled(settings):
+        return 0
+    local = _phase_now().astimezone(BEIJING)
+    if date != local.date() or local.time() < dt.time.fromisoformat(STRATEGY_EVAL_TIME):
+        return 0
+    if not covered(conn, date):
+        return 0
+    return _run_strategy_eval(
+        conn, settings, owner, date, role, policy, require_report=True, parent_run_id=parent_run_id
+    )
+
+
+def replay_strategy_eval(
+    conn: Connection,
+    settings: Settings,
+    owner: uuid.UUID,
+    date: dt.date,
+    role: str,
+    *,
+    policy: Row[Any] | None = None,
+    require_report: bool = False,
+) -> dict[str, Any]:
+    """Evaluate an isolated fixture in the caller's transaction."""
+    if not strategy_eval_enabled(settings):
+        raise ValueError("strategy_eval_disabled")
+    require_isolated(conn, app_env=settings.app_env)
+    return _run_strategy_eval(
+        conn,
+        settings,
+        owner,
+        date,
+        role,
+        policy if policy is not None else latest_policy(conn),
+        require_report=require_report,
+        parent_run_id=None,
+    )
+
+
 def _phase_now() -> dt.datetime:
     return dt.datetime.now(dt.UTC)
 
@@ -424,13 +1065,24 @@ def phase(
     settings: Settings, phase: str, trade_date: str, user_id: str | None = None, *,
     post_close_bar_recovery: bool = False,
 ) -> int:
-    import json
-
     from app.workers.jobs import _engine
 
+    if phase == STRATEGY_EVAL:
+        if not strategy_eval_enabled(settings):
+            return 0
+        if post_close_bar_recovery:
+            raise ValueError("strategy_eval_recovery_not_supported")
     date = dt.date.fromisoformat(trade_date)
-    if phase not in (ANALYZE, REPORT):
+    if phase not in (ANALYZE, REPORT, STRATEGY_EVAL):
         raise ValueError("unknown_daily_phase")
+    if phase == STRATEGY_EVAL:
+        local = _phase_now().astimezone(BEIJING)
+        if date > local.date() or (
+            date == local.date() and local.time() < dt.time.fromisoformat(STRATEGY_EVAL_TIME)
+        ):
+            return 0
+        if user_id is not None:
+            uuid.UUID(user_id)
     engine = _engine(settings)
     # Session lock survives per-user commits; duplicate consumers never overlap.
     with engine.connect() as conn:
@@ -457,13 +1109,18 @@ def phase(
                         pipeline_runs.c.step.in_(("tb76." + phase, "tb76.intent." + phase)),
                         pipeline_runs.c.run_date == date,
                         pipeline_runs.c.status == "running",
-                        pipeline_runs.c.stats["user_id"].astext == user_id,
+                        pipeline_runs.c.stats["user_id"].astext.is_not_distinct_from(user_id)
+                        if phase == STRATEGY_EVAL
+                        else pipeline_runs.c.stats["user_id"].astext == user_id,
                     )
                     .values(status="skipped", finished_at=start, error="daily_date_expired")
                 )
                 conn.commit()
                 return 0
-            if not covered(conn, date):
+            if (
+                phase == STRATEGY_EVAL
+                and start.astimezone(BEIJING).time() < dt.time.fromisoformat(STRATEGY_EVAL_TIME)
+            ) or not covered(conn, date):
                 conn.commit()
                 return 0
             intent_scope = (
@@ -475,6 +1132,9 @@ def phase(
                 *intent_scope, pipeline_runs.c.status == "running",
             ).order_by(pipeline_runs.c.started_at.desc()).limit(1)).first()
             intent_stats = (intent.stats or {}) if intent else {}
+            if phase == STRATEGY_EVAL and intent_stats.get("post_close_bar_recovery"):
+                conn.commit()
+                return 0
             effective = post_close_bar_recovery or bool(intent_stats.get("post_close_bar_recovery"))
             if effective and intent is None and conn.scalar(select(pipeline_runs.c.id).where(
                 *intent_scope, pipeline_runs.c.stats.contains({"post_close_bar_recovery": True}),
@@ -501,7 +1161,11 @@ def phase(
                     pipeline_runs.c.step == "tb76." + phase,
                     pipeline_runs.c.run_date == date,
                     pipeline_runs.c.status == "running",
-                    pipeline_runs.c.stats["user_id"].astext == user_id if user_id else true(),
+                    pipeline_runs.c.stats["user_id"].astext.is_not_distinct_from(user_id)
+                    if phase == STRATEGY_EVAL
+                    else (
+                        pipeline_runs.c.stats["user_id"].astext == user_id if user_id else true()
+                    ),
                 )
                 .values(status="skipped", finished_at=start)
             )
@@ -537,7 +1201,13 @@ def phase(
                     expired = True
                     break
                 with conn.begin() as tx:
-                    if phase == ANALYZE:
+                    outcome: dict[str, Any] | Literal[0]
+                    if phase == STRATEGY_EVAL:
+                        outcome = strategy_eval(
+                            conn, settings, owner.id, date, owner.role, policy,
+                            parent_run_id=run_id,
+                        )
+                    elif phase == ANALYZE:
                         outcome = analyze(
                             conn, settings, owner.id, date, owner.role, policy,
                             **({"post_close_bar_recovery": True} if effective else {}),
@@ -556,6 +1226,17 @@ def phase(
                         break
                 outcomes[str(owner.id)] = outcome
             status = "skipped" if expired and not outcomes else "partial"
+            if phase == STRATEGY_EVAL:
+                outcomes = {
+                    owner_id: {
+                        "deduped": value["deduped"],
+                        "receipts": len(value["receipts"]),
+                        "issues": value["issues"],
+                    }
+                    for owner_id, value in outcomes.items() if isinstance(value, dict)
+                }
+                if not expired and all(not value["issues"] for value in outcomes.values()):
+                    status = "ok"
             reason = "daily_date_expired" if expired else None
             conn.execute(
                 update(pipeline_runs)
@@ -614,12 +1295,24 @@ def report_task(
                  post_close_bar_recovery=post_close_bar_recovery)
 
 
+def strategy_eval_task(
+    settings: Settings, trade_date: str, user_id: str | None = None,
+) -> int:
+    if not strategy_eval_enabled(settings):
+        return 0
+    return phase(settings, STRATEGY_EVAL, trade_date, user_id)
+
+
 def recover_task(settings: Settings, user_id: str | None = None) -> int:
     from app.workers.jobs import _engine, _redis, enqueue_daily_task
 
     now = _phase_now()
     cutoff = now - dt.timedelta(hours=1)
     engine = _engine(settings)
+    tasks: tuple[str, ...] = (ANALYZE, REPORT)
+    if strategy_eval_enabled(settings):
+        tasks = (*tasks, STRATEGY_EVAL)
+    steps = [prefix + task for task in tasks for prefix in ("tb76.", "tb76.intent.")]
     with engine.connect() as conn:
         rows = conn.execute(
             select(
@@ -629,14 +1322,7 @@ def recover_task(settings: Settings, user_id: str | None = None) -> int:
                 pipeline_runs.c.stats,
             )
             .where(
-                pipeline_runs.c.step.in_(
-                    [
-                        "tb76." + ANALYZE,
-                        "tb76." + REPORT,
-                        "tb76.intent." + ANALYZE,
-                        "tb76.intent." + REPORT,
-                    ]
-                ),
+                pipeline_runs.c.step.in_(steps),
                 pipeline_runs.c.status == "running",
                 pipeline_runs.c.started_at < cutoff,
                 pipeline_runs.c.stats["user_id"].astext == user_id if user_id else true(),
@@ -659,7 +1345,19 @@ def recover_task(settings: Settings, user_id: str | None = None) -> int:
                     phase(settings, task, str(row.run_date), owner)
                 continue
             key = "tb76:recover:" + str(row.id)
-            if recovery:
+            if task == STRATEGY_EVAL:
+                local_time = _phase_now().astimezone(BEIJING).time()
+                if recovery or local_time < dt.time.fromisoformat(STRATEGY_EVAL_TIME):
+                    continue
+                if redis.exists(key):
+                    continue
+                record_intent(settings, task, str(row.run_date), user_id=owner)
+                if redis.set(key, 1, nx=True, ex=3600):
+                    enqueue_daily_task(
+                        redis, task, trade_date=str(row.run_date), user_id=owner, settings=settings,
+                    )
+                    count += 1
+            elif recovery:
                 if (task, owner) in replayed or redis.exists(key):
                     continue
                 if task == REPORT and any(
@@ -739,6 +1437,11 @@ def record_intent(
 ) -> None:
     from app.workers.jobs import _engine
 
+    if task == STRATEGY_EVAL:
+        if not strategy_eval_enabled(settings):
+            return
+        if post_close_bar_recovery or bar_watermark is not None:
+            raise ValueError("strategy_eval_recovery_not_supported")
     if post_close_bar_recovery and (not user_id or not bar_watermark):
         raise ValueError("daily_recovery_intent_requires_owner_and_watermark")
     day = dt.date.fromisoformat(date)
