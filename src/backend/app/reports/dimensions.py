@@ -24,8 +24,15 @@ from app.db.tables.accounts import accounts
 from app.db.tables.market import daily_bars, trading_calendar
 from app.db.tables.reviews import data_snapshots
 from app.db.tables.strategy import feature_catalog
+from app.features.horizon_zero_events import identifier
 from app.features.pipeline import FEATURE_SET_VERSION, instant, prepare
 from app.marketdata.daily_amount_unit import load_amount_unit, proved_amount_unit
+from app.marketdata.owned_valuation_scalars import (
+    CALC_VERSION,
+    PE,
+    PRICE_VALUATION_KEYS,
+    VALUATION_KEYS,
+)
 from app.replay.baseline import VERSION
 from app.reports import adjustment_gaps
 from app.reports.close_limits import LimitObservation
@@ -164,6 +171,7 @@ def load_inputs(
     from app.marketdata.daily_snapshot import (
         FINAL_AFTER,
         OWNED_VERSION,
+        active_licence_id,
         adjustment_context,
         report_bar_cutoff,
         same_day_bar_cutoff,
@@ -174,6 +182,8 @@ def load_inputs(
     sources = []
     suspended_today = False
     raw, factors, scalars, sessions = None, [], [], []
+    valuation_licence = None
+    unpriced_source, unpriced_scalars = None, []
     # Kept apart from the price source: the same-day owned row whose context classifies a
     # missing adjustment. A row that does not carry this code never ends the search for the
     # code's own source.
@@ -198,6 +208,10 @@ def load_inputs(
         if digest(body) != row.hash:
             raise ValueError("owned_source_hash_conflict")
         raw = next((i for i in body["instruments"] if i["security_code"] == code), None)
+        if schema == OWNED_VERSION and raw is None and unpriced_source is None:
+            unpriced_scalars = body.get("unpriced_valuations", {}).get(code, [])
+            if unpriced_scalars:
+                unpriced_source = row._mapping
         if schema == OWNED_VERSION and (raw is not None or selected is None):
             # The row on display classifies the gap; without one, the newest owned row of
             # the day does.
@@ -220,6 +234,12 @@ def load_inputs(
             if schema == OWNED_VERSION:
                 from app.reports.adjustments import frozen_factors
 
+                if (
+                    context is not None and context.licence_id is not None and any(
+                        scalar.get("feature_key") in VALUATION_KEYS for scalar in scalars
+                    ) and active_licence_id(conn, owner, now) == context.licence_id
+                ):
+                    valuation_licence = str(context.licence_id)
                 factors = [] if invalid_context else frozen_factors(
                     conn, owner, code, day, now, raw,
                     allowed_ids=context.eligible_ids if context else None,
@@ -227,6 +247,28 @@ def load_inputs(
                 )
             sources.append({"kind": schema, "id": str(row.id), "hash": row.hash})
             break
+    if unpriced_source is not None:
+        # The newer report supplies the valuation facts, even if price lookup found an older row.
+        scalars = [item for item in scalars if item.get("feature_key") not in VALUATION_KEYS]
+        scalars.extend(
+            item for item in unpriced_scalars
+            if item.get("feature_key") in VALUATION_KEYS - PRICE_VALUATION_KEYS
+        )
+        valuation_licence = None
+        try:
+            unpriced_context = adjustment_context(unpriced_source, owner, day)
+        except (KeyError, TypeError, ValueError):
+            unpriced_context = None
+        if (
+            unpriced_context is not None and unpriced_context.licence_id is not None
+            and active_licence_id(conn, owner, now) == unpriced_context.licence_id
+        ):
+            valuation_licence = str(unpriced_context.licence_id)
+        sources.append({
+            "kind": OWNED_VERSION,
+            "id": str(unpriced_source["id"]),
+            "hash": unpriced_source["hash"],
+        })
     instrument = raw
     no_owned_source = raw is None
     if raw is None:
@@ -296,6 +338,10 @@ def load_inputs(
             )
     return {
         "cutoff": standard_cutoff if post_close_bar_recovery else cutoff,
+        "financial_cutoff": standard_cutoff,
+        "bar_cutoff": bar_cutoff,
+        "post_close_bar_recovery": post_close_bar_recovery,
+        "valuation_licence": valuation_licence,
         "owner": owner,
         "suspended_today": suspended_today,
         "registry": registry,
@@ -353,6 +399,61 @@ def financial_pit(conn: Connection, basis: dict[str, Any], cutoff: dt.datetime) 
     )
 
 
+def _valuation_pit(
+    conn: Connection, data: dict[str, Any], key: str, row: dict[str, Any], basis: dict[str, Any],
+) -> bool:
+    day = data["day"]
+    cutoff = data.get("financial_cutoff", data["cutoff"])
+    tags = basis.get("pit_basis")
+    versions = basis.get("versions")
+    if (
+        row.get("date") != str(day)
+        or basis.get("calc_version") != CALC_VERSION
+        or not isinstance(tags, list) or not tags
+        or not all(isinstance(tag, str) and tag for tag in tags)
+        or not isinstance(versions, list) or not versions
+        or not data.get("valuation_licence")
+    ):
+        return False
+    try:
+        for version in versions:
+            identifier(version)
+        financial = instant(basis["financial_available_from"])
+        aggregate = instant(basis["available_from"])
+        capital_at = basis.get("capital_available_from")
+        capital = instant(capital_at) if capital_at is not None else financial
+        if aggregate != max(financial, capital) or aggregate > cutoff:
+            return False
+        if key == PE and financial > dt.datetime.combine(day, dt.time(9, 30), BEIJING):
+            return False
+        if not financial_pit(conn, basis, cutoff):
+            return False
+        price_at = basis.get("price_available_from")
+        if price_at is None:
+            return instant(row["available_at"]) == aggregate and (
+                key not in PRICE_VALUATION_KEYS or row["value"] is None
+            )
+        price = instant(price_at)
+        if (
+            key not in PRICE_VALUATION_KEYS
+            or basis.get("price_date") != str(day)
+            or basis.get("price_licence_id") != data["valuation_licence"]
+            or price > data.get("bar_cutoff", cutoff)
+            or (price > cutoff and not data.get("post_close_bar_recovery"))
+            or instant(row["available_at"]) != max(price, aggregate)
+        ):
+            return False
+        return any(
+            bar.get("trade_date") == str(day) and bar.get("is_final") is True
+            and instant(bar["first_seen_at"]) == price
+            and bar.get("close") is not None
+            and Decimal(str(bar["close"])) == Decimal(basis["close_raw"])
+            for bar in data.get("raw", {}).get("bars", [])
+        )
+    except (KeyError, TypeError, ValueError, ArithmeticError):
+        return False
+
+
 def scalar(
     conn: Connection, data: dict[str, Any], key: str
 ) -> tuple[Any, str | None, dt.datetime | None, list[dict[str, str]], dict[str, Any]]:
@@ -379,9 +480,18 @@ def scalar(
     entry = registry.get(key)
     candidates = []
     for r in data["scalars"]:
+        if r["feature_key"] != key:
+            continue
+        candidate_cutoff = cutoff
+        if key in VALUATION_KEYS:
+            candidate_cutoff = data.get("financial_cutoff", cutoff)
+            if (
+                key in PRICE_VALUATION_KEYS and data.get("post_close_bar_recovery")
+                and r.get("date") == str(day)
+            ):
+                candidate_cutoff = data.get("bar_cutoff", candidate_cutoff)
         if (
-            r["feature_key"] == key
-            and instant(r["available_at"]) <= cutoff
+            instant(r["available_at"]) <= candidate_cutoff
             and r.get("date", str(day)) <= str(day)
         ):
             candidates.append(r)
@@ -392,7 +502,11 @@ def scalar(
     basis = row.get("basis", {})
     if row["unit"] != entry["unit"]:
         raise ValueError("scalar_unit_mismatch")
-    if key in GROUPS["fundamental"] and not financial_pit(conn, basis, cutoff):
+    if key in VALUATION_KEYS:
+        valid = _valuation_pit(conn, data, key, row, basis)
+    else:
+        valid = key not in GROUPS["fundamental"] or financial_pit(conn, basis, cutoff)
+    if not valid:
         return None, row["unit"], None, [missing(key, "financial_pit_receipt_unavailable")], basis
     if key not in GROUPS["fundamental"] and row.get("date") != str(day):
         return None, row["unit"], None, [missing(key, "no_current_session_value")], basis

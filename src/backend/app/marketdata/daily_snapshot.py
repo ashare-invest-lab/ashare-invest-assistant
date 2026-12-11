@@ -25,6 +25,8 @@ from app.marketdata.daily_bars import TDX_LOCAL_SOURCE, daily_universe
 from app.marketdata.daily_finality import BACKFILL_LATEST_START, final_at
 from app.marketdata.daily_finality import FINAL_AFTER as FINAL_AFTER
 from app.marketdata.owned_financial_versions import latest_np_yoy_scalars
+from app.marketdata.owned_readers import ReadScope
+from app.marketdata.owned_valuation_scalars import PRICE_VALUATION_KEYS, latest_valuation_scalars
 from app.replay.baseline import manifest_hash
 from app.reports.service import covered
 
@@ -392,6 +394,7 @@ def prepare_owned_snapshot(
     final_after = _at(trade_date, FINAL_AFTER)
     instruments: list[dict[str, Any]] = []
     omitted: list[dict[str, str]] = []
+    unpriced_valuations: dict[str, list[dict[str, Any]]] = {}
     included_dates: list[dt.date] = []
     if now is None:
         now = dt.datetime.now(dt.UTC)
@@ -400,8 +403,13 @@ def prepare_owned_snapshot(
         trade_date, now, post_close_bar_recovery=post_close_bar_recovery,
     )
     # Financial point-in-time never widens with the bars: it stays at the report window.
-    financial_scalars = latest_np_yoy_scalars(
-        conn, owner, active, codes, as_of=report_bar_cutoff(trade_date, now)
+    fin_cutoff = report_bar_cutoff(trade_date, now)
+    selected, batch_id = report_selection(conn, owner, active, codes, trade_date, fin_cutoff)
+    financial_scalars = latest_np_yoy_scalars(conn, owner, active, codes, as_of=fin_cutoff)
+    valuations = latest_valuation_scalars(
+        conn, owner, active, codes, trade_date=trade_date, as_of=fin_cutoff,
+        price_cutoff=day_cutoff, checked_at=now, post_close_bar_recovery=post_close_bar_recovery,
+        resolved_scope=ReadScope(owner, active, now), published_candidates=selected,
     )
 
     def bar_cutoff(row: object) -> dt.datetime:
@@ -420,19 +428,18 @@ def prepare_owned_snapshot(
             continue
         rows = grouped.get(code, [])
         today = _today_row(rows, trade_date)
-        if today is None:
-            omitted.append({"security_code": code, "issue": f"daily_bars_missing:{code}"})
-            continue
         # T-B141: mairui 行仅当 source_licence_id 等于当前 active 证书才计入；
         # 其它未绑定（NULL / 别的 licence / 无 active 证书）仍标 unbound。
-        if _mairui_unbound(today, active) or any(
-            _mairui_unbound(row, active) and _include_historical(row, as_of) for row in rows
+        if today is not None and (
+            _mairui_unbound(today, active) or any(
+                _mairui_unbound(row, active) and _include_historical(row, as_of) for row in rows
+            )
         ):
             omitted.append(
                 {"security_code": code, "issue": f"owned_snapshot_licence_unbound:{code}"}
             )
             continue
-        fetched = _col(today, "fetched_at")
+        fetched = _col(today, "fetched_at") if today is not None else None
         if (
             isinstance(fetched, dt.datetime)
             and fetched.tzinfo is not None
@@ -440,12 +447,20 @@ def prepare_owned_snapshot(
         ):
             omitted.append({"security_code": code, "issue": f"daily_bars_not_final:{code}"})
             continue
-        if (
+        if today is None or (
             isinstance(fetched, dt.datetime)
             and fetched.tzinfo is not None
             and fetched > bar_cutoff(today)
         ):
-            omitted.append({"security_code": code, "issue": f"daily_bars_after_asof:{code}"})
+            issue = "daily_bars_missing" if today is None else "daily_bars_after_asof"
+            omitted.append({"security_code": code, "issue": f"{issue}:{code}"})
+            # Keep these report facts outside the instrument list used by strategy evaluation.
+            independent = [
+                row for row in valuations.get(code, [])
+                if row["feature_key"] not in PRICE_VALUATION_KEYS
+            ]
+            if independent:
+                unpriced_valuations[code] = independent
             continue
         bars: list[dict[str, Any]] = []
         gaps: list[dict[str, str]] = []
@@ -459,7 +474,10 @@ def prepare_owned_snapshot(
                 bars.append(_bar_item(row))
                 included_dates.append(row.trade_date)
         instruments.append(
-            _instrument(code, str(board), bars, gaps, financial_scalars.get(code, []))
+            _instrument(
+                code, str(board), bars, gaps,
+                [*financial_scalars.get(code, []), *valuations.get(code, [])],
+            )
         )
 
     omitted.sort(key=lambda row: row["security_code"])
@@ -473,20 +491,19 @@ def prepare_owned_snapshot(
     else:
         sessions = []
 
-    cutoff = report_bar_cutoff(trade_date, now)
-    selected, batch_id = report_selection(conn, owner, active, codes, trade_date, cutoff)
     if active and sessions:
         from app.reports.adjustments import freeze
         licensed = [
             i for i in instruments
             if i["bars"] and all(
-                r.source == "mairui" and r.source_licence_id == active and r.fetched_at <= cutoff
+                r.source == "mairui" and r.source_licence_id == active
+                and r.fetched_at <= fin_cutoff
                 for r in grouped[i["security_code"]] if _include_historical(r, bar_cutoff(r))
             )
         ]
-        freeze(conn, owner, active, licensed, sessions, cutoff, selected=selected)
+        freeze(conn, owner, active, licensed, sessions, fin_cutoff, selected=selected)
 
-    items = {
+    items: dict[str, Any] = {
         "schema_version": OWNED_VERSION,
         "trade_date": trade_date.isoformat(),
         "calendar_basis": _CALENDAR_BASIS,
@@ -494,11 +511,13 @@ def prepare_owned_snapshot(
         "instruments": instruments,
         "omitted": omitted,
     }
+    if unpriced_valuations:
+        items["unpriced_valuations"] = unpriced_valuations
     digest = manifest_hash(items)
     context = {
         "schema": "s2.mairui.report.v1", "trade_date": trade_date.isoformat(),
         "licence_id": str(active) if active is not None else None,
-        "eval_cutoff": cutoff.astimezone(dt.UTC).isoformat(timespec="microseconds"),
+        "eval_cutoff": fin_cutoff.astimezone(dt.UTC).isoformat(timespec="microseconds"),
         "eligible_version_ids": sorted({str(row.id) for row in selected}),
         "batch_receipt_id": str(batch_id) if batch_id is not None else None,
     }
