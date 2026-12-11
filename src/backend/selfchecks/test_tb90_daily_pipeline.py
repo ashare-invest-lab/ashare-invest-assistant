@@ -352,7 +352,8 @@ def test_late_ingest_expires_and_worker_sweep_finishes_the_run(
     expired = AT + dt.timedelta(seconds=105)
     state, calls, waits = run_synthetic(e, bid, monkeypatch, clock=lambda: expired)
     assert state == "expired"
-    assert calls == [] and waits == []
+    assert calls == []
+    assert waits == []
     # Simulate a missed Redis notification after the collector commits the expiration.
     e.rds.delete("jobs:worker")
     monkeypatch.setattr(jobs, "_now", lambda: expired)

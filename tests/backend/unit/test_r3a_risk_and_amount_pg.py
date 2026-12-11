@@ -35,6 +35,7 @@ from app.ingest.upstream import Signal
 from app.marketdata import daily_amount_unit, daily_snapshot
 from app.master import daily_delivery, mairui_snapshot
 from app.reports import dimensions, service
+from app.workers import jobs
 
 from tests.backend.unit.test_gbe_gap_582_market_overview_pg import pg_engine as pg_engine
 from tests.backend.unit.test_report_close_limits import CODE, DAY, SETTINGS, seed
@@ -133,6 +134,13 @@ def assert_expired(world, bid, attempted):
 
 
 def test_request_window_and_late_worker_zero_send(world, monkeypatch):
+    monkeypatch.setattr(jobs, "_engine", lambda _: world.engine)
+    for now, allowed in (
+        (at(17, 9, 59), False), (at(17, 10), True), (at(17, 11, 44), True),
+        (at(17, 11, 45), False), (at(17, 16), False),
+    ):
+        scheduled = {task for task, _, _ in jobs.slot_jobs(SETTINGS, now)}
+        assert (jobs.MAIRUI_SNAPSHOT in scheduled) is allowed
     assert request(world, at(17, 9, 59)) is None
     assert request(world, at(17, 11, 45)) is None
     bid = request(world, at(17, 11, 44))
@@ -149,6 +157,21 @@ def test_request_window_and_late_worker_zero_send(world, monkeypatch):
     wire.assert_not_called()
     loader.assert_not_called()
     assert_expired(world, bid, [])
+
+
+def test_read_deadline_is_forwarded_to_a_generic_transport_mock(world, monkeypatch):
+    bid = request(world, world.stamp)
+    transport = Mock(return_value=SimpleNamespace(
+        status=200, body=[{"dm": CODE, "mc": "合成"}], signal=Signal.OK,
+    ))
+    monkeypatch.setattr(egress, "mairui_get", transport)
+    pause = Mock()
+    assert process(world, bid, pause) == "fetched"
+    assert transport.call_count == 3 and pause.call_count == 2
+    for call in transport.call_args_list:
+        assert call.kwargs["wire_deadline"] == at(17, 14, 15)
+        assert call.kwargs["read_deadline"] == at(17, 14, 50)
+    assert_lease_released(world.engine)
 
 
 @pytest.mark.parametrize("successful_calls", [1, 2])

@@ -264,7 +264,10 @@ def process(
             if grant is None:
                 raise DailyHaltError("authorization_unavailable")
             read_deadline = dt.datetime.combine(day, READ_DEADLINE, BEIJING)
-            supports_read_deadline = "read_deadline" in inspect.signature(mairui_get).parameters
+            parameters = inspect.signature(mairui_get).parameters
+            supports_read_deadline = "read_deadline" in parameters or any(
+                param.kind is inspect.Parameter.VAR_KEYWORD for param in parameters.values()
+            )
             if not supports_read_deadline and upstream is None:
                 raise DailyHaltError("read_deadline_unavailable")
             secret = secret_loader(engine, lid)
