@@ -1072,8 +1072,47 @@ def test_index_sent_before_cutoff_can_first_be_seen_after_cutoff(close_slot):
         assert c.scalar(select(index_daily_bar_versions.c.seen_at)) == w.stamp
 
 
-def _patch_https_socketpair(monkeypatch, server_factory):
-    """Route egress._https_get through a real local OS socketpair (zero external I/O)."""
+def _build_ephemeral_tls_contexts(tmp_path):
+    """Generate an ephemeral self-signed EC cert in tmp_path (zero repo cert/key material)."""
+    import ssl
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import NameOID
+
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, egress.HOST)])
+    now_utc = dt.datetime.now(dt.UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now_utc - dt.timedelta(minutes=5))
+        .not_valid_after(now_utc + dt.timedelta(hours=1))
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName(egress.HOST)]), critical=False)
+        .sign(key, hashes.SHA256())
+    )
+    cert_file = tmp_path / "ephemeral_test_cert.pem"
+    key_file = tmp_path / "ephemeral_test_key.pem"
+    cert_file.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
+    key_file.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
+    client_ctx = ssl.create_default_context(cafile=str(cert_file))
+    return client_ctx, server_ctx
+
+
+def _patch_https_socketpair(monkeypatch, server_factory, *, tls_dir=None):
+    """Route egress._https_get through a real local OS socketpair (plain or real TLS)."""
     import _socket
     import socket
     import threading
@@ -1083,25 +1122,18 @@ def _patch_https_socketpair(monkeypatch, server_factory):
     pending_mairui = [0]
     orig_getaddrinfo = socket.getaddrinfo
     orig_socket = socket.socket
+    client_ctx, server_ctx = (
+        _build_ephemeral_tls_contexts(tls_dir) if tls_dir is not None else (None, None)
+    )
 
-    class _RawStub:
-        def __init__(self, sock):
-            self._sock = sock
-            self.connected = False
-
-        def settimeout(self, timeout):
-            self._sock.settimeout(timeout)
-
+    class _PairSocket(orig_socket):
         def connect(self, _addr):
-            self.connected = True
-
-        def close(self):
-            self._sock.close()
+            return None
 
     class _SslCtxStub:
-        def wrap_socket(self, raw_stub, server_hostname=None):
+        def wrap_socket(self, raw_sock, server_hostname=None):
             assert server_hostname == egress.HOST
-            return raw_stub._sock
+            return raw_sock
 
     def fake_getaddrinfo(host, port, *args, **kwargs):
         if host != egress.HOST:
@@ -1114,25 +1146,38 @@ def _patch_https_socketpair(monkeypatch, server_factory):
             return orig_socket(*args, **kwargs)
         pending_mairui[0] -= 1
         a, b = _socket.socketpair()
-        client_sock = orig_socket(a.family, a.type, a.proto, fileno=a.detach())
+        client_sock = _PairSocket(a.family, a.type, a.proto, fileno=a.detach())
         server_sock = orig_socket(b.family, b.type, b.proto, fileno=b.detach())
         client_socks.append(client_sock)
         handler = server_factory()
 
         def run():
+            peer = server_sock
             try:
-                handler(server_sock)
+                if server_ctx is not None:
+                    server_sock.settimeout(2.0)
+                    peer = server_ctx.wrap_socket(server_sock, server_side=True)
+                handler(peer)
+            except OSError:
+                return
             finally:
-                server_sock.close()
+                try:
+                    peer.close()
+                finally:
+                    server_sock.close()
 
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
         threads.append(thread)
-        return _RawStub(client_sock)
+        return client_sock
 
     monkeypatch.setattr(egress.socket, "getaddrinfo", fake_getaddrinfo)
     monkeypatch.setattr(egress.socket, "socket", fake_socket)
-    monkeypatch.setattr(egress.ssl, "create_default_context", lambda: _SslCtxStub())
+    monkeypatch.setattr(
+        egress.ssl,
+        "create_default_context",
+        (lambda: client_ctx) if client_ctx is not None else (lambda: _SslCtxStub()),
+    )
     return client_socks, threads
 
 
@@ -1160,10 +1205,20 @@ def test_deadline_socket_socketpair_complete_http200_json_and_rawio_contract(mon
         assert isinstance(reader, io.BufferedReader)
         assert isinstance(reader.raw, egress._DeadlineRawIO)
         assert reader.raw.readable() is True
-        assert wrapped.makefile("rb", buffering=128).raw.readable() is True
+        reader_b = wrapped.makefile("rb", buffering=128)
+        assert reader_b.raw.readable() is True
         for bad_mode in ("r", "wb", "r+b"):
             with pytest.raises(ValueError, match="unsupported_deadline_makefile_mode"):
                 wrapped.makefile(bad_mode)
+        with pytest.raises(ValueError, match="buffer size"):
+            wrapped.makefile("rb", buffering=0)
+        assert wrapped._io_refs == 2
+        # Ref-counting: closing wrapped while streams remain open keeps underlying fd alive.
+        wrapped.close()
+        assert c_sock.fileno() != -1
+        reader.close()
+        reader.close()  # idempotent
+        assert c_sock.fileno() != -1
         wrapped.sendall(b"ping")
         assert s_sock.recv(4) == b"ping"
         s_sock.sendall(b"pong")
@@ -1183,8 +1238,8 @@ def test_deadline_socket_socketpair_complete_http200_json_and_rawio_contract(mon
         s_sock.sendall(b"z")
         with pytest.raises(TimeoutError, match="read_deadline_exceeded"):
             post_expired.recv(1)
-        reader.close()
-        wrapped.close()
+        reader_b.close()
+        assert c_sock.fileno() == -1
     finally:
         s_sock.close()
         c_sock.close()
@@ -1228,10 +1283,52 @@ def test_deadline_socket_socketpair_complete_http200_json_and_rawio_contract(mon
     assert socks[-1].fileno() == -1
 
 
+@pytest.mark.parametrize("use_tls", [False, True], ids=["plain", "tls"])
+def test_deadline_socket_connection_close_split_packets_plain_and_real_tls(
+    monkeypatch, tmp_path, use_tls,
+):
+    # 会让它失败的错误实现：_DeadlineSocket.close() 不计 _io_refs 直接关闭底层 tls/socket，
+    # 致使 HTTPConnection.getresponse() 在 Connection: close 响应头后提前断开，延迟到达的正文立即报 IncompleteResponseError。
+    import time
+
+    payload_bytes = b'[{"t":"2026-12-04","c":12.5}]'
+    headers = (
+        b"HTTP/1.1 200 OK\r\n"
+        b"Content-Type: application/json\r\n"
+        b"Connection: close\r\n"
+        + f"Content-Length: {len(payload_bytes)}\r\n\r\n".encode("ascii")
+    )
+
+    def split_close_server(server_sock):
+        req = _read_http_request(server_sock)
+        if not req:
+            return
+        server_sock.sendall(headers)
+        time.sleep(0.12)
+        server_sock.sendall(payload_bytes)
+
+    socks, threads = _patch_https_socketpair(
+        monkeypatch, lambda: split_close_server, tls_dir=tmp_path if use_tls else None,
+    )
+    deadline = time.monotonic() + 0.80
+    status, body = egress._https_get(
+        "/hsindex/list/", "fictional", decimal=True,
+        read_remaining=lambda: deadline - time.monotonic(),
+    )
+    for t in threads:
+        t.join(timeout=2.0)
+    assert status == 200
+    assert body == [{"t": "2026-12-04", "c": Decimal("12.5")}]
+    assert socks[0].fileno() == -1
+
+
+@pytest.mark.parametrize("use_tls", [False, True], ids=["plain", "tls"])
 @pytest.mark.parametrize("stage", ["header", "body", "non_200_body"])
-def test_deadline_socket_socketpair_slow_drip_aborts_at_deadline(monkeypatch, stage):
+def test_deadline_socket_socketpair_slow_drip_aborts_at_deadline(
+    monkeypatch, tmp_path, use_tls, stage,
+):
     # 会让它失败的错误实现：只用 settimeout(20) 或让 makefile 退回 tls.makefile，
-    # 每 0.04s 慢滴 1 字节在单次 getresponse()/read() 内永不触发空闲超时，总耗时 >1.5s 才返回 200。
+    # 每 0.045s 慢滴 1 字节在单次 getresponse()/read() 内永不触发空闲超时，总耗时 >1.5s 才返回 200。
     import time
 
     drip_stop = False
@@ -1241,7 +1338,10 @@ def test_deadline_socket_socketpair_slow_drip_aborts_at_deadline(monkeypatch, st
         _read_http_request(server_sock)
         try:
             if stage == "header":
-                raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n[]"
+                raw = (
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    b"Connection: close\r\nContent-Length: 2\r\n\r\n[]"
+                )
                 started.append(time.monotonic())
                 for i in range(len(raw)):
                     if drip_stop:
@@ -1253,7 +1353,7 @@ def test_deadline_socket_socketpair_slow_drip_aborts_at_deadline(monkeypatch, st
                 body_bytes = b'{"data":"' + b"x" * 40 + b'"}'
                 headers = (
                     code_line
-                    + b"\r\nContent-Type: application/json\r\n"
+                    + b"\r\nContent-Type: application/json\r\nConnection: close\r\n"
                     + f"Content-Length: {len(body_bytes)}\r\n\r\n".encode("ascii")
                 )
                 server_sock.sendall(headers)
@@ -1266,7 +1366,9 @@ def test_deadline_socket_socketpair_slow_drip_aborts_at_deadline(monkeypatch, st
         except OSError:
             return
 
-    socks, threads = _patch_https_socketpair(monkeypatch, lambda: slow_server)
+    socks, threads = _patch_https_socketpair(
+        monkeypatch, lambda: slow_server, tls_dir=tmp_path if use_tls else None,
+    )
     deadline_s = 0.22
     t0 = time.monotonic()
 

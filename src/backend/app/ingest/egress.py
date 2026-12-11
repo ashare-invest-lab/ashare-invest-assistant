@@ -291,12 +291,19 @@ class _DeadlineRawIO(io.RawIOBase):
 
     def __init__(self, wrapped: _DeadlineSocket) -> None:
         self._w = wrapped
+        self._released = False
 
     def readable(self) -> bool:
         return True
 
     def readinto(self, b: bytearray | memoryview) -> int:  # type: ignore[override]
         return self._w.recv_into(b)
+
+    def close(self) -> None:
+        if not self._released:
+            self._released = True
+            self._w._decref_io()
+        super().close()
 
 
 class _DeadlineSocket:
@@ -308,6 +315,13 @@ class _DeadlineSocket:
         self._sock = sock
         self._read_remaining = read_remaining
         self._cap = cap
+        self._io_refs = 0
+        self._closed = False
+
+    def _decref_io(self) -> None:
+        self._io_refs -= 1
+        if self._closed and self._io_refs <= 0:
+            self._sock.close()
 
     def _prepare(self) -> None:
         rem = self._read_remaining()
@@ -340,15 +354,22 @@ class _DeadlineSocket:
     def makefile(self, mode: str = "rb", buffering: int = -1) -> io.BufferedReader:
         if "r" not in mode or "b" not in mode or "w" in mode or "+" in mode:
             raise ValueError("unsupported_deadline_makefile_mode")
+        self._io_refs += 1
         raw = _DeadlineRawIO(self)
-        return (
-            io.BufferedReader(raw)
-            if buffering < 0
-            else io.BufferedReader(raw, buffer_size=buffering)
-        )
+        try:
+            return (
+                io.BufferedReader(raw)
+                if buffering < 0
+                else io.BufferedReader(raw, buffer_size=buffering)
+            )
+        except Exception:
+            raw.close()
+            raise
 
     def close(self) -> None:
-        self._sock.close()
+        self._closed = True
+        if self._io_refs <= 0:
+            self._sock.close()
 
     def __getattr__(self, name: str) -> object:
         return getattr(self._sock, name)
@@ -375,6 +396,7 @@ def _https_get(
     sending = False
     raw: socket.socket | None = None
     tls: ssl.SSLSocket | None = None
+    response: http.client.HTTPResponse | None = None
     try:
         if before_connect is not None:
             before_connect()
@@ -465,6 +487,9 @@ def _https_get(
     except Exception:  # noqa: BLE001 - sanitize; never chain upstream/credential detail
         raise DailyHaltError("transport_or_response_failed_no_retry") from None
     finally:
+        if response is not None:
+            with suppress(Exception):
+                response.close()
         if tls is not None:
             with suppress(Exception):
                 tls.close()
