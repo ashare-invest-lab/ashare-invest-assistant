@@ -572,13 +572,13 @@ def slot_jobs(settings: Settings, now: dt.datetime) -> list[tuple[str, str, dict
         plan.append(
             (DAILY_BARS_FETCH, DAILY_BARS_FETCH_TIME, {"trade_date": str(bj.date())}, is_open)
         )
-    start1800 = dt.datetime.combine(bj.date(), dt.time(18), BEIJING)
-    if start1800 <= bj < start1800 + dt.timedelta(seconds=SLOT_WINDOW_S):
+    start1710 = dt.datetime.combine(bj.date(), dt.time(17, 10), BEIJING)
+    if start1710 <= bj < start1710 + dt.timedelta(seconds=SLOT_WINDOW_S):
         from app.reports.service import covered
 
         with _engine(settings).connect() as conn:
             is_open = covered(conn, bj.date())
-        plan.append((MAIRUI_SNAPSHOT, "18:00", {"trade_date": str(bj.date())}, is_open))
+        plan.append((MAIRUI_SNAPSHOT, "17:10", {"trade_date": str(bj.date())}, is_open))
     report_start = dt.datetime.combine(bj.date(), dt.time(17, 30), BEIJING)
     in_report_window = report_start <= bj < report_start + dt.timedelta(seconds=SLOT_WINDOW_S)
     recon_slot = next(

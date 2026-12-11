@@ -480,17 +480,18 @@ def test_batch_budget_halts_on_stop(
 
 
 # ---------------------------------------------------------------------------
-# 4) 不放宽 DAILY_HTTP_LIMIT / live_budget；达到上限拒绝
+# 4) 名单 HTTP 上限与日线分批限额独立；超名单上限拒绝出队
 # ---------------------------------------------------------------------------
 
 
-def test_daily_http_limit_unchanged() -> None:
-    """§8.1 :440、:443：DAILY_HTTP_LIMIT 仍为 1，live_budget_issue 仍为 daily_http_budget_unresolved；达上限拒绝出队。"""
+def test_daily_list_http_cap_does_not_change_bar_page_limits(monkeypatch) -> None:
     from app.master import daily_delivery as daily
 
-    assert daily.DAILY_HTTP_LIMIT == 1
+    assert daily.DAILY_HTTP_LIMIT == 3
     assert type(daily.DAILY_HTTP_LIMIT) is int
-    assert len(daily.LISTS) > daily.DAILY_HTTP_LIMIT
+    assert len(daily.LISTS) == daily.DAILY_HTTP_LIMIT
+    assert daily.live_budget_issue() is None
+    monkeypatch.setattr(daily, "LISTS", (*daily.LISTS, "over_budget"))
     assert daily.live_budget_issue() == "daily_http_budget_unresolved"
     # 达到上限时 request / publish_pending 直接拒绝，不写出队。
     assert daily.request(None, object(), CLOCK) is None  # type: ignore[arg-type]

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import Connection, Table, func, insert, select, text, update
+from sqlalchemy import Connection, func, insert, select, text, update
 from sqlalchemy.exc import IntegrityError
 
 from app.config_files import SecuritiesMaster
@@ -28,12 +28,17 @@ from app.db.tables.market import (
     security_risk_flag_history,
     trading_calendar,
 )
-from app.master.sync import BEIJING, listing_status_for, risk_flag
+from app.master.sync import BEIJING, risk_flag
 
 TASK = "master.mairui_risk_snapshot"
 DATASETS = frozenset({"hslt_list", "bj_list_all", "kc_list_all"})
 PUBLIC_PATHS = "/hslt/list;/bj/list/all;/kc/list/all"
 SOURCE = "mairui_list"
+SNAPSHOT_TIME = dt.time(17, 10)
+# Keep the legacy SQL trigger value for the master_runs constraint and existing readers.
+RUN_TRIGGER = "beat_1800"
+SCHEDULED_SLOT = "beat_1710"
+LISTING_SOURCES = {"SH": "sse_list", "SZ": "szse_list", "BJ": "bse_list"}
 
 
 @dataclass(frozen=True)
@@ -55,8 +60,9 @@ def _runs(conn: Connection, day: dt.date) -> Any:  # noqa: ANN401
 
 
 def _period(
-    conn: Connection, table: Table, code: str, day: dt.date, key: str, value: str | None, sid: int
+    conn: Connection, code: str, day: dt.date, value: str | None, sid: int
 ) -> None:
+    table = security_risk_flag_history
     c = table.c
     old = conn.execute(
         select(table).where(c.code == code, c.valid_until.is_(None)).with_for_update()
@@ -70,7 +76,7 @@ def _period(
     )
     if old is not None and old.valid_from > day:
         raise ValueError("out_of_order_history")
-    if old is not None and old._mapping[key] == value and source == SOURCE:
+    if old is not None and old.risk_flag == value and source == SOURCE:
         return
     if old is not None:
         if old.valid_from == day:
@@ -80,10 +86,7 @@ def _period(
             .where(c.code == code, c.valid_from == old.valid_from)
             .values(valid_until=day)
         )
-    extra = {"reason": SOURCE} if key == "listing_status" else {}
-    conn.execute(
-        insert(table).values(code=code, valid_from=day, snapshot_id=sid, **{key: value}, **extra)
-    )
+    conn.execute(insert(table).values(code=code, valid_from=day, snapshot_id=sid, risk_flag=value))
 
 
 def apply_delivery(
@@ -101,8 +104,8 @@ def apply_delivery(
     day = snapshot_day or bj.date()
     if day > bj.date():
         raise ValueError("snapshot_day_in_future")
-    if day == bj.date() and bj.time() < dt.time(18):
-        raise ValueError("before_beijing_1800")
+    if day == bj.date() and bj.time() < SNAPSHOT_TIME:
+        raise ValueError("before_beijing_1710")
     is_open = conn.execute(
         select(trading_calendar.c.is_open).where(trading_calendar.c.date == day)
     ).scalar_one_or_none()
@@ -125,7 +128,7 @@ def apply_delivery(
         delivery.fetched_at.tzinfo is None
         or delivery.fetched_at > now
         or delivery.fetched_at.astimezone(BEIJING).date() != day
-        or delivery.fetched_at.astimezone(BEIJING).time() < dt.time(18)
+        or delivery.fetched_at.astimezone(BEIJING).time() < SNAPSHOT_TIME
         or delivery.datasets != DATASETS
     ):
         issue = "incomplete_or_wrong_time_delivery"
@@ -171,7 +174,7 @@ def apply_delivery(
     rid = int(
         conn.execute(
             insert(master_runs)
-            .values(started_at=now, trigger="beat_1800")
+            .values(started_at=now, trigger=RUN_TRIGGER)
             .returning(master_runs.c.id)
         ).scalar_one()
     )
@@ -231,37 +234,20 @@ def apply_delivery(
                     if row.listing_status not in {"listed", "delisting_period"}:
                         continue  # Never revive, add, delist or mark missing from this source.
                     flag = risk_flag(names[row.code])
-                    status = listing_status_for(names[row.code])
-                    _period(conn, security_risk_flag_history, row.code, day, "risk_flag", flag, sid)
-                    _period(
-                        conn,
-                        security_listing_status_history,
-                        row.code,
-                        day,
-                        "listing_status",
-                        status,
-                        sid,
-                    )
-                    if row.risk_flag != flag or row.listing_status != status:
+                    _period(conn, row.code, day, flag, sid)
+                    if row.risk_flag != flag:
                         changes.append(
                             {
                                 "code": row.code,
-                                "before": {
-                                    "risk_flag": row.risk_flag,
-                                    "listing_status": row.listing_status,
-                                },
-                                "after": {"risk_flag": flag, "listing_status": status},
+                                "before": {"risk_flag": row.risk_flag},
+                                "after": {"risk_flag": flag},
                             }
                         )
-                    sources = {
-                        **(row.field_sources or {}),
-                        "risk_flag": SOURCE,
-                        "listing_status": SOURCE,
-                    }
+                    sources = {**(row.field_sources or {}), "risk_flag": SOURCE}
                     conn.execute(
                         update(securities)
                         .where(securities.c.code == row.code)
-                        .values(risk_flag=flag, listing_status=status, field_sources=sources)
+                        .values(risk_flag=flag, field_sources=sources)
                     )
                     seen.append(row.code)
         except (ValueError, IntegrityError):
@@ -282,6 +268,7 @@ def apply_delivery(
         )
     stats = {
         "task": TASK,
+        "scheduled_slot": SCHEDULED_SLOT,
         "trade_date": str(day),
         "source": SOURCE,
         "sha256": sha,
@@ -328,21 +315,32 @@ def read_flags(conn: Connection, code: str, day: dt.date, *, as_of: dt.datetime)
         or code not in run.stats["seen_codes"]
     ):
         return unknown
+    listing_source = LISTING_SOURCES.get(code.rpartition(".")[2])
+    if listing_source is None:
+        return unknown
     values = {}
-    for table, key in [
-        (security_risk_flag_history, "risk_flag"),
-        (security_listing_status_history, "listing_status"),
-    ]:
+    for table, key, source in (
+        (security_risk_flag_history, "risk_flag", SOURCE),
+        (security_listing_status_history, "listing_status", listing_source),
+    ):
+        conditions = [
+            table.c.code == code,
+            table.c.valid_from <= day,
+            table.c.valid_until.is_(None) | (table.c.valid_until > day),
+            table.c.recorded_at <= as_of,
+            master_snapshots.c.source == source,
+            master_snapshots.c.trade_date <= day,
+            master_snapshots.c.parse_status == "ok",
+            master_snapshots.c.fetched_at <= as_of,
+        ]
+        if table is security_listing_status_history:
+            conditions.append(table.c.reason == "exchange_list")
         row = conn.execute(
-            select(table.c[key], master_snapshots.c.source, master_snapshots.c.fetched_at)
+            select(table.c[key])
             .join(master_snapshots, master_snapshots.c.id == table.c.snapshot_id)
-            .where(
-                table.c.code == code,
-                table.c.valid_from <= day,
-                (table.c.valid_until.is_(None) | (table.c.valid_until > day)),
-            )
+            .where(*conditions)
         ).first()
-        if row is None or row.source != SOURCE or row.fetched_at > as_of:
+        if row is None:
             return unknown
         values[key] = row[0]
     if values["listing_status"] not in {"listed", "delisting_period"}:
@@ -352,7 +350,7 @@ def read_flags(conn: Connection, code: str, day: dt.date, *, as_of: dt.datetime)
     ).scalar_one()
     return {
         "fetched_at": fetched,
-        "data_as_of": dt.datetime.combine(day, dt.time(18), BEIJING),
+        "data_as_of": dt.datetime.combine(day, SNAPSHOT_TIME, BEIJING),
         "f.is_st": values["risk_flag"] in {"st", "star_st", "delisting"},
         "f.is_delisting_period": values["listing_status"] == "delisting_period",
         "source": SOURCE,

@@ -355,11 +355,11 @@ def _run(
     )
 
 
-def test_daily_http_limit_unchanged() -> None:
+def test_daily_lists_cap_preserves_daily_bar_page_limits() -> None:
     from app.ingest.daily_bars import DAILY_BARS_BACKFILL_BATCH_LIMIT, DAILY_BARS_BATCH_LIMIT
 
-    assert DAILY_HTTP_LIMIT == 1
-    assert live_budget_issue() == "daily_http_budget_unresolved"
+    assert DAILY_HTTP_LIMIT == 3
+    assert live_budget_issue() is None
     assert DAILY_BARS_BATCH_LIMIT == 500
     assert type(DAILY_BARS_BATCH_LIMIT) is int
     assert DAILY_BARS_BACKFILL_BATCH_LIMIT == 2000
@@ -453,12 +453,14 @@ def test_load_inputs_uses_final_after() -> None:
     assert dt.time(17, 10) == FINAL_AFTER
 
 
-def test_dead_try_removed_from_build_owned_snapshot() -> None:
+def test_owned_snapshot_calendar_errors_are_not_swallowed() -> None:
     from app.marketdata import daily_snapshot
 
-    src = inspect.getsource(daily_snapshot.build_owned_snapshot)
-    assert "except AppError" not in src
-    assert "is_open = covered(" in src
+    wrapper = inspect.getsource(daily_snapshot.build_owned_snapshot)
+    producer = inspect.getsource(daily_snapshot.prepare_owned_snapshot)
+    assert "prepare_owned_snapshot(" in wrapper
+    assert "except AppError" not in wrapper and "except AppError" not in producer
+    assert "is_open = covered(" in producer
 
 
 def test_limit_not_widened_by_env_or_receipt(

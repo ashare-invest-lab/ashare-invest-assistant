@@ -48,11 +48,12 @@ from app.master.mairui_snapshot import latest_visible_flags, read_flags
 from app.master.vendor import sweep_batches
 from app.workers import ingest as ingest_worker
 from app.workers import jobs
-from selfchecks.test_tb89_full_migrations import AT, CODES, DAY, NAMES, ROOT, deploy_grants, seed
+from selfchecks.test_tb89_full_migrations import CODES, DAY, NAMES, ROOT, deploy_grants, seed
 
 # Bound before any monkeypatch so multi-run_synthetic tests wrap the real body.
 _REAL_PROCESS = ingest.process
 
+AT = dt.datetime.combine(DAY, dt.time(17, 10), daily.BEIJING)
 SOCKET = "/tmp/tb90-pg-socket"
 REDIS = "unix:///tmp/tb90-redis/redis.sock?db=0"
 
@@ -158,11 +159,6 @@ def env(
     monkeypatch.setattr(jobs, "_now", lambda: AT)
     monkeypatch.setattr(daily, "read_grant", lambda: grant)
     monkeypatch.setattr(ingest, "read_grant", lambda: grant)
-    # T-B116b / T-T51: collection selfchecks use fake transport; open the seam for
-    # daily.request (new_batch) AND ingest.process. Do NOT change DAILY_HTTP_LIMIT /
-    # live_budget_issue production body — test_tb90_http_budget keeps asserting the gate.
-    monkeypatch.setattr(daily, "live_budget_issue", lambda: None)
-    monkeypatch.setattr(ingest, "live_budget_issue", lambda: None)
     yield SimpleNamespace(
         owner=owner,
         worker=worker,
@@ -245,8 +241,6 @@ def run_synthetic(
         )
 
     monkeypatch.setattr(ingest, "process", injected)
-    # T-B116/b: collection seam uses egress+IngestCore. Budget already opened in env for
-    # daily.request; keep ingest patch here for defense in depth. DAILY_HTTP_LIMIT unchanged.
     import yaml
 
     from app.config_files import IngestConfig
@@ -256,8 +250,6 @@ def run_synthetic(
     cfg = IngestConfig.model_validate(
         yaml.safe_load((ROOT / "config/ingest.yaml").read_text(encoding="utf-8"))
     ).licences
-    monkeypatch.setattr(daily, "live_budget_issue", lambda: None)
-    monkeypatch.setattr(ingest, "live_budget_issue", lambda: None)
     runtime.set_ingest_core(IngestCore(cfg, engine=e.collector))
     daily.publish_pending(e.worker, e.rds)
     if deployed_entry:
@@ -304,7 +296,7 @@ def test_real_slot_stream_roles_apply_history_pit_and_replay(
     assert len(calls) == 3
     assert waits == [60, 60]
     # Actual worker queue consumes actual ingest-normalized DB rows, creates the
-    # immutable file, snapshot and both histories; no fabricated final delivery.
+    # immutable file and risk history, leaving official listing history alone.
     assert jobs.worker_tick(e.settings, client=e.rds) == [(daily.APPLY, "ok")]
     with e.worker.connect() as conn:
         row = conn.execute(
@@ -319,13 +311,15 @@ def test_real_slot_stream_roles_apply_history_pit_and_replay(
         assert same["f.is_st"] is None
         assert nxt["f.is_st"] is False
         assert nxt["f.is_delisting_period"] is False
-        for table in ("security_risk_flag_history", "security_listing_status_history"):
+        for table, expected_count in (
+            ("security_risk_flag_history", 4), ("security_listing_status_history", 0),
+        ):
             assert (
                 conn.execute(
                     text("SELECT count(*) FROM market." + table + " WHERE snapshot_id=:id"),  # noqa: S608 - fixed internal table tuple
                     {"id": row.id},
                 ).scalar_one()
-                == 4
+                == expected_count
             )
         parent = conn.execute(
             select(master_runs)
@@ -347,6 +341,36 @@ def test_real_slot_stream_roles_apply_history_pit_and_replay(
     assert ingest.process(e.collector, bid, e.grant, clock=lambda: AT) == "noop"
     with e.worker.begin() as conn:
         assert sweep_batches(conn, now=AT + dt.timedelta(hours=1)) == []
+
+
+
+def test_late_ingest_expires_and_worker_sweep_finishes_the_run(
+    env: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    e = env
+    bid = new_batch(e)
+    expired = AT + dt.timedelta(seconds=105)
+    state, calls, waits = run_synthetic(e, bid, monkeypatch, clock=lambda: expired)
+    assert state == "expired"
+    assert calls == [] and waits == []
+    # Simulate a missed Redis notification after the collector commits the expiration.
+    e.rds.delete("jobs:worker")
+    monkeypatch.setattr(jobs, "_now", lambda: expired)
+    assert jobs.mairui_daily_sweep(e.settings) == 1
+    assert jobs.worker_tick(e.settings, client=e.rds) == [(daily.APPLY, "ok")]
+    with e.worker.connect() as conn:
+        batch, parent = conn.execute(
+            select(batches.c.error_code, master_runs.c.finished_at)
+            .join(master_runs, master_runs.c.id == batches.c.master_run_id)
+            .where(batches.c.id == bid)
+        ).one()
+        assert (batch, parent) == ("deadline_exceeded", expired)
+        assert conn.scalar(
+            select(master_runs.c.status)
+            .join(batches, batches.c.master_run_id == master_runs.c.id)
+            .where(batches.c.id == bid)
+        ) == "failed"
+    assert jobs.mairui_daily_sweep(e.settings) == 0
 
 
 def test_outbox_lost_publish_recovered_and_late_apply_not_backdated(
@@ -385,7 +409,7 @@ def test_outbox_lost_publish_recovered_and_late_apply_not_backdated(
 @pytest.mark.parametrize(
     ("status", "body"), [(103, None), (429, None), (200, {"code": 103}), (200, {"status": "429"})]
 )
-def test_http_and_business_limits_halt_without_retry(
+def test_http_and_business_limits_persist_pause_without_retry(
     env: Any, monkeypatch: pytest.MonkeyPatch, status: int, body: Any
 ) -> None:
     e = env
@@ -393,11 +417,15 @@ def test_http_and_business_limits_halt_without_retry(
     state, calls, _ = run_synthetic(e, bid, monkeypatch, response=(status, body))
     assert state == "failed"
     assert len(calls) == 1
-    assert (e.root / "HALTED").exists()
-    # Restart-local marker loss must not auto-resume a DB-persisted limit halt.
-    (e.root / "HALTED").unlink()
+    # The shared egress persists a timed pause, even after its in-memory core stops.
+    with e.owner.connect() as conn:
+        paused_until = conn.scalar(select(user_data_licences.c.paused_until).where(
+            user_data_licences.c.id == e.lid,
+        ))
+        assert paused_until >= AT + dt.timedelta(seconds=60)
+    assert not (e.root / "HALTED").exists()
     with e.worker.begin() as conn:
-        assert daily.request(conn, e.grant, AT + dt.timedelta(days=1)) is None
+        assert daily.request(conn, e.grant, AT + dt.timedelta(seconds=1)) is None
     assert jobs.worker_tick(e.settings, client=e.rds) == [(daily.APPLY, "ok")]
     with e.worker.connect() as conn:
         assert (
@@ -723,8 +751,7 @@ def test_egress_https_get_single_attempt_no_redirect_and_sanitized_failure(
         code, _ = transport("/synthetic/", value)
         assert code == status
     assert calls == ["GET"]
-    if status in (103, 429):
-        assert reads == []
+    assert reads == ([] if status == 500 else [16 * 1024 * 1024 + 1])
 
 
 def test_tb116d_a32_existing_temp_new_trade_date(

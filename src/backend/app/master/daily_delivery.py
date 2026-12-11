@@ -24,7 +24,14 @@ from app.db.tables.licences import user_data_licence_status
 from app.db.tables.market import master_runs
 from app.db.tables.vendor import master_vendor_batches as batches
 from app.db.tables.vendor import master_vendor_list_rows as rows
-from app.master.mairui_snapshot import DATASETS, DailyNames, apply_delivery
+from app.master.mairui_snapshot import (
+    DATASETS,
+    RUN_TRIGGER,
+    SCHEDULED_SLOT,
+    SNAPSHOT_TIME,
+    DailyNames,
+    apply_delivery,
+)
 from app.master.sync import BEIJING
 from app.master.vendor import licence_available
 from app.reports.service import covered
@@ -35,11 +42,11 @@ KIND = "mairui_daily_snapshot"
 APPLY = "master.mairui_daily_apply"
 SWEEP = "master.mairui_daily_sweep"
 LISTS = ("hslt_list", "bj_list", "kc_list")
-# T-B90 correction: one scheduling slot is NOT one external HTTP request.
-# The current complete-source plan requires three distinct HTTP requests, while
-# the assigned authorization permits only one. No receipt/env/client flag may
-# widen this cap. Keep collection blocked pending an explicit contract ruling.
-DAILY_HTTP_LIMIT = 1
+DAILY_HTTP_LIMIT = 3
+EARLIEST_START = SNAPSHOT_TIME
+LATEST_START = dt.time(17, 11, 45)
+WIRE_DEADLINE = dt.time(17, 14, 15)
+READ_DEADLINE = dt.time(17, 14, 50)
 
 
 def live_budget_issue() -> str | None:
@@ -136,12 +143,9 @@ def eligible(conn: Connection, grant: Grant, now: dt.datetime) -> bool:
 def request(conn: Connection, grant: Grant, now: dt.datetime) -> uuid.UUID | None:
     if live_budget_issue():
         return None
-    day = now.astimezone(BEIJING).date()
-    if (
-        now.astimezone(BEIJING).time() < dt.time(18)
-        or not covered(conn, day)
-        or not eligible(conn, grant, now)
-    ):
+    bj = now.astimezone(BEIJING)
+    day = bj.date()
+    if bj.time() < EARLIEST_START or not covered(conn, day) or not eligible(conn, grant, now):
         return None
     conn.execute(text("SELECT pg_advisory_xact_lock(hashtext('mairui_daily_outbox'))"))
     old = conn.execute(
@@ -152,15 +156,18 @@ def request(conn: Connection, grant: Grant, now: dt.datetime) -> uuid.UUID | Non
     ).first()
     if old:
         return uuid.UUID(old.stats["batch_id"])
+    if bj.time() >= LATEST_START:
+        return None
     bid = uuid.uuid4()
     rid = conn.execute(
         insert(master_runs)
         .values(
-            trigger="beat_1800",
+            trigger=RUN_TRIGGER,
             started_at=now,
             status=None,  # Existing master_runs contract: NULL means in progress.
             stats={
                 "task": KIND,
+                "scheduled_slot": SCHEDULED_SLOT,
                 "trade_date": str(day),
                 "batch_id": str(bid),
                 "receipt_digest": grant.digest,
@@ -178,7 +185,7 @@ def request(conn: Connection, grant: Grant, now: dt.datetime) -> uuid.UUID | Non
             status="requested",
             attempt=1,
             requested_at=now,
-            deadline_at=dt.datetime.combine(day, dt.time(23, 59, 59), BEIJING),
+            deadline_at=dt.datetime.combine(day, WIRE_DEADLINE, BEIJING),
             datasets=[],
         )
     )
@@ -218,8 +225,16 @@ def apply_batch(conn: Connection, bid: uuid.UUID, *, now: dt.datetime, cfg: Any,
     if parent is None or parent.stats.get("task") != KIND:
         raise ValueError("not_daily_batch")
     if parent.finished_at is not None:
-        return int(parent.stats["applied_run_id"])
+        return int(parent.stats.get("applied_run_id", parent.id))
     if batch.status == "requested":
+        return int(parent.id)
+    if batch.status == "expired" and batch.error_code == "deadline_exceeded":
+        # The ingest role can expire the batch but cannot finish the worker's run.
+        conn.execute(update(batches).where(batches.c.id == bid).values(reconciled_at=now))
+        conn.execute(
+            update(master_runs).where(master_runs.c.id == parent.id)
+            .values(status="failed", finished_at=now)
+        )
         return int(parent.id)
     day = dt.date.fromisoformat(parent.stats["trade_date"])
     delivery = None

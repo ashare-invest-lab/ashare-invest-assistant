@@ -234,7 +234,12 @@ def build(
             cleared = {prefix + code for code in repaired for prefix in DAILY_BAR_ISSUE_PREFIXES}
             issues = [issue for issue in issues if issue not in cleared]
         gaps.extend(
-            _gap("pipeline." + issue, "策略装配缺口；未填造置信度、止损或正式卡批准。")
+            _gap(
+                "pipeline." + issue,
+                "当日尚无可用于日报的收盘日线。"
+                if issue.startswith("daily_bars_missing:")
+                else "策略装配缺口；未填造置信度、止损或正式卡批准。",
+            )
             for issue in issues
         )
     report_account = None
@@ -511,6 +516,7 @@ def build(
         snapshot, dimensions, dimension_evidence, suspended = build_with_suspension(
             conn, user_id, identifier, code, date, now, index_signal=index_signal,
             limit_facts=limits.get(code),
+            **({"post_close_bar_recovery": True} if post_close_bar_recovery else {}),
         )
         if suspended:
             gaps.append(
