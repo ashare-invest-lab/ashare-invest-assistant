@@ -701,3 +701,6 @@ DAILY-MISS-1211｜DONE｜两只（MISS_A／MISS_B）17:15 例行 P1 实发均得
 - 2026-12-11 08:23 MST | PR #946@d27acf4e（S2-C2）获 ai.0（A席19/19＋A1S 28/28）与 ai.7（B席16文件逐行）双席同头终审 PASS，合入评论已备妥，只等 CI 48810566252 全绿即合入；ai.7 同步在本地 S2-C3 工作树补齐主方案两行文案/归类同步（备 #946 合入后秒推 S2-C3 PR）
 - 2026-12-11 08:38 MST | R3-A 本地实现交付 dcd46a98（旧契约 252＋新专项 10 过，严守 0 DDL/ACL，master_runs.trigger 保 beat_1800＋stats.scheduled_slot=beat_1710，规格书与巡检预案已同步至 v5.1/v4.1），已派 ai.0＋ai.7 双席预核
 - 2026-12-11 08:47 MST | 编排者下达 DIRECTION@4598b972『长期纪律』及 PRECHECK.md：已当轮急派 Codex L2（ai.4）执行 DISC-A5-MERGE-GATE-1211（在既有 merge-approved.sh＋ci.yml 收口非作者签注、逐项 PRECHECK 回执、测试仅虚构码 999991–999995 三项机器卡口并用草稿 PR 实证拦截）；同步派 Kimi 对齐 #946 与 S2-C3 的 A.4 虚构码核查与 PRECHECK 1–7+3a 逐项回执，并向在途 R3-B/R3-C 广播新纪律（commit 冠单号、3a 负例说明、指数真码理由声明、合后删分支）
+- 2026-12-11 09:09 MST | CI-EFF-C3 整件结单 DONE（5/5 轮全后端 main push CI 最慢片 29.8/27.8/30.3/27.4/30.4m 全部 <=32m，done/CI-EFF-C3-CLOSE-WATCH-1211/result.md）
+- 2026-12-11 09:09 MST | PR #946@d27acf4e（DAILY-ADJ-S2-C2，档位：高）已按长期纪律贴齐 PRECHECK 1–7+3a、ai.2 发表非作者签注 issuecomment-7626542626、写入合入人 ai.5 合入 main@c86645b2（第 18 单）并删分支（耗时记账：开单 03:20 / 最终头 08:11 → 签注 09:04 → 合入 09:06 MST）
+- 2026-12-11 09:09 MST | 落实 DIRECTION@b70b7f16『评审分档与提速』：PR #951@69a327d6（DISC-A5 三项机械卡口，档位：高，Draft #950 三项拦截已实证关闭）派 ai.0＋Kimi 双审及 ai.6 盯 CI；派 ai.4 同步 main 推 S2-C3 Ready PR（档位：高）后收口 R3-A B1/B2；派 ai.3 收口 R3-C 保护窗两处边界；派 ai.7 产出本周 C.2 外出学习笔记（全席 8/8 满载）
