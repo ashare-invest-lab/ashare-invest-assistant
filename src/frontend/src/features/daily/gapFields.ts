@@ -30,6 +30,14 @@ export const GAP_FIELD = {
   source_snapshot: '来源快照',
 };
 const GAP_ISSUE = {
+  adjust_no_bars: '没有行情：当日没有可用的最终日线',
+  adjust_calendar_incomplete: '日历未齐：窗口里的交易日历不完整',
+  adjust_board_missing: '板块映射缺失：证券主数据里没有这个代码的板块',
+  adjust_licence_unbound: '证照未绑定：当日行情不属于本次报告可用的证照',
+  adjust_reader_refused: '读者拒冻：复权证明未通过核验',
+  adjust_proof_missing: '证明缺失：麦蕊权息记录与后复权日线的双证未能互证',
+  adjust_held: '按设计保留缺口',
+  adjust_not_run: '功能或调度未做：当日没有跑复权放行',
   source_unavailable: '未取得可用数据',
   missing_input_or_warmup: '缺少输入数据或历史数据不足',
   unit_identity_or_frozen_producer_unverified: '单位、数据对应关系或计算规则尚未核实',
@@ -51,5 +59,5 @@ export function dimensionGap(key: string, message: string, dimension?: string) {
   if (issue === UNIT_PENDING && ['f.close_qfq', 'f.high_qfq', 'f.low_qfq'].includes(key)) {
     detail = '价格单位待实测确认';
   }
-  return { field, detail };
+  return { field, detail, adjustment: issue.startsWith('adjust_') };
 }

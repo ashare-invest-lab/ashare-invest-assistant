@@ -27,6 +27,7 @@ from app.db.tables.strategy import feature_catalog
 from app.features.pipeline import FEATURE_SET_VERSION, instant, prepare
 from app.marketdata.daily_amount_unit import load_amount_unit, proved_amount_unit
 from app.replay.baseline import VERSION
+from app.reports import adjustment_gaps
 from app.reports.close_limits import LimitObservation
 from app.reports.index_regime import FEATURE as INDEX_REGIME
 from app.reports.index_regime import IndexRegime
@@ -166,6 +167,8 @@ def load_inputs(
     sources = []
     suspended_today = False
     raw, factors, scalars, sessions = None, [], [], []
+    selected, context = None, None
+    invalid_context = False
     accepted = (VERSION, OWNED_VERSION)
     for row in conn.execute(
         select(data_snapshots)
@@ -186,6 +189,12 @@ def load_inputs(
         if digest(body) != row.hash:
             raise ValueError("owned_source_hash_conflict")
         raw = next((i for i in body["instruments"] if i["security_code"] == code), None)
+        if schema == OWNED_VERSION:
+            selected = row._mapping
+            try:
+                context = adjustment_context(selected, owner, day)
+            except (KeyError, TypeError, ValueError):
+                invalid_context = True
         if raw is not None:
             suspended_today = schema == OWNED_VERSION and any(
                 gap.get("trade_date") == day.isoformat()
@@ -200,16 +209,15 @@ def load_inputs(
             if schema == OWNED_VERSION:
                 from app.reports.adjustments import frozen_factors
 
-                try:
-                    context = adjustment_context(row._mapping, owner, day)
-                except (KeyError, TypeError, ValueError):
-                    factors = []
-                else:
-                    candidates, build_cutoff = context if context is not None else (None, None)
-                    factors = frozen_factors(conn, owner, code, day, now, raw,
-                                             allowed_ids=candidates, eval_cutoff=build_cutoff)
+                factors = [] if invalid_context else frozen_factors(
+                    conn, owner, code, day, now, raw,
+                    allowed_ids=context.eligible_ids if context else None,
+                    eval_cutoff=context.cutoff if context else None,
+                )
+        if raw is not None or selected is not None:
             sources.append({"kind": schema, "id": str(row.id), "hash": row.hash})
             break
+    instrument = raw
     no_owned_source = raw is None
     if raw is None:
         # Global market rows carry no licence/owner binding. Never use another
@@ -255,6 +263,15 @@ def load_inputs(
             frame["features"]["f.rsi14"] = None
     except (ValueError, KeyError, TypeError, ArithmeticError):
         frame_error = True
+    adjust_gap = None
+    if frame is not None and not frame_error and (selected is not None or no_owned_source) and not (
+        frame["visible_dates"] and frame["visible_dates"][-1] == str(day)
+        and frame["features"].get("f.close_qfq") is not None
+    ):
+        adjust_gap = adjustment_gaps.NOT_RUN if invalid_context else adjustment_gaps.classify(
+            conn, owner, code, day, now, snapshot=selected, context=context, raw=instrument,
+            factors_found=bool(factors),
+        )
     return {
         "cutoff": cutoff,
         "owner": owner,
@@ -264,6 +281,7 @@ def load_inputs(
         "frame": frame,
         "frame_error": frame_error,
         "amount_basis": amount_basis,
+        "adjust_gap": adjust_gap,
         "scalars": scalars,
         "cached": None,
         "sources": sources,
@@ -469,7 +487,10 @@ def collect(
             if unit is None and key != "f.rsi14":
                 unit = data["raw"].get("amount_unit" if key == "f.amount" else "price_unit")
             at = frame["data_as_of"] if value is not None else None
-            local_gaps = [] if value is not None else [missing(key, "missing_input_or_warmup")]
+            issue = data.get("adjust_gap") if key != "f.amount" else None
+            local_gaps = (
+                [] if value is not None else [missing(key, issue or "missing_input_or_warmup")]
+            )
             if key == "f.amount" and value is not None and data.get("amount_basis"):
                 basis = data["amount_basis"]
                 unit = data["raw"]["amount_unit"]
