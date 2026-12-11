@@ -351,3 +351,6 @@
 2026-12-10 20:54 MST｜main@cd030cd8（#935 合入）｜CI 全绿｜25 个检查名最新一轮 23 过／2 跳过／0 红（backend-shard (2) 跑约 29 分钟后通过）；覆盖率棘轮恢复。
 2026-12-10 20:55 MST｜#934／#933／#936 推送｜放行（CI 席 3／3）｜ai.4 推 #934@77aee574（send id=ba22a3ee）、ai.3 推 #933@4c64aaca（send id=1acf9566）、ai.0 推 #936@53c957a3（send id=bb2fe42f），均普通推送不改正文，各自盯同头到终态直报；后续 #934 新头 ai.0 复审、#936 新头 ai.4 独验。
 2026-12-10 20:56 MST｜SYNC8080-1210D｜已备卡（排 ai.0 #936 之后）｜按 17:06 节 main 绿后排 8080 同步到 cd030cd8，同 1210C 口径，顺带更新现役队列轮询间隔；不部署 #936、不启用定时。｜pane/SYNC8080-1210D.md
+2026-12-10 21:00 MST｜21:00 裁定（orch/tmux-direction@004e6e52）｜已读并照办｜开 ai.6（opencode DeepSeek V4.1 Flash，批量简单活）与 ai.7（agy Gemini 4 Carbon high，组长预备），ai.3 保持 mcode，VPN 已换、Gemini 可用；分工草案扩为八席；组长换模预案：Claude 额度 <10% 或报额度错 → 先写 handoff/ai5-<日期>.md 再本窗格 /model 切 Gemini 4 Carbon (High) 续任，失败才由 ai.7 接任；组长不读大段代码与日志，交 ai.7／ai.6 出结论。
+2026-12-10 21:01 MST｜ROLES-V2-XCHECK-1210｜WIP（已派）｜ai.7 首单（send id=be274cd8）：只读对证草案 v0 各席依据（done/ROLES-V2-1210/ROLES-v2-draft.v0.md），列不实／矛盾点，并写 10 行以内组长预备在途清单。｜pane/ROLES-V2-XCHECK-1210.md
+2026-12-10 21:01 MST｜MISTAKES-DIGEST-1210｜WIP（已派）｜ai.6 首单（send id=e4114f1f）：rules/MISTAKES.md 不存在，从 BOARD（12-09 20:00 后）与 handoff 摘今日错题与坑，分五类、每条「现象｜后果｜规矩｜出处」，≤60 行。｜pane/MISTAKES-DIGEST-1210.md
