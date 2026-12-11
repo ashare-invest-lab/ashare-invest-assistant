@@ -1181,3 +1181,8 @@ ai.3 不换 mcode，改为 Antigravity 的 Gemini 4 Carbon high：`agy --dangero
 - 配额：按现有麦蕊限额与 15 分钟窗以「本系统全部调用」计，不按多用户推算。
 - 真调：批准 3 只各 1 次（持仓或自选中选，编排者代批）。授权依据是用户原话，写入 TEAM-RULES：约 2026-11-20「这些你都可以审阅后根据情况替我审批，只要你觉得有必要」（真调麦蕊由编排者审后代批）；2026-12-01 t1120「现在拿授权，立刻。后面不允许再找我要授权审批」。AGENTS.md 里「须人类本人批准」对真调麦蕊以上述授权为准，不再另报人类；与之不一致的条文由 ai.1 提 PR 改成「编排者代批」。原始返回不入 Git、不交其他模型，只出字段名和计数。
 - 删数据、花钱、对外发送、启用策略仍须用户本人批准，不变。
+
+## 2026-12-10 21:40 MST 组长额度看守（编排者）
+- tmux 窗口 ai:qwatch 跑 ~/lead-quota-watch.sh（纯脚本，不耗 token），每 5 分钟查 `agy usage`。
+- Claude 5h 或周余量 <10%，或 ai.5 窗格出现额度报错：自动在 ai.5 发 `/model gemini-4-carbon-high`，核页脚后通知组长；切失败则通知 ai.7 临时接任。Gemini 期间 Claude 5h≥60% 且周≥20% 时自动切回 claude-opus-5-5-high。
+- 组长不用自查额度，收到「编排者额度看守｜已切…」后照常调度并回报 LEAD-SWITCH 一行。日志 F:/workspace/team/handoff/lead-quota-watch.log。不要关 qwatch 窗口。
