@@ -915,3 +915,4 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 10:44 MST｜1214-EVIDENCE-INDEX-AI6／IDXUNIT-SZ2-AI3-1212｜WIP｜ai.6 索引收盘验收四项现有证据，ai.3 在 E 走查后离线比对深市两指数，仅脱敏证据不改代码。按 DIRECTION@e75eac5b 仅在 tmux-board 工作树普通推调度文档，含代 ai.5 记 10:40 MST 原单。
 - 2026-12-12 10:45 MST｜1214-EVIDENCE-INDEX-AI6｜PARTIAL｜四项已有路径，12-14 实产未到验收窗；索引错引 1c 早期 BLOCK，已退回 1 次补后续 PASS 与板块调度入口，见错题 #80。｜done/SYNC-1212E/1214-evidence-index-ai6.md
 - 2026-12-12 10:45 MST｜S2-19BARS-XCHECK-AI2-1212｜PREP-PASS｜反证清单已收，未签执行。已要求 ai.1/ai.2 以 ea9a9c2b 核源码，编排分支仅作裁定来源；全池复验零残余、替换同事务、超额或 refuse 即停。｜done/8080-GAP1-1212/xcheck-s2-19bars-ai2.md
+- 2026-12-12 10:46 MST｜1214-EVIDENCE-INDEX-AI6 补证｜PARTIAL｜1c 先前阻断已由后续执行及复核 PASS 取代。已核 ea9a9c2b 的 ingest.py:397–400、sector_close.py:23,233 和 benchmark_close.py:54，四项路径齐，12-14 实产均待验。续派 ai.6 只据双板汇总 #968–983 评审耗时和退回。｜done/SYNC-1212E/1214-evidence-index-ai6.md
