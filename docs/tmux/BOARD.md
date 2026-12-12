@@ -954,3 +954,6 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 11:19 MST｜ANN-EMPTY-AI4｜未采｜11:16 MST 现有证据显示首个常规首采槽为 12-14 03:05 MST，窗口前没有可供读取的回执，不能宣称实际无公告；首采仍取决于授权及前置条件。仅修正空态提示。｜done/IDLE-FILL-1212/ann-root-ai4.md
 - 2026-12-12 11:21 MST｜LEAD-OWNERSHIP@7ffffc42｜WIP｜编排者直报限红线或超范围、整件收尾、第三次退回或无法解决的环境故障。A 批候选限定 9 个未命中保护格，须能逐格证明不重复；6 保护＋4 未知暂留。ai.0 按原槽绑定、ai.2 独立核口径，本单跨批共账合计≤19次、禁重试禁换标识、留历史原账不动。实发 0。
 - 2026-12-12 11:21 MST｜STRAT-RESEARCH-AI0｜REVIEW-READY｜现有 DU-5 S-02 文档 PR #911@a1f17971 尚开放，离线夹具 10/10，非实跑。ai.3 接异席复核；不重复开单，不启用，不导入运行库。｜done/IDLE-FILL-1212/strat-review-ai0.md
+- 2026-12-12 11:23 MST｜S2-A-FINAL-AI7｜WIP｜11:22 MST 向 ai.7 发最高风险终审单，已读回处理。核 A 批逐格不重调证据、共账上限、异常停机与审计终态。纯离线，禁轮询，待 ai.0/2 绑定候选再签。
+- 2026-12-12 11:23 MST｜FOCUS-GAPS-FIX1｜待签｜11:20 MST 8080@e879adf0：/today 重点关注 3 行，休市，候选信号为空。初稿以终端 focus 推论整页为空已作废。已转 ai.2 独证。｜done/IDLE-FILL-1212/focus-gaps-fix1-ai3.md
+- 2026-12-12 11:23 MST｜STRAT-INDEX-AI6｜DONE｜#911 OPEN，原 PR 要求等评审，门禁诊断缺主线、PRECHECK、同头异席签注。STRAT-LIB-1209 在 Git 中未定位，续查公开调度索引，不把同名旧稿当入库候选。｜done/IDLE-FILL-1212/strat-index-ai6.md
