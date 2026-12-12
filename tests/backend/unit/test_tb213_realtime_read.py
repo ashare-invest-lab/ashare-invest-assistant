@@ -523,17 +523,22 @@ def test_post_close_snapshot_is_labelled_until_the_formal_close(quote_cache, end
 
 
 @pytest.mark.parametrize("source", ["daily_bar", "snapshot"])
-def test_confirmed_suspension_has_status_and_no_price(quote_cache, source):
+def test_confirmed_suspension_keeps_previous_close(quote_cache: _QuoteCache, source: str) -> None:
+    """任一停牌来源让快照盖过前收、误报时间或状态、带出涨跌量额或丢失缺口均会失败。"""
     quote_cache.close(_at(17, 10, offset=-1), offset=-1)
     quote_cache.quote(_at(9, 45), is_suspended=source == "snapshot")
     if source == "daily_bar":
         quote_cache.close(_at(10, 0), close=None, is_suspended=True)
     item = quote_cache.read(_at(10, 1))
-    assert item.price is None and item.change_pct is None
-    assert item.volume is None and item.amount is None
-    assert item.t is None and item.data_as_of is None
-    assert item.data_status == DataStatus.UNAVAILABLE
-    assert [gap.reason.value for gap in item.gaps] == ["suspended"]
+    previous_close = _at(15, 0, offset=-1)
+    assert item.price == "13.0000"
+    assert item.t == item.data_as_of == previous_close.isoformat()
+    assert item.formal_close_at == previous_close
+    assert item.data_status == DataStatus.STALE
+    assert item.change_pct is None
+    assert item.volume is None
+    assert item.amount is None
+    assert [(gap.key, gap.reason.value) for gap in item.gaps] == [("quotes", "suspended")]
 
 
 @pytest.mark.parametrize("ownership", ["foreign_licence", "future_fetch"])

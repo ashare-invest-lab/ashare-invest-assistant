@@ -556,11 +556,16 @@ def test_rt03_adj01_unusable_licence_precedes_old_cache(
 
 
 def test_rt03_adj01_active_licence_keeps_suspended_gap(world: World) -> None:
+    """停牌时丢弃有效前收、使用错误时间或状态、带出量额涨跌或改动缺口均会失败。"""
     world.daily(WATCH, PREVIOUS, at(PREVIOUS, "17:10"), 21)
     world.daily(WATCH, DAY, at(DAY, "09:40"), None, pre_close=21, suspended=True)
     item = world.quote()
-    assert item["data_status"] == "unavailable"
-    assert all(item[field] is None for field in NULL_QUOTE_FIELDS)
+    assert item["price"] == "21.0000"
+    assert item["t"] == item["data_as_of"] == at(PREVIOUS, "15:00").isoformat()
+    assert item["data_status"] == "stale"
+    assert item["change_pct"] is None
+    assert item["volume"] is None
+    assert item["amount"] is None
     assert [(gap["key"], gap["reason"]) for gap in item["gaps"]] == [("quotes", "suspended")]
 
 
