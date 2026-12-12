@@ -921,3 +921,4 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 10:48 MST｜1214-REVIEW-TIMING-PREP-AI6｜DONE｜#968–983 初表已收，续补能精确计算的时长，区分波次记录和单张合入时间，缺失不外推。｜done/SYNC-1212E/review-timing-ai6.md
 - 2026-12-12 10:48 MST｜1214-REVIEW-TIMING-PREP-AI6 补｜DONE｜双板可算精确时长 12/16；#978–981 仅有波次合入，#978/#979/#981 缺开单，#976 退回数缺。ai.6 下一步核 E 三报告先后。｜done/SYNC-1212E/review-timing-ai6.md
 - 2026-12-12 10:48 MST｜S2-19BARS-XCHECK-AI2-1212 核正｜PREP-PASS｜ai.2 已按 ea9a9c2b 重核预备门，补逐页回执、实发记账和有效终值检查，原稿错误基准已纠正，正式反证另记。｜错题 #81
+- 2026-12-12 10:49 MST｜8080-GAP1-S2-19BARS-PLAN-AI1-1212｜DONE｜ai.1 离线卡 61 行，SHA-256 前缀 1c8db0321e15，ai.2 已进入正式反证。此结论限方案成稿，尚未放行实发、启用或签卡。｜done/8080-GAP1-1212/s2-19bars-plan-ai1.md
