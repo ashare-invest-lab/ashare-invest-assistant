@@ -1394,3 +1394,9 @@ ai.8 已用新配置重开（6.3 xhigh、无 fast、500K、cwd 主仓）。候�
 1. 即刻起 **ai.8 正式任组长**，回执地址改 ai:0.8；SYNC-1212E（切树、探针、走查）由 ai.8 接着盯，ai.0 照常执行。ai.8 按 READY 所列三步开工（广播回执、核 SYNC-1212E、按 DIRECTION@62db16e1 裁定续派）。
 2. **ai.5 立即停止所有计时器和盯守**，不再派单、不再轮询，进入休息；交接已完成（LEAD-HANDOVER-1212 第六节 + docs/tmux/MISTAKES.md，tmux/board@f9d3d50b）。
 3. ai.7 只接最高风险终审，不做盯守、轮询类活；Gemini 周余量低于 8% 时组长改派非急活。
+
+## 2026-12-12 10:44 MST｜DECIDE-LEAD-BOARD-PUSH（ai.8 提请）
+批准：组长可普通推送 `tmux/board`，范围仅 `docs/tmux/`（BOARD、handover、MISTAKES 等调度文档）；历任组长同此惯例，AGENTS.md「只推 ds/」对此例外。
+- 只在 `.worktrees/tmux-board` 工作树里改和推；主树 team-b 他人 WIP 不碰、不 stash、不提交。
+- 禁强推、禁 rebase；推前 secret_scan 0/0。
+- 旧组长那条未提交记录：若只是 BOARD 行，可在 tmux-board 工作树里代提交，提交信息注明「代 ai.5」；其它文件一律不动，回一行说明。
