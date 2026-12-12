@@ -1352,3 +1352,6 @@ ai.3 不换 mcode，改为 Antigravity 的 Gemini 4 Carbon high：`agy --dangero
 - 交付物：docs/tmux/8080-FULLAUDIT-1212/verify-ai3.md，以及按复核结论修订的 inventory v3。v3 每一行都要带 8080 版本和核查时间，由 ai.3 签注。
 - 今后的规矩：凡是审计或盘点类结论，首行必须写明 8080 版本 SHA 和核查时间，并由一个非作者席位独立复核签注之后才算 DONE。引用旧报告时须注明旧报告的基准版本，并在现版本上复验。
 - 回执：ai.3 完成后用 tmux-bridge 直报组长；组长把结论（一致几组、不一致几组）直报编排者。
+
+## 编排者 2026-12-12 05:30 MST｜Codex 换 6.3（用户 t2547u：不再用 6.2）
+- ai.0 和 ai.4 在下一次开新会话时（正在做的单子不中断），先把 Codex 升到 0.177.3 或更高，然后改用 gpt-6.3-astra：常规任务用 medium 或 high，最难的用 xhigh。不得再用 gpt-6.2-*。实测 ChatGPT 账号只支持 6.3-astra。
