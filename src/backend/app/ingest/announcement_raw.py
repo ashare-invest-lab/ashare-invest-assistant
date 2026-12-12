@@ -7,6 +7,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import uuid
 from collections.abc import Callable
 from pathlib import Path
@@ -18,7 +19,7 @@ from app.db.tables.market import raw_payloads, securities, trading_calendar
 from app.db.tables.ops import ingest_request_log
 from app.ingest import daily_bars, daily_lists, egress
 from app.ingest.core import IngestCore
-from app.ingest.daily_bars_bj import open_days
+from app.ingest.daily_bars_bj import BjRefusedError, open_days
 from app.ingest.fund_flow_raw import Scope, read_scope
 from app.ingest.state import Priority
 from app.ingest.upstream import Signal
@@ -60,16 +61,27 @@ def digest(request: dict[str, str]) -> str:
 
 
 def published(value: str) -> dt.date:
-    if len(value) == 10:
+    if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
         return dt.date.fromisoformat(value)
-    at = dt.datetime.fromisoformat(value)
-    if at.tzinfo is None:
+    if not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}"
+        r"(?::[0-9]{2}(?:[.][0-9]{1,6})?)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])",
+        value,
+    ):
         raise ValueError("announcement_time_unknown")
-    return at.astimezone(BEIJING)
+    try:
+        return dt.datetime.fromisoformat(value).astimezone(BEIJING)
+    except OverflowError as exc:
+        raise ValueError("announcement_time_range") from exc
 
 
 def decode(raw: bytes, code: str, day: dt.date) -> list[dict[str, Any]]:
-    rows = json.loads(raw)
+    try:
+        rows = json.loads(raw)
+        # Escaped lone surrogates survive json.loads, but break public UTF-8 output.
+        json.dumps(rows, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (RecursionError, OverflowError, UnicodeError) as exc:
+        raise ValueError("announcement_encoding") from exc
     if not isinstance(rows, list):
         raise ValueError("announcement_shape")
     for row in rows:
@@ -81,6 +93,12 @@ def decode(raw: bytes, code: str, day: dt.date) -> list[dict[str, Any]]:
             or not isinstance(row.get("t"), str)
         ):
             raise ValueError("announcement_identity")
+        for key in ("nr", "gs", "lx", "jb"):
+            value = row.get(key)
+            if value is None or isinstance(value, str):
+                continue
+            if key not in ("lx", "jb") or type(value) is not int:
+                raise ValueError("announcement_field")
         stamp = published(row["t"])
         date = stamp.date() if isinstance(stamp, dt.datetime) else stamp
         if not day - dt.timedelta(days=30) <= date <= day:
@@ -103,7 +121,11 @@ def slot(conn: Connection, now: dt.datetime) -> tuple[dt.date, str]:
         previous = conn.scalar(
             select(cal.date).where(cal.date < day, cal.is_open).order_by(cal.date.desc()).limit(1)
         )
-        if previous is None or open_days(conn, previous, day) != (previous, day):
+        try:
+            sessions = open_days(conn, previous, day) if previous is not None else ()
+        except BjRefusedError as exc:
+            raise ValueError("announcement_calendar") from exc
+        if previous is None or sessions != (previous, day):
             raise ValueError("announcement_calendar")
         day = previous
     return day, window
@@ -115,6 +137,8 @@ def _eligible(conn: Connection, grant: Scope, request: dict[str, str], now: dt.d
         select(
             r.body["scope_id"].astext.label("scope_id"),
             r.body["request"].label("request"),
+            r.status.label("packet_status"), r.params_hash, q.dedup_key,
+            q.dataset, q.endpoint_key, q.requester, q.finished_at,
             q.requested_at,
             q.status,
         )
@@ -123,7 +147,10 @@ def _eligible(conn: Connection, grant: Scope, request: dict[str, str], now: dt.d
     ).all()
     if sum(row.scope_id == str(grant.receipt_id) for row in rows) >= grant.max_calls:
         return False
-    stock = [row for row in rows if row.request["code"] == request["code"]]
+    stock = [
+        row for row in rows
+        if isinstance(row.request, dict) and row.request.get("code") == request["code"]
+    ]
     if (
         sum(
             row.requested_at.astimezone(BEIJING).date() == now.astimezone(BEIJING).date()
@@ -132,10 +159,33 @@ def _eligible(conn: Connection, grant: Scope, request: dict[str, str], now: dt.d
         >= 2
     ):
         return False
-    prior = [row for row in stock if row.request["day"] == request["day"]]
-    return all(
-        row.status == "failed" and row.request["window"] != request["window"] for row in prior
-    )
+    window = request["window"]
+    earlier: set[str] = set()
+    for row in stock:
+        if row.request.get("day") != request["day"]:
+            continue
+        if (
+            row.status != "failed" or row.packet_status != "failed"
+            or row.finished_at is None or not row.requested_at <= row.finished_at <= now
+            or row.requested_at >= now or row.dataset != DATASET
+            or row.endpoint_key != KEY or row.requester != KIND
+        ):
+            return False
+        try:
+            day, prior = slot(conn, row.requested_at)
+        except ValueError:
+            return False
+        expected = identity(
+            grant.user_id, grant.licence_id, request["code"], day, prior,
+            row.requested_at.astimezone(BEIJING).date(),
+        )
+        if (
+            row.request != expected or not row.params_hash == row.dedup_key == digest(expected)
+            or prior in earlier or SLOTS.index(prior) >= SLOTS.index(window)
+        ):
+            return False
+        earlier.add(prior)
+    return window == SLOTS[0] or SLOTS[0] in earlier
 
 
 def _capture(
@@ -219,14 +269,16 @@ def _capture(
                 )
             )
 
-    def finish(status: str, http: int | None = None, raw: bytes | None = None) -> None:
+    def finish(
+        status: str, http: int | None = None, raw: bytes | None = None, *, uncertain: bool = False
+    ) -> None:
         with engine.begin() as conn:
             conn.execute(
                 update(ingest_request_log)
                 .where(ingest_request_log.c.id == attempt)
                 .values(status=status, http_status=http, finished_at=clock())
             )
-            values: dict[str, Any] = {"status": status}
+            values: dict[str, Any] = {"status": "uncertain" if uncertain else status}
             if raw is not None:
                 values.update(
                     status="ok",
@@ -237,6 +289,13 @@ def _capture(
             conn.execute(
                 update(raw_payloads).where(raw_payloads.c.request_id == attempt).values(**values)
             )
+
+    def unanswered() -> None:
+        try:
+            finish("failed", uncertain=True)
+        finally:
+            if not daily_bars.persist_halt(HALT):
+                raise daily_lists.DailyHaltError("announcement_halt_persist_failed") from None
 
     sent = False
 
@@ -284,12 +343,18 @@ def _capture(
                 on_raw_response=lambda raw: packets.append((raw, clock())),
                 persist_network_backoff=True,
             )
-        except Exception:
-            if sent and not daily_bars.persist_halt(HALT):
-                raise daily_lists.DailyHaltError("announcement_halt_persist_failed") from None
+        except BaseException:
+            if sent:
+                if packets:
+                    finish("failed")
+                else:
+                    unanswered()
             raise
         if not sent:
             return False
+        if not response.status and not packets:
+            unanswered()
+            raise daily_lists.DailyHaltError("announcement_unanswered")
         if response.signal == Signal.OK and response.status == 200 and len(packets) == 1:
             raw = packets[0][0]
             try:

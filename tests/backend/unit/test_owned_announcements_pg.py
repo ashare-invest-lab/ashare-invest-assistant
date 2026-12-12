@@ -130,12 +130,12 @@ def item(title=SAFE, t=FRI, link=None):
     }
 
 
-def save(c, pair, rows, stamp=None):
+def save(c, pair, rows, stamp=None, *, target=None):
     stamp = stamp or at(FRI)
     owner, licence = pair
     day = stamp.date()
     slot = stamp.strftime("%H:%M")
-    req = src.identity(owner, licence, CODE, FRI if slot == "08:15" else day, slot, day)
+    req = src.identity(owner, licence, CODE, target or (FRI if slot == "08:15" else day), slot, day)
     attempt = uuid4()
     c.execute(
         insert(ingest_request_log).values(
@@ -171,6 +171,14 @@ def save(c, pair, rows, stamp=None):
         )
     )
     return attempt
+
+
+def history(c, pair, *, omit=()):
+    # Ten effective opens ending on Monday need the preceding ten close slots.
+    for n in range(14, 3, -1):
+        d = DAY - dt.timedelta(days=n)
+        if d.weekday() < 5 and d not in omit:
+            save(c, pair, [], at(d))
 
 
 def test_receipt_and_projection(pg_engine, monkeypatch):
@@ -226,6 +234,12 @@ def test_receipt_and_projection(pg_engine, monkeypatch):
             [item() | {"zq": "999995"}],
             [item() | {"zt": ""}],
             [item() | {"t": "bad"}],
+            [item() | {"t": "9999-12-31T23:59:59-12:00"}],
+            [item() | {"zt": "\ud800"}],
+            [item() | {"lx": {}}],
+            [item() | {"jb": False}],
+            [item() | {"nr": []}],
+            [item() | {"gs": 1}],
             {},
         ]:
             sp = c.begin_nested()
@@ -271,6 +285,7 @@ def test_frozen_observation(pg_engine, monkeypatch, title, expected):
         assert result()["gap"] == "announcement_page_truncated"
         sp.rollback()
         old = FRI - dt.timedelta(days=1)
+        history(c, pair, omit=(old,))
         save(c, pair, [anchor, item(title, old)], at(old))
         assert result()["gap"] == "announcement_fresh_receipt_missing"
         link = "https://example.invalid/a"
@@ -385,7 +400,11 @@ def test_slots_real_egress(pg_engine, tmp_path, monkeypatch):
         calls.append(now)
         if mode == "lost":
             raise OSError
-        data = [item()] if mode == "ok" else [item() | {"zt": ""}]
+        data = {
+            "bad": [item() | {"t": "9999-12-31T23:59:59-12:00"}],
+            "surrogate": [item() | {"zt": "\ud800"}],
+            "ok": [item()],
+        }[mode]
         on_raw_response(json.dumps(data).encode())
         return 200, data
 
@@ -433,6 +452,8 @@ def test_slots_real_egress(pg_engine, tmp_path, monkeypatch):
         at(FRI + dt.timedelta(days=1)),
     ]:
         assert run() == 0
+    for now in (at(FRI, 20, 30), at(DAY, 8, 15)):
+        assert run() == 0 and not calls
     now = at(FRI)
     src.HALT.symlink_to(tmp_path / "absent")
     assert run() == 0
@@ -461,11 +482,19 @@ def test_slots_real_egress(pg_engine, tmp_path, monkeypatch):
         assert not c.scalar(
             select(shared.http_attempts).where(shared.scope == "provider")
         )
+    for now in (at(FRI, 20, 30), at(DAY, 8, 15)):
+        assert run() == 0 and not calls
+    now = at(FRI)
     mode = "bad"
     assert run() == 0 and run() == 0 and len(calls) == 1
+    mode = "surrogate"
     now = at(FRI, 20, 30)
     assert run() == 0 and run() == 0 and len(calls) == 2
     with pg_engine.connect() as c:
+        assert list(c.scalars(select(ingest_request_log.c.status).where(
+            ingest_request_log.c.status != "dropped"
+        ))) == ["failed", "failed"]
+        assert not src.HALT.exists()
         request = src.identity(owner, licence, CODE, FRI, "20:30", FRI)
         assert not src._eligible(c, src.scope(), request, now)
     now = at(DAY, 8, 15)
@@ -482,6 +511,16 @@ def test_slots_real_egress(pg_engine, tmp_path, monkeypatch):
         run()
     assert src.HALT.stat().st_mode & 0o777 == 0o600
     assert run() == 0 and len(calls) == 4
+    with pg_engine.connect() as c:
+        assert c.scalar(select(ingest_request_log.c.status).where(
+            ingest_request_log.c.requested_at == now
+        )) == "failed"
+        assert c.scalar(select(raw_payloads.c.status).where(
+            raw_payloads.c.fetched_at == now
+        )) == "uncertain"
+        assert not c.scalar(select(ingest_request_log.c.id).where(
+            ingest_request_log.c.status == "queued"
+        ))
 
 
 def test_archive_replay(pg_engine):
@@ -495,6 +534,7 @@ def test_archive_replay(pg_engine):
         pair = prepare(c)
         owner = pair[0]
         c.execute(insert(watchlist_items).values(user_id=owner, security_code=CODE))
+        history(c, pair)
         save(c, pair, [item(SAFE, DAY - dt.timedelta(days=20)), item(RISK)])
 
         def build():
@@ -527,3 +567,166 @@ def test_archive_replay(pg_engine):
         assert "announcements" not in previous.summary
         assert ArchivedReport.model_validate_json(json.dumps(previous.body)).stocks
         assert build().body == original.body
+
+
+@pytest.mark.parametrize("title", [SAFE, RISK])
+def test_effective_left_edge_and_holes(pg_engine, title):
+    # 会让它失败的错误实现：把远期空包或一条旧标题当作整窗首见证据。
+    with pg_engine.begin() as c:
+        pair = prepare(c)
+
+        def result():
+            return owned.observation(c, pair[0], CODE, DAY, at(DAY))
+
+        left = DAY - dt.timedelta(days=14)
+        middle = DAY - dt.timedelta(days=7)
+        save(c, pair, [], at(DAY - dt.timedelta(days=42)))
+        save(c, pair, [item(title), item(SAFE, left)])
+        assert result()["count"] is None
+        assert result()["missing_open"] == str(left + dt.timedelta(days=1))
+        history(c, pair, omit=(left, middle))
+        with c.begin_nested() as sp:
+            save(c, pair, [item(SAFE, left)] * src.LIMIT, at(left))
+            save(c, pair, [], at(middle))
+            assert result()["gap"] == "announcement_page_truncated"
+            assert result()["count"] is None
+            sp.rollback()
+        save(c, pair, [], at(left))
+        assert result()["missing_open"] == str(middle + dt.timedelta(days=1))
+        assert result()["count"] is None
+        morning = middle + dt.timedelta(days=1)
+        save(c, pair, [], at(morning, 8, 15), target=middle)
+        assert result()["count"] == int(title == RISK)
+
+
+def test_replay_recomputes_slot_and_calendar(pg_engine):
+    # 会让它失败的错误实现：从包内 day 反求摘要，错绑目标与周末包都能通过。
+    with pg_engine.begin() as c:
+        pair = prepare(c)
+
+        def read():
+            return owned.packets(c, pair[0], CODE, at(DAY), at(DAY))
+
+        save(c, pair, [item()], at(FRI + dt.timedelta(days=1)))
+        save(c, pair, [item()], at(DAY, 8, 15), target=DAY)
+        save(c, pair, [item()], at(FRI, 18, 6))
+        assert not read()
+        save(c, pair, [item()], at(DAY, 8, 15))
+        assert [p.target for p in read()] == [FRI]
+        c.execute(delete(trading_calendar).where(
+            trading_calendar.c.date == DAY - dt.timedelta(days=1)
+        ))
+        assert not read()
+
+
+def test_retry_needs_confirmed_prior_failure(pg_engine):
+    # 会让它失败的错误实现：无前序、未知、逆序或异证失败均授权补采。
+    with pg_engine.begin() as c:
+        pair = prepare(c)
+        grant = src.Scope(*pair, uuid4(), FRI, DAY, at(FRI, 15), at(DAY, 23), (CODE,), 9)
+
+        def eligible(target, when):
+            req = src.identity(*pair, CODE, target, when.strftime("%H:%M"), when.date())
+            return src._eligible(c, grant, req, when)
+
+        evening, morning = at(FRI, 20, 30), at(DAY, 8, 15)
+        assert eligible(FRI, at(FRI))
+        assert not eligible(FRI, evening) and not eligible(FRI, morning)
+        q = ingest_request_log
+        r = raw_payloads
+
+        def fail(attempt):
+            c.execute(update(q).where(q.c.id == attempt).values(status="failed"))
+            c.execute(update(r).where(r.c.request_id == attempt).values(status="failed"))
+
+        fail(save(c, seed_owner(c), []))
+        assert not eligible(FRI, evening)
+        with c.begin_nested() as sp:
+            fail(save(c, pair, [], morning))
+            assert not eligible(FRI, evening) and not eligible(FRI, at(FRI))
+            sp.rollback()
+        with c.begin_nested() as sp:
+            fail(save(c, pair, [], at(FRI, 18, 6)))
+            assert not eligible(FRI, evening)
+            sp.rollback()
+        first = save(c, pair, [])
+        assert not eligible(FRI, evening) and not eligible(FRI, morning)
+        for state in ("dropped", "queued"):
+            c.execute(update(q).where(q.c.id == first).values(status=state))
+            assert not eligible(FRI, evening) and not eligible(FRI, morning)
+        fail(first)
+        c.execute(update(r).where(r.c.request_id == first).values(status="uncertain"))
+        assert not eligible(FRI, evening)
+        fail(first)
+        assert eligible(FRI, evening) and eligible(FRI, morning)
+        with c.begin_nested() as sp:
+            c.execute(update(q).where(q.c.id == first).values(dedup_key="not-the-request"))
+            assert not eligible(FRI, evening)
+            sp.rollback()
+        fail(save(c, pair, [], evening))
+        assert eligible(FRI, morning)
+        fail(save(c, pair, [], morning))
+        assert eligible(DAY, at(DAY))
+        fail(save(c, pair, [], at(DAY)))
+        assert not eligible(DAY, at(DAY, 20, 30))
+
+
+def test_worker_keeps_next_tick_on_announcement_failure(monkeypatch, caplog):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from app.ingest import runtime, sector_close
+    from app.workers import ingest
+
+    client = Mock()
+    client.exists.return_value = False
+    monkeypatch.setattr(ingest.redis.Redis, "from_url", Mock(return_value=client))
+    monkeypatch.setattr(runtime, "get_ingest_core", lambda: SimpleNamespace(engine=object()))
+    monkeypatch.setattr(runtime, "tick_ingest_core", Mock())
+    monkeypatch.setattr(ingest, "tick_realtime_quotes", Mock())
+    monkeypatch.setattr(daily_lists, "tick", Mock())
+    for path in ("verify_licence.tick", "bj_market_close.advance", "benchmark_close.tick",
+                 "personal_minute_close.tick"):
+        monkeypatch.setattr(f"app.ingest.{path}", Mock())
+    monkeypatch.setattr(src, "tick", Mock(side_effect=ValueError("synthetic")))
+    after = Mock()
+    monkeypatch.setattr(sector_close, "tick", after)
+    ingest.write_heartbeat(Settings(_env_file=None, redis_url="redis://localhost", daily_bars_source="off"))
+    assert "announcement tick failed: ValueError" in caplog.text
+    after.assert_called_once()
+    client.close.assert_called_once()
+
+
+def test_wire_without_verdict_and_received_error(pg_engine, monkeypatch, tmp_path):
+    # 会让它失败的错误实现：已发结果未知仍退额，收到坏包后异常退出留下 queued。
+    from types import SimpleNamespace
+
+    with pg_engine.begin() as c:
+        pair = prepare(c)
+    grant = src.Scope(*pair, uuid4(), FRI, DAY, at(FRI, 15), at(DAY, 23), (CODE,), 3)
+    monkeypatch.setattr(src, "scope", lambda: grant)
+    monkeypatch.setattr(src, "HALT", tmp_path / "domain")
+    monkeypatch.setattr(daily_lists, "HALT", tmp_path / "shared")
+    monkeypatch.setattr(daily_lists, "STOP", tmp_path / "stop")
+    monkeypatch.setattr(daily_lists, "credential", lambda *_: "fixture-credential")
+    monkeypatch.setattr(egress, "check_operator_pause", lambda: None)
+
+    def transport(**kw):
+        kw["before_send"]()
+        assert kw["wire_allowed"]()
+        if now == at(FRI):
+            kw["on_raw_response"](b"[")
+            raise ValueError("invalid response")
+        return SimpleNamespace(status=0)
+
+    monkeypatch.setattr(egress, "mairui_get", transport)
+    now = at(FRI)
+    assert src.tick(pg_engine, None, clock=lambda: now) == 0
+    assert not src.HALT.exists()
+    now = at(FRI, 20, 30)
+    with pytest.raises(daily_lists.DailyHaltError, match="announcement_unanswered"):
+        src.tick(pg_engine, None, clock=lambda: now)
+    assert src.HALT.is_file()
+    with pg_engine.connect() as c:
+        assert list(c.scalars(select(ingest_request_log.c.status))) == ["failed"] * 2
+        assert sorted(c.scalars(select(raw_payloads.c.status))) == ["failed", "uncertain"]

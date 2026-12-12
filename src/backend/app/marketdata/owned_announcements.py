@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import hashlib
+import itertools
 import uuid
 from dataclasses import dataclass
 from typing import Any
@@ -22,6 +23,7 @@ OPEN = dt.time(9, 30)
 
 @dataclass(frozen=True)
 class Packet:
+    target: dt.date
     fetched: dt.datetime
     finished: dt.datetime
     sha: str
@@ -69,14 +71,11 @@ def packets(
     for row in conn.execute(stmt):
         try:
             request = row.body["request"]
-            day = dt.date.fromisoformat(request["day"])
-            window = request["window"]
+            day, window = source.slot(conn, row.requested_at)
             end = row.requested_at.astimezone(BEIJING).date()
             expected = source.identity(owner, licence, code, day, window, end)
             if (
                 row.body["request_id"] != str(row.id)
-                or window != row.requested_at.astimezone(BEIJING).strftime("%H:%M")
-                or window not in source.SLOTS
                 or request != expected
                 or source.digest(expected) != row.params_hash
             ):
@@ -87,7 +86,7 @@ def packets(
             items = source.decode(raw, code, end)
         except (ValueError, KeyError, TypeError):
             continue
-        result.append(Packet(row.fetched_at, row.finished_at, row.body_hash, items))
+        result.append(Packet(day, row.fetched_at, row.finished_at, row.body_hash, items))
     return result
 
 
@@ -105,8 +104,8 @@ def titles(receipts: list[Packet]) -> list[dict[str, Any]]:
             link = row.get("nr") if isinstance(row.get("nr"), str) else None
             title = row["zt"].strip()
             identifier = source.digest({"t": when.isoformat(), "title": title, "url": link or ""})
-            kind = str(row.get("lx", ""))
-            fmt = str(row.get("gs", "")).lower()
+            kind = str(row["lx"]) if row.get("lx") is not None else ""
+            fmt = (row.get("gs") or "").lower()
             unique.setdefault(
                 identifier,
                 {
@@ -138,25 +137,44 @@ def observation(
             select(cal.date).where(cal.date <= day, cal.is_open).order_by(cal.date.desc()).limit(11)
         )
     )[::-1]
-    if len(days) < 10 or days[-1] != day:
+    if len(days) < 11 or days[-1] != day:
         return basis | {"gap": "announcement_calendar_incomplete"}
     start = days[-10]
     fresh = dt.datetime.combine(days[-2], dt.time(17, 45), BEIJING)
     receipts = [p for p in packets(conn, owner, code, now, cutoff) if p.fetched < cutoff]
     basis.update(start=start.isoformat(), fresh_from=fresh.isoformat())
-    if not receipts or not any(fresh <= p.fetched and p.finished < cutoff for p in receipts):
-        return basis | {"gap": "announcement_fresh_receipt_missing"}
-    # Include earlier receipts for first-seen timestamps even if their titles recur today.
-    first: dict[tuple[str, str, str], dict[str, Any]] = {}
-    covered = receipts[0].fetched <= dt.datetime.combine(start, OPEN, BEIJING)
+    # D-10 evening and the next open morning both first become usable on
+    # D-9. Require one complete collection per effective session, not an
+    # old title or a single later page spanning a hole in first-seen history.
+    lower = min(days[0], receipts[0].fetched.astimezone(BEIJING).date()) if receipts else days[0]
+    calendar = conn.execute(
+        select(cal.date, cal.is_open).where(cal.date.between(lower, day)).order_by(cal.date)
+    ).all()
+    if len(calendar) != (day - lower).days + 1:
+        return basis | {"gap": "announcement_calendar_incomplete"}
+    trading = [d.isoformat() for d, opened in calendar if opened]
+    deadlines = {
+        prev: dt.datetime.combine(current, OPEN, BEIJING)
+        for prev, current in itertools.pairwise(days)
+    }
+    covered = set()
     for p in receipts:
-        if len(p.rows) >= source.LIMIT and p.fetched >= dt.datetime.combine(start, OPEN, BEIJING):
+        if len(p.rows) >= source.LIMIT and p.fetched >= dt.datetime.combine(days[0], OPEN, BEIJING):
             return basis | {"gap": "announcement_page_truncated"}
+        if p.target in deadlines and p.finished < deadlines[p.target]:
+            covered.add(p.target)
+    if days[-2] not in covered:
+        return basis | {"gap": "announcement_fresh_receipt_missing"}
+    for target, deadline in deadlines.items():
+        if target not in covered:
+            return basis | {
+                "gap": "announcement_window_incomplete",
+                "missing_open": deadline.date().isoformat(),
+            }
+    first: dict[tuple[str, str, str], dict[str, Any]] = {}
+    for p in receipts:
         for item in p.rows:
             t = source.published(item["t"])
-            date = t.date() if isinstance(t, dt.datetime) else t
-            if date <= start:
-                covered = True
             link = item.get("nr")
             nr = link.strip() if isinstance(link, str) else ""
             title = item["zt"].strip()
@@ -164,15 +182,6 @@ def observation(
                 (item["t"], nr, title),
                 {"nr": nr, "code": code, "title": title, "t": t, "seen": p.fetched},
             )
-    if not covered:
-        return basis | {"gap": "announcement_window_incomplete"}
-    lower = min(start, receipts[0].fetched.astimezone(BEIJING).date())
-    calendar = conn.execute(
-        select(cal.date, cal.is_open).where(cal.date.between(lower, day)).order_by(cal.date)
-    ).all()
-    if len(calendar) != (day - lower).days + 1:
-        return basis | {"gap": "announcement_calendar_incomplete"}
-    trading = [d.isoformat() for d, opened in calendar if opened]
     visible = []
     for row in first.values():
         t = row["t"]
