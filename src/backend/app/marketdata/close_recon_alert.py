@@ -11,9 +11,10 @@ from sqlalchemy import Connection, String, cast, func, or_, select
 from app.auth.service import BEIJING
 from app.db.tables.licences import user_data_licence_holds as holds
 from app.db.tables.licences import user_data_licence_status as licences
-from app.db.tables.market import daily_bars, trading_calendar
+from app.db.tables.market import trading_calendar
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.users import users as user_table
+from app.marketdata.daily_finality import effective_daily_bars
 
 #: 收盘对账 pipeline_runs.step；close_recon 从这里引用（本模块被 ingest_status 引入，须保持轻依赖）
 STEP = "daily_bars.close_recon"
@@ -28,6 +29,7 @@ def _late_closes(conn: Connection, ids: list[UUID], day: dt.date, now: dt.dateti
     """Count only original user/code gaps. A replaced licence has a new ID and creation time."""
     if not ids:
         return 0
+    daily_bars = effective_daily_bars(conn, now)
     r, u, v, h, b = pipeline_runs.c, user_table.c, licences.c, holds.c, daily_bars.c
     gaps = select(
         r.stats["user_id"].astext.label("owner"),

@@ -16,7 +16,6 @@ from app.aggregates import models as m
 from app.aggregates.market_limits import close_limit_counts
 from app.config_files import MarketRulesConfig
 from app.db.tables.market import (
-    daily_bars,
     index_daily_bar_versions,
     quotes_snapshot,
     securities,
@@ -26,7 +25,7 @@ from app.db.tables.market import (
 from app.db.tables.ops import ingest_request_log
 from app.marketdata.change_pct import RATIO_QUANTUM, change_pct_text, daily_change_pct
 from app.marketdata.daily_finality import FINAL_AFTER as FINAL_AFTER
-from app.marketdata.daily_finality import final_daily_bar_clause
+from app.marketdata.daily_finality import effective_daily_bars, final_daily_bar_clause
 from app.schemas.enums import DataStatus, GapReason, MarketRegime, MarketSession
 
 BEIJING = ZoneInfo("Asia/Shanghai")
@@ -442,7 +441,7 @@ def _daily_rows(
 ) -> list[object]:
     if not codes:
         return []
-    b = daily_bars.c
+    b = effective_daily_bars(conn, as_of).c
     clauses = [
         b.code.in_(codes),
         b.adj_type == "none",
@@ -735,7 +734,7 @@ def _bj_price_counts(
 ) -> tuple[int | None, int | None]:
     if licence is None:
         return None, None
-    b = daily_bars.c
+    b = effective_daily_bars(conn, as_of).c
     rows = conn.execute(
         select(b.code, b.open, b.high, b.low, b.close, b.volume, b.amount).where(
             b.trade_date == day, b.source == "mairui", b.source_licence_id == licence,

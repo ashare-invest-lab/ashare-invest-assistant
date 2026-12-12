@@ -394,3 +394,39 @@ def test_terminal_carries_verified_closing_observation(rows, business_config, cl
         assert dt.datetime.fromisoformat(formal["quote"]["t"]) == slice1.at(DAY, "15:00")
         assert formal["quote"]["formal_close_at"] == formal["quote"]["t"]
         assert "closing_snapshot_at" not in formal["quote"]
+
+
+def test_n11_risk_uses_two_clocks_and_rejects_future_evidence(rows, business_config):
+    # 会让它失败的错误实现：用当天未定稿收盘或将补证实收时间伪写成收盘时刻。
+    from app.risk.evaluation import inputs
+
+    at = slice1.at(DAY, "17:10")
+    corrected = DailyBar(
+        CODE, DAY, "none", Decimal(10), Decimal(13), Decimal(9), Decimal(12),
+        Decimal(10), Decimal(1000), Decimal(12000), False,
+    )
+    upsert_daily_bars(
+        rows.conn, DailyBarsResult(bars=[corrected]), source="mairui",
+        licence_id=rows.licence, fetched_at=at,
+    )
+    for point, day, price in (
+        (at - dt.timedelta(microseconds=1), PRIOR_DAY, PRIOR_PRICE),
+        (at, DAY, Decimal(12)),
+    ):
+        result = inputs(
+            rows.conn, rows.owner, CODE, rows.account, slice1.settings_for(business_config, None),
+            point,
+        )
+        quote = result.context.observations["price"]
+        assert Decimal(quote.value) == price
+        assert quote.data_as_of == slice1.at(day, "15:00")
+        assert quote.fetched_at == slice1.at(day, "17:10")
+
+        from app.risk.rc1 import load
+
+        rc1 = load(
+            rows.conn, rows.owner, None, CODE, slice1.settings_for(business_config, None),
+            point, stops_at=point, position_known=False,
+        )
+        assert rc1.fetched_at == (at if point == at else None)
+        assert rc1.high == (corrected.high if point == at else None)

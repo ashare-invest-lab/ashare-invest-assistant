@@ -15,7 +15,7 @@ import redis
 from sqlalchemy import Connection, Engine, Select, String, cast, func, or_, select, text, update
 
 from app.db.tables.daily_bars import outbox
-from app.db.tables.market import daily_bars, minute_bars, securities, trading_calendar
+from app.db.tables.market import minute_bars, securities, trading_calendar
 from app.db.tables.ops import ingest_request_log as calls
 from app.db.tables.users import users
 from app.ingest import egress
@@ -33,7 +33,7 @@ from app.ingest.mode import verification_is_offline
 from app.ingest.rate_grant import Grant, HistoryGrant, read_rate_grant
 from app.ingest.state import Priority
 from app.ingest.upstream import Signal
-from app.marketdata.daily_finality import final_daily_bar_clause
+from app.marketdata.daily_finality import effective_daily_bars, final_daily_bar_clause
 from app.marketdata.daily_snapshot import active_licence_id
 
 RECEIPT = Path("/run/aia/receipts/personal-minute-close.json")
@@ -111,7 +111,7 @@ def _matching(conn: Connection, grant: Grant, day: dt.date, now: dt.datetime,
     else:
         codes = set(current_history_codes(conn, grant.owner, day))
     s = securities.c
-    daily = daily_bars.c
+    daily = effective_daily_bars(conn, now).c
     suspended = (
         select(daily.code)
         .where(

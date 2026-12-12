@@ -24,10 +24,9 @@ from app.db.tables.accounts import (
     trades,
 )
 from app.db.tables.licences import user_data_licence_status as licence_status
-from app.db.tables.market import daily_bars
 from app.importing.account_evidence import unverified_same_time_cash
 from app.importing.pipeline import live_snapshots
-from app.marketdata.daily_finality import final_daily_bar_clause
+from app.marketdata.daily_finality import effective_daily_bars, final_daily_bar_clause
 from app.schemas.enums import DataStatus, GapReason
 
 BEIJING = ZoneInfo("Asia/Shanghai")
@@ -55,7 +54,7 @@ def _missing(gaps: list[Gap] | None, detail: Gap) -> Decimal | None:
 def _read_base_closes(
     conn: Connection, codes: set[str], base_day: dt.date, licence_id: uuid.UUID, now: dt.datetime
 ) -> dict[str, Decimal]:
-    v = daily_bars.c
+    v = effective_daily_bars(conn, now).c
     query = select(v.code, v.close).where(
         v.code.in_(sorted(codes)),
         v.trade_date == base_day,

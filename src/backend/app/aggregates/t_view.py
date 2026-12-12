@@ -29,8 +29,9 @@ from app.db.tables.accounts import (
     broker_position_snapshots,
     trades,
 )
-from app.db.tables.market import daily_bars, minute_bars, trading_calendar
+from app.db.tables.market import minute_bars, trading_calendar
 from app.importing.pipeline import live_snapshots
+from app.marketdata.daily_finality import effective_daily_bars
 from app.marketdata.minute_units import (
     UNIT_PENDING,
     checked_turnover,
@@ -458,7 +459,7 @@ def history_volumes(
     key = (licence, code, day)
     cached = _HISTORY.get(key)
     start = dt.datetime.combine(day, dt.time(), BEIJING)
-    daily, minutes = daily_bars.c, minute_bars.c
+    daily, minutes = effective_daily_bars(conn, now).c, minute_bars.c
     if cached is not None and cached[0] <= now:
         since = cached[0]
         revisions = [

@@ -160,6 +160,26 @@ def _eligible(
     if af._dependency_scope(deps) != row.scope:
         return None
     bars = {b["trade_date"]: b for b in raw["bars"]}
+    # Never upgrade a frozen bar here. Verify explicit N11 receipts against
+    # the same licence and factor decision cutoff; legacy archives stay intact.
+    revised = {d: b for d, b in bars.items() if "final_fetched_at" in b}
+    if revised:
+        from app.marketdata.daily_finality import final_owned_daily_bars
+
+        observations = final_owned_daily_bars(
+            conn, codes=[code], start=date.fromisoformat(min(revised)),
+            end=date.fromisoformat(max(revised)), licence_id=licence, as_of=cutoff,
+        )
+        matched = {
+            str(r["trade_date"]) for r in observations
+            if (bar := revised.get(str(r["trade_date"]))) and r["is_final"]
+            and not r["is_suspended"] and bar["is_final"]
+            and r["fetched_at"] == datetime.fromisoformat(bar["final_fetched_at"])
+            and r["first_seen_at"] == datetime.fromisoformat(bar["first_seen_at"])
+            and r["close"] == Decimal(bar["close"])
+        }
+        if matched != revised.keys():
+            return None
     for dep in deps:
         receipt = dep.payload.get("persisted_receipt")
         if (not _intact(dep) or dep.data_date > days[-1] or dep.available_at > row.available_at

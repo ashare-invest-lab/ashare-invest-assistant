@@ -14,9 +14,9 @@ from sqlalchemy.engine import Connection, RowMapping
 
 from app.aggregates.calendar import market_clock
 from app.config_files import MarketRulesConfig
-from app.db.tables.market import daily_bars, trading_calendar
+from app.db.tables.market import trading_calendar
 from app.marketdata.bars_read import BarsQuery
-from app.marketdata.daily_finality import BEIJING, final_daily_bar_clause
+from app.marketdata.daily_finality import BEIJING, effective_daily_bars, final_daily_bar_clause
 from app.marketdata.minute_units import UNIT_PENDING, share_factor
 from app.marketdata.opening_auction_read import (
     GRID_SIZE,
@@ -112,7 +112,7 @@ def _day_share_factors(
         opening[trade_day] = None
     # Compare only all 240 regular minutes to this owner's visible final raw daily bar.
     if totals:
-        d = daily_bars.c
+        d = effective_daily_bars(conn, now).c
         daily = select(d.trade_date, d.volume, d.amount).where(
             d.code == code, d.trade_date.in_(totals), d.adj_type == "none", d.source == "mairui",
             d.source_licence_id == licence, d.is_suspended.is_(False), d.fetched_at <= now,
@@ -133,7 +133,7 @@ def _previous_close(
     previous = _previous_open(conn, day)
     if previous is None:
         return None
-    bars = daily_bars.c
+    bars = effective_daily_bars(conn, now).c
     close: Decimal | None = conn.scalar(select(bars.close).where(
         bars.code == code, bars.trade_date == previous, bars.adj_type == "none",
         bars.source == "mairui", bars.source_licence_id == licence,
@@ -176,8 +176,9 @@ def _suspended_days(
     start: dt.date | None, end: dt.date | None, before: dt.datetime | None,
 ) -> list[dt.date]:
     last_day = min(end or now.date(), now.date())
-    trade_date = daily_bars.c.trade_date
-    stmt = owned_suspensions(code, licence, now).join(
+    suspended = owned_suspensions(conn, code, licence, now)
+    trade_date = suspended.selected_columns.trade_date
+    stmt = suspended.join(
         trading_calendar, trading_calendar.c.date == trade_date,
     ).where(trading_calendar.c.is_open, trade_date <= last_day)
     if before is not None:

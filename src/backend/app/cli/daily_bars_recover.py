@@ -23,6 +23,7 @@ from app.workers import jobs
 
 STATUSES = (
     "readable",
+    "early_not_final",
     "suspended_verified",
     "business_row_unreadable",
     "licence_unavailable",
@@ -146,7 +147,10 @@ def main(
     print(f"terminal_gap={gap}")
     print(f"terminal_missing_owner_sum={gap}")
     print(f"terminal_gap_union={gap}")
-    gap_reasons = ("business_row_unreadable", "licence_unavailable", "suspension_unverified")
+    gap_reasons = (
+        "business_row_unreadable", "licence_unavailable", "suspension_unverified",
+        "early_not_final",
+    )
     for reason in gap_reasons:
         print(f"{reason}={counts[reason]}")
     print(f"unfillable_this_batch={sum(unfillable.values())}")

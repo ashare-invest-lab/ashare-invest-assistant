@@ -351,3 +351,34 @@ def test_simultaneous_different_observations(isolated_pg):
     with isolated_pg.connect() as conn:
         (final,) = visible(conn, licence, AT)
         assert final["high"] == (BAR if results[0].final_confirmed else REVISED).high
+
+
+def test_confirmed_gate_consistent_across_recovery_recon_and_readers(isolated_pg):
+    # 会让它失败的错误实现：用原行首次时间判断已补证行，或给历史截点和异证放行。
+    from app.ingest.daily_bars_plan import ready_for_window
+    from app.marketdata.close_recon import _coverage
+    from app.marketdata.daily_bars_recovery import bar_status
+    from app.marketdata.daily_finality import effective_daily_bars
+    from app.marketdata.quotes_read import _daily_closes
+    from app.tracking.service import instrument
+
+    owner, licence = uuid4(), uuid4()
+    with isolated_pg.begin() as conn:
+        with pytest.raises(ValueError, match="timezone-aware"):
+            effective_daily_bars(conn, AT.replace(tzinfo=None))
+        assert _coverage(conn, [], DAY, AT, licence) == (set(), set(), set())
+        write(conn, BAR, EARLY, licence)
+        original = conn.execute(select(daily_bars)).one()
+        assert write(conn, BAR, AT, licence).final_confirmed == 1
+        for at, ready in ((BEFORE, False), (AT, True)):
+            assert ready_for_window(conn, CODE, licence, [DAY], now=at) is ready
+            state = bar_status(conn, original, owner, str(licence), DAY, at)
+            assert state == ("readable" if ready else "early_not_final")
+            present, suspended, pending = _coverage(conn, [CODE], DAY, at, licence)
+            assert not suspended and (CODE in present) is ready and (CODE in pending) != ready
+            assert (CODE in _daily_closes(conn, (CODE,), licence, at)) is ready
+            (bar,) = instrument(conn, CODE, DAY, at, licence)["bars"]
+            assert bar["is_final"] is ready
+            assert dt.datetime.fromisoformat(bar["first_seen_at"]) == EARLY
+        assert not _daily_closes(conn, (CODE,), uuid4(), AT)
+        assert not instrument(conn, CODE, DAY, AT, uuid4())["bars"]

@@ -741,3 +741,109 @@ def test_owned_weekly_qfq_rejects_incomplete_bars_and_unpublished_new_anchor(
     monkeypatch.setattr(owned_daily_read, "_now", lambda: stamp(thursday, 35))
     _assert_qfq_fallback(_qfq_read(world, CODE, "freq=w"), "adjust_not_run")
     assert _qfq_read(world, CODE, f"freq=w&to={D2}")["adjust_as_of"] == D2.isoformat()
+
+
+def test_n11_revised_close_gates_s2_daily_weekly_and_new_snapshot(
+    world: Engine, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 会让它失败的错误实现：只给 K 线放行早到行，生产复核仍读旧值，或历史截点偷看后到修订。
+    from app.aggregates.market_overview import _bj_price_counts
+    from app.ingest import fund_flow_raw
+    from app.ingest.horizon_vendor_inputs import require_unadjusted
+    from app.marketdata.daily_snapshot import visible_final_bar_times
+    from app.reports import adjustments, fund_flow_observation
+    from app.marketdata.daily_bars import DailyBar, DailyBarsResult, upsert_daily_bars
+    from app.marketdata.daily_finality import final_owned_daily_bars
+
+    _clock(monkeypatch)
+    monkeypatch.setattr(owned_daily_read, "_now", lambda: stamp(D2, 35))
+    floor = PREV - timedelta(weeks=119)
+    early = date(2026, 11, 13)
+    first = stamp(early, 9)
+    received = stamp(D2, 17)
+    calendar = [floor + timedelta(days=i) for i in range((D2 - floor).days + 5)]
+    days = [d for d in calendar if d.weekday() < 5 and d <= D2]
+    with world.begin() as conn:
+        conn.execute(update(securities).where(securities.c.code == CODE).values(list_date=floor))
+        conn.execute(pg_insert(trading_calendar).values([
+            {"date": d, "is_open": d.weekday() < 5, "source": "reference"} for d in calendar
+        ]).on_conflict_do_nothing())
+        conn.execute(insert(daily_bars), [
+            dict(code=CODE, trade_date=d, source="mairui", source_licence_id=LICENCE,
+                 open=10, high=10, low=10, close=10, volume=1, amount=100,
+                 is_suspended=False, fetched_at=stamp(d, 15))
+            for d in days if d < START
+        ])
+        for d in OPEN_DAYS:
+            price = 9 if d == early else 5 if d >= D1 else 10
+            conn.execute(update(daily_bars).where(
+                daily_bars.c.code == CODE, daily_bars.c.trade_date == d,
+            ).values(open=price, high=price, low=price, close=price, volume=1, amount=100,
+                     fetched_at=first if d == early else stamp(d, 15)))
+        package = persist_jnfh(
+            conn, OWNER, LICENCE, CODE, D2, _json([_event(D1, give=10, send=0)]), FETCHED,
+        )
+        assert persist_hfq(
+            conn, OWNER, LICENCE, CODE, D2, floor,
+            _json([_bar(d, "10") for d in days]), FETCHED,
+        )
+
+    def publish() -> UUID:
+        return daily.produce_vendor_close(
+            world, owner=OWNER, licence=LICENCE, code=CODE, start=floor, anchor=D2,
+            package=package,
+        )
+
+    with pytest.raises(ValueError, match="incomplete|reference_bar_required"):
+        publish()
+    for freq in ("d", "w"):
+        assert not _qfq_read(world, CODE, f"freq={freq}&adjust=qfq&limit=120")["items"]
+    with world.begin() as conn:
+        bar = DailyBar(CODE, early, "none", *(Decimal(10) for _ in range(4)),
+                       None, Decimal(1), Decimal(100), False)
+        result = upsert_daily_bars(
+            conn, DailyBarsResult(bars=(bar,)), source="mairui", licence_id=LICENCE,
+            fetched_at=received,
+        )
+        assert result.final_revised == 1
+        prior = received - timedelta(microseconds=1)
+        with pytest.raises(ValueError, match="incomplete"):
+            require_unadjusted(conn, LICENCE, CODE, (early, D2), prior)
+        require_unadjusted(conn, LICENCE, CODE, (early, D2), received)
+        for lid, expected in ((LICENCE, 1), (uuid4(), 0)):
+            rows = final_owned_daily_bars(
+                conn, codes=[CODE], start=early, end=early, licence_id=lid, as_of=prior,
+            )
+            assert len(rows) == expected
+            if rows:
+                assert not rows[0]["is_final"] and rows[0]["close"] == 9
+    version = publish()
+    for freq in ("d", "w"):
+        result = _qfq_read(world, CODE, f"freq={freq}&adjust=qfq&limit=120")
+        assert len(result["items"]) == 120
+        assert all(Decimal(r["close"]) == 5 for r in result["items"])
+    with world.begin() as conn:
+        (instrument,) = _build(conn).items["instruments"]
+        assert instrument["report_adjustment"]["version_id"] == str(version)
+        revised = next(r for r in instrument["bars"] if r["trade_date"] == str(early))
+        assert datetime.fromisoformat(revised["first_seen_at"]) == first
+        assert datetime.fromisoformat(revised["final_fetched_at"]) == received
+        assert revised["is_final"] and Decimal(revised["close"]) == 10
+        _, facts = _report(conn)
+        assert Decimal(facts["f.close_qfq"]) == 5
+
+        assert visible_final_bar_times(conn, OWNER, D2, {CODE}, stamp(D2, 30)) == {
+            CODE: stamp(D2, 15)
+        }
+        assert _bj_price_counts(conn, LICENCE, D2, stamp(D2, 30)) == (0, 0)
+        assert adjustments.frozen_factors(conn, OWNER, CODE, D2, stamp(D2, 30), instrument)
+        revised["final_fetched_at"] = prior.isoformat()
+        assert not adjustments.frozen_factors(
+            conn, OWNER, CODE, D2, stamp(D2, 30), instrument,
+        )
+        receipt = fund_flow_raw.Receipt(
+            uuid4(), {"endpoint": "fixture"}, FETCHED, FETCHED, "a" * 64, b"[]",
+        )
+        monkeypatch.setattr(fund_flow_raw, "read_window", lambda *_: receipt)
+        flow = fund_flow_observation.observe(conn, OWNER, CODE, D2, stamp(D2, 30))
+        assert next(d.bar for d in flow.days if d.market_date == early) == "valid"

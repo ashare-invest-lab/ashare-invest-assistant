@@ -17,11 +17,11 @@ from sqlalchemy import Connection, insert, select, text, update
 
 from app.common.errors import AppError, ErrorCode
 from app.db.tables.accounts import accounts
-from app.db.tables.market import daily_bars, minute_bars, trading_calendar
+from app.db.tables.market import minute_bars, trading_calendar
 from app.db.tables.realtime import suggestion_tracking, suggestions
 from app.db.tables.reviews import data_snapshots
 from app.db.tables.strategy import strategy_instances
-from app.marketdata.daily_finality import is_final_daily_bar
+from app.marketdata.daily_finality import effective_daily_bars, is_final_daily_bar
 from app.schemas.enums import DataProvider, EpistemicType
 from app.signals.models import Evidence, Gap
 from app.tracking.engine import BEIJING, close_at, due_date, evaluate, gap, rounded
@@ -58,11 +58,17 @@ def owned(conn: Connection, owner: uuid.UUID, identifier: uuid.UUID) -> Any:  # 
     return row
 
 
-def instrument(conn: Connection, code: str, end: dt.date, cutoff: dt.datetime) -> dict[str, Any]:
+def instrument(
+    conn: Connection, code: str, end: dt.date, cutoff: dt.datetime,
+    licence: uuid.UUID | None = None,
+) -> dict[str, Any]:
+    daily_bars = effective_daily_bars(conn, cutoff)
     rows = conn.execute(
         select(daily_bars)
         .where(
             daily_bars.c.code == code,
+            daily_bars.c.source == ("mairui" if licence else "fake"),
+            daily_bars.c.source_licence_id == licence,
             daily_bars.c.adj_type == "none",
             daily_bars.c.trade_date <= end,
             daily_bars.c.fetched_at <= cutoff,
@@ -87,7 +93,9 @@ def instrument(conn: Connection, code: str, end: dt.date, cutoff: dt.datetime) -
                 "trade_date": row._mapping["trade_date"].isoformat(),
                 **{key: str(row._mapping[key]) for key in ["open", "high", "low", "close"]},
                 "amount": str(amount) if amount is not None else None,
-                "first_seen_at": row._mapping["fetched_at"].isoformat(),
+                "first_seen_at": row._mapping["first_seen_at"].isoformat(),
+                **({"final_fetched_at": row._mapping["fetched_at"].isoformat()}
+                   if row._mapping["first_seen_at"] != row._mapping["fetched_at"] else {}),
                 "is_final": is_final_daily_bar(
                     row._mapping["trade_date"], row._mapping["fetched_at"]
                 ),
@@ -303,8 +311,10 @@ def run_one(conn: Connection, owner: uuid.UUID, identifier: uuid.UUID, at: dt.da
             )
         )
         source, data = observations(conn, owner, cutoff)
-        stock = instrument(conn, row.security_code, due, cutoff)
-        benchmark = instrument(conn, "000300.SH", due, cutoff)
+        from app.marketdata.daily_snapshot import active_licence_id
+        licence = active_licence_id(conn, owner, cutoff)
+        stock = instrument(conn, row.security_code, due, cutoff, licence)
+        benchmark = instrument(conn, "000300.SH", due, cutoff, licence)
         payload = data.get("instruments", {}).get(row.security_code, {})
         factors = payload.get("factors", [])
         # Factors and F35/F36/F49 facts have independent, explicit availability.

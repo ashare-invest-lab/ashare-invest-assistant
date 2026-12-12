@@ -19,10 +19,10 @@ from sqlalchemy.engine import Connection
 
 from app.bj_offline_volume import _decimal, _trade_date
 from app.db.tables.licences import user_data_licences
-from app.db.tables.market import daily_bars, ex_rights_events, raw_payloads, trading_calendar
+from app.db.tables.market import ex_rights_events, raw_payloads, trading_calendar
 from app.ingest.daily_bars import SH_SZ_CODE
 from app.ingest.gbbq import ref_price
-from app.marketdata.daily_finality import final_daily_bar_clause
+from app.marketdata.daily_finality import effective_daily_bars, final_daily_bar_clause
 
 JNFH = "/hscp/jnfh/{code}/"
 SHANGHAI = ZoneInfo("Asia/Shanghai")
@@ -470,11 +470,12 @@ def reconcile_bars(
         conn, code=code, licence_id=licence_id, seen=seen
     ):
         return None
-    b = daily_bars.c
+    b = effective_daily_bars(conn, seen).c
     rows = conn.execute(
         select(b.trade_date, b.close, b.adj_type, b.fetched_at).where(
             b.code == code, b.source == "mairui",
             b.source_licence_id == licence_id, b.adj_type.in_(("none", "hfq")),
+            b.is_suspended.is_(False),
             final_daily_bar_clause(b.trade_date, b.fetched_at),
             b.fetched_at <= seen,
         )
