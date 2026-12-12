@@ -21,7 +21,7 @@ from app.db.tables.research import watchlist_items
 from app.db.tables.signals import non_executable_reasons, plan_drafts
 from app.db.tables.strategy import strategy_instances
 from app.marketdata.daily_finality import effective_daily_bars
-from app.reports import close_limits, index_regime
+from app.reports import close_limits, index_regime, market_regime
 from app.reports.comparison import apply as apply_comparison
 from app.reports.models import ArchivedReport
 from app.schemas.enums import GapReason
@@ -80,7 +80,13 @@ def _gap(key: str, message: str) -> dict[str, str]:
     return {"key": key, "reason": "no_source", "message": message}
 
 
-def _market_gaps(conn: Connection, user_id: uuid.UUID, now: dt.datetime) -> list[dict[str, str]]:
+def _market_gaps(
+    conn: Connection,
+    user_id: uuid.UUID,
+    now: dt.datetime,
+    *,
+    regime_gap: str | None = None,
+) -> list[dict[str, str]]:
     from app.marketdata.daily_snapshot import active_licence_id
 
     snapshot_gap = "独立市场快照未接入（T-A209 §3.2）"
@@ -88,11 +94,11 @@ def _market_gaps(conn: Connection, user_id: uuid.UUID, now: dt.datetime) -> list
         breadth = "市场宽度：本人数据证书不可用"
     else:
         breadth = f"市场宽度：{snapshot_gap}，全市场日K按 daily-bars-source §9.6 不进日报，不计算"
-    return [
-        _gap("market.breadth", breadth),
-        _gap("market.regime", f"市场环境：{snapshot_gap}；F25/G-02 参数未批准"),
-        _gap("market.turnover_total", f"成交额合计：{snapshot_gap}"),
-    ]
+    result = [_gap("market.breadth", breadth)]
+    if regime_gap is not None:
+        result.append(_gap("market.regime", regime_gap))
+    result.append(_gap("market.turnover_total", f"成交额合计：{snapshot_gap}"))
+    return result
 
 
 def _fill_close(
@@ -365,6 +371,7 @@ def build(
 
     licence = active_licence_id(conn, user_id, now)
     index_signal = index_regime.read(conn, licence, date, cutoff)
+    regime_signal = market_regime.read(conn, user_id, licence, date, cutoff)
     limits = close_limits.read(
         conn, codes, licence, date, cutoff, roster_root=roster_root,
         **({"same_day_cutoff": bar_cutoff} if post_close_bar_recovery else {}),
@@ -378,7 +385,8 @@ def build(
                 _gap("stocks." + code, "没有可用的本人建议；正式卡运行门禁或结论装配尚待完成。")
             )
         snapshot, dimensions, dimension_evidence, suspended = build_with_suspension(
-            conn, user_id, identifier, code, date, now, index_signal=index_signal,
+            conn, user_id, identifier, code, date, now,
+            index_signal=index_signal, regime_signal=regime_signal,
             limit_facts=limits.get(code), announcements=announcements,
             **({"post_close_bar_recovery": True} if post_close_bar_recovery else {}),
         )
@@ -466,11 +474,15 @@ def build(
 
     observation = freeze(conn, user_id, date, now)
     if observation is None:
-        market_gaps = _market_gaps(conn, user_id, now)
+        market_gaps = _market_gaps(conn, user_id, now, regime_gap=regime_signal.gap_message)
     else:
         market_gaps = [
             _gap("market.breadth", "盘后报价待正式日线确认，市场宽度与涨跌停数量未核实"),
-            _gap("market.regime", "市场环境参数尚未批准"),
+            *(
+                [_gap("market.regime", regime_signal.gap_message)]
+                if regime_signal.gap_message is not None
+                else []
+            ),
             _gap("market.turnover_total", "全市场成交额未核实"),
         ]
         missing = observation.basis.missing
@@ -489,6 +501,8 @@ def build(
         market_times.append(observation.earliest)
     if index_signal.available_at is not None:
         market_times.append(index_signal.available_at)
+    if regime_signal.regime is not None and regime_signal.available_at is not None:
+        market_times.append(regime_signal.available_at)
     used_times.extend(market_times)
     active_gaps = [gap for gap in gaps if gap.get("reason") != GapReason.SUSPENDED.value]
     final_status = "ready" if used_times and not active_gaps else "partial"
@@ -500,8 +514,15 @@ def build(
         "generated_at": now.isoformat(),
         "account_id": str(identifier) if identifier else None,
         "market": {
-            "regime": None,
-            "regime_position_range": None,
+            "regime": regime_signal.regime.value if regime_signal.regime is not None else None,
+            "regime_position_range": (
+                {
+                    "min_pct": format(regime_signal.position_range[0], "f"),
+                    "max_pct": format(regime_signal.position_range[1], "f"),
+                }
+                if regime_signal.regime is not None and regime_signal.position_range is not None
+                else None
+            ),
             "breadth": None,
             "summary": [],
             "data_status": "partial" if market_times else "unavailable",
@@ -551,11 +572,19 @@ def build(
             {"text": index_signal.text, "expr": None, "evidence_ids": [index_proof.id]}
         )
         body["evidence"].append(index_proof.model_dump(mode="json"))
+    if regime_signal.regime is not None:
+        regime_proof = regime_signal.evidence("market")
+        body["market"]["summary"].append(
+            {"text": regime_signal.text, "expr": None, "evidence_ids": [regime_proof.id]}
+        )
+        body["evidence"].append(regime_proof.model_dump(mode="json"))
     # Include owned holdings even when the public report cannot estimate their value.
+    regime_summary = json.loads(canonical(regime_signal.summary_meta))
     fingerprint = {
         "account_valuation": extension,
         "analysis": own_analysis,
         "body": {k: v for k, v in body.items() if k != "generated_at"},
+        "market_regime": regime_summary,
         "positions": {
             code: {
                 "qty": str(p.qty),
@@ -593,6 +622,7 @@ def build(
             status="building",
             summary={
                 "input_hash": digest,
+                "market_regime": regime_summary,
                 "announcements": announcements,
                 "account_valuation": extension,
                 "post_close_bar_recovery": post_close_bar_recovery,

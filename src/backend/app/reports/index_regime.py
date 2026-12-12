@@ -7,12 +7,14 @@ import hashlib
 import json
 import uuid
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import cache
 from pathlib import Path
+from typing import Any
 
-from sqlalchemy import Connection, func, select
+from sqlalchemy import Connection, Row, Select, func, select
 
 from app.config import get_settings
 from app.db.tables.market import index_daily_bar_versions, raw_payloads, trading_calendar
@@ -80,6 +82,165 @@ class IndexRegime:
             "valid_sessions": self.sessions,
             "full_warmup": self.sessions >= FULL_WARMUP,
         }
+
+
+@dataclass(frozen=True)
+class BenchmarkPoint:
+    trade_date: dt.date
+    close: Decimal
+    seen_at: dt.datetime
+    projected_at: dt.datetime
+    bar_hash: str
+
+
+@dataclass(frozen=True)
+class BenchmarkSeries:
+    day_verified_open: bool
+    open_days: tuple[dt.date, ...]
+    calendar_available_at: dt.datetime | None
+    closes: dict[dt.date, BenchmarkPoint]
+    calendar_stamps: dict[dt.date, dt.datetime]
+
+
+class IncompleteProjectionError(Exception):
+    """A result row lacks a requested evidence column."""
+
+
+def projection_rows(
+    conn: Connection, statement: Select[Any], *, require_complete: bool = False,
+) -> Sequence[Row[Any]]:
+    """Never treat an omitted column as SQL NULL or a partial pool as complete."""
+    rows = conn.execute(statement).all()
+    columns = statement.selected_columns.keys()
+    for row in rows:
+        if any(not hasattr(row, key) for key in columns):
+            if require_complete:
+                raise IncompleteProjectionError
+            return ()
+    return rows
+
+
+def read_benchmark_series(
+    conn: Connection,
+    licence: uuid.UUID,
+    day: dt.date,
+    cutoff: dt.datetime,
+    *,
+    max_calendar_days: int | None = None,
+) -> BenchmarkSeries:
+    """Read continuous verified open days ending at ``day`` and same-licence CSI 300 closes.
+
+    Reuses the exact calendar provenance and ``index_daily_bar_versions``/``raw_payloads``
+    visibility semantics of F50 without exposing F50's regime classification.
+    """
+    calendar = trading_calendar.c
+    cal_rows = projection_rows(
+        conn,
+        select(
+            calendar.date,
+            calendar.is_open,
+            calendar.source,
+            calendar.first_seen_at,
+            calendar.fetched_at,
+        )
+        .where(calendar.date <= day)
+        .order_by(calendar.date.desc())
+        .limit(max_calendar_days)
+    )
+    if not cal_rows or cal_rows[0].date != day or not cal_rows[0].is_open:
+        return BenchmarkSeries(False, (), None, {}, {})
+
+    audit = (
+        _audited_calendar(get_settings().config_dir)
+        if any(row.source is None for row in cal_rows)
+        else None
+    )
+    stamps: dict[dt.date, dt.datetime] = {}
+    open_desc: list[dt.date] = []
+    max_cal_at: dt.datetime | None = None
+    prev_date: dt.date | None = None
+    for row in cal_rows:
+        cal_at = _calendar_available(
+            day=row.date,
+            is_open=row.is_open,
+            source=row.source,
+            first_seen_at=row.first_seen_at,
+            fetched_at=row.fetched_at,
+            cutoff=cutoff,
+            audit=audit,
+        )
+        if cal_at is None:
+            if row.date == day:
+                return BenchmarkSeries(False, (), None, {}, {})
+            break
+        if prev_date is not None and prev_date - row.date != dt.timedelta(days=1):
+            break
+        prev_date = row.date
+        max_cal_at = cal_at if max_cal_at is None else max(max_cal_at, cal_at)
+        if row.is_open:
+            stamps[row.date] = max_cal_at
+            open_desc.append(row.date)
+
+    open_days = tuple(reversed(open_desc))
+    open_set = set(open_days)
+    version = index_daily_bar_versions.c
+    projected_at = raw_payloads.c.index_projected_at
+    index_receipts = index_daily_bar_versions.join(
+        raw_payloads, version.raw_payload_id == raw_payloads.c.id,
+    )
+    ranked = (
+        select(
+            version.trade_date,
+            version.close,
+            version.seen_at,
+            version.bar_hash,
+            projected_at,
+            func.row_number()
+            .over(
+                partition_by=version.trade_date,
+                order_by=version.seen_at.desc(),
+            )
+            .label("position"),
+        )
+        .select_from(index_receipts)
+        .where(
+            version.code == BENCHMARK,
+            version.licence_id == licence,
+            version.trade_date >= open_days[0],
+            version.trade_date <= day,
+            version.seen_at <= cutoff,
+            projected_at <= cutoff,
+        )
+        .subquery()
+    )
+    bar_rows = projection_rows(
+        conn,
+        select(
+            ranked.c.trade_date,
+            ranked.c.close,
+            ranked.c.seen_at,
+            ranked.c.bar_hash,
+            ranked.c.index_projected_at,
+        )
+        .where(ranked.c.position == 1)
+        .order_by(ranked.c.trade_date)
+    )
+    closes: dict[dt.date, BenchmarkPoint] = {}
+    for row in bar_rows:
+        if row.trade_date not in open_set:
+            continue
+        if row.seen_at < final_at(row.trade_date):
+            continue
+        if row.close is None or not row.close.is_finite() or row.close <= 0:
+            continue
+        closes[row.trade_date] = BenchmarkPoint(
+            trade_date=row.trade_date,
+            close=row.close,
+            seen_at=row.seen_at,
+            projected_at=row.index_projected_at,
+            bar_hash=row.bar_hash,
+        )
+    return BenchmarkSeries(True, open_days, max_cal_at, closes, stamps)
 
 
 @dataclass(frozen=True)
@@ -157,24 +318,26 @@ def verified_report_sessions(
         select(cal.date).where(cal.date <= day, cal.is_open)
         .order_by(cal.date.desc()).offset(required - 1).limit(1).scalar_subquery()
     )
-    rows = conn.execute(
-        select(trading_calendar).where(cal.date.between(earliest, day)).order_by(cal.date.desc())
-    ).mappings().all()
-    if not rows or rows[0]["date"] != day or not rows[0]["is_open"]:
+    rows = projection_rows(
+        conn,
+        select(cal.date, cal.is_open, cal.source, cal.first_seen_at, cal.fetched_at)
+        .where(cal.date.between(earliest, day)).order_by(cal.date.desc())
+    )
+    if not rows or rows[0].date != day or not rows[0].is_open:
         return ()
-    if len(rows) != (day - rows[-1]["date"]).days + 1:
+    if len(rows) != (day - rows[-1].date).days + 1:
         return ()
     audit = None
-    if any(row["source"] is None for row in rows):
+    if any(row.source is None for row in rows):
         audit = _audited_calendar(get_settings().config_dir)
     for row in rows:
         if _calendar_available(
-            day=row["date"], is_open=row["is_open"], source=row["source"],
-            first_seen_at=row["first_seen_at"], fetched_at=row["fetched_at"],
+            day=row.date, is_open=row.is_open, source=row.source,
+            first_seen_at=row.first_seen_at, fetched_at=row.fetched_at,
             cutoff=cutoff, audit=audit,
         ) is None:
             return ()
-    return tuple(row["date"] for row in rows if row["is_open"])
+    return tuple(row.date for row in rows if row.is_open)
 
 
 def raw_regime(prices: deque[Decimal]) -> MarketRegime:
@@ -236,7 +399,8 @@ def read(
         .subquery()
     )
     calendar = trading_calendar.c
-    rows = conn.execute(
+    rows = projection_rows(
+        conn,
         select(
             calendar.date,
             calendar.is_open,
@@ -252,7 +416,7 @@ def read(
         .outerjoin(ranked, (ranked.c.trade_date == calendar.date) & (ranked.c.position == 1))
         .where(calendar.date.between(first, day))
         .order_by(calendar.date)
-    ).all()
+    )
     if not rows or rows[-1].date != day or not rows[-1].is_open:
         return IndexRegime(gap="沪深300指数趋势缺少当日可核的开市及日线证据")
 
