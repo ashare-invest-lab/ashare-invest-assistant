@@ -49,14 +49,27 @@ def owned(conn: Connection, user_id: uuid.UUID, identifier: uuid.UUID) -> Any:
 
 
 def view(row: Any) -> dict[str, Any]:
+    from app.config import get_settings
+
     body = (row.holding_context or {}).get("suggestion_view")
     if not isinstance(body, dict):
         raise AppError(ErrorCode.MAINTENANCE, details={"issue": "suggestion_view_not_available"})
+    status = row.status
+    executability = body.get("executability")
+    strats = body.get("strategies") or []
+    if any(isinstance(s, dict) and s.get("lifecycle") == "simulating" for s in strats):
+        cfg = get_settings()
+        owner_id = getattr(row, "user_id", None)
+        if not cfg.post_close_strategy_eval_enabled or owner_id not in cfg.shadow_eval_user_ids:
+            status = "blocked"
+            if isinstance(executability, dict):
+                executability = {**executability, "status": "blocked"}
     return {
         **body,
+        "executability": executability,
         "engine_policy": body.get("engine_policy"),
         "id": str(row.id),
-        "status": row.status,
+        "status": status,
         "origin": row.origin,
         "name": row.name,
         "created_at": row.created_at.isoformat(),
@@ -325,9 +338,28 @@ def archive_locked(
         strategy = conn.execute(
             select(strategies).where(strategies.c.id == version.strategy_id)
         ).one()
-        from app.strategy.runtime import runnable
+        from app.config import get_settings
+        from app.db.tables.strategy import strategy_card_versions
+        from app.strategy.runtime import is_authorized_shadow, is_shadow_marked, runnable
 
-        if not runnable(version.lifecycle, user.role):
+        if is_shadow_marked(version, instance):
+            cv_row = (
+                conn.execute(
+                    select(strategy_card_versions).where(
+                        strategy_card_versions.c.id == version.card_version_id
+                    )
+                ).one_or_none()
+                if version.card_version_id is not None
+                else None
+            )
+            if not is_authorized_shadow(
+                get_settings(), user_id, instance, version, strategy, card_version=cv_row
+            ):
+                raise AppError(
+                    ErrorCode.STRATEGY_VERSION_NOT_RUNNABLE,
+                    details={"lifecycle": version.lifecycle},
+                )
+        elif not runnable(version.lifecycle, user.role):
             raise AppError(
                 ErrorCode.STRATEGY_VERSION_NOT_RUNNABLE, details={"lifecycle": version.lifecycle}
             )
@@ -533,11 +565,27 @@ def archive_locked(
             .where(suggestions.c.id == prior.id)
             .values(superseded_by_id=identifier)
         )
-    conn.execute(
-        update(threads)
-        .where(threads.c.id == thread_id)
-        .values(current_suggestion_id=identifier, status="active", updated_at=content.created_at)
+    shadow_only = bool(content.conclusions) and all(
+        c.lifecycle == "simulating" for c in content.conclusions
     )
+    prior_strats = (
+        ((prior.holding_context or {}).get("suggestion_view") or {}).get("strategies") or []
+        if prior
+        else []
+    )
+    prior_is_formal = bool(
+        prior
+        and prior.status == "active"
+        and any(isinstance(s, dict) and s.get("lifecycle") != "simulating" for s in prior_strats)
+    )
+    if not (shadow_only and prior_is_formal):
+        conn.execute(
+            update(threads)
+            .where(threads.c.id == thread_id)
+            .values(
+                current_suggestion_id=identifier, status="active", updated_at=content.created_at
+            )
+        )
     return {
         "suggestion": view(owned(conn, user_id, identifier)),
         "changed": True,

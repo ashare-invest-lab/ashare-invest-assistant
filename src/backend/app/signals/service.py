@@ -1253,10 +1253,40 @@ def write_candidate(
     ).scalar_one()
     if template_owner is not None and template_owner != user_id:
         raise AppError(ErrorCode.NOT_FOUND)
-    from app.strategy.runtime import runnable
+    from app.config import get_settings
+    from app.db.tables.strategy import strategy_instances
+    from app.strategy.runtime import is_authorized_shadow, is_shadow_marked, runnable
 
     role = conn.execute(select(users.c.role).where(users.c.id == user_id)).scalar_one()
-    if not runnable(version.lifecycle, role):
+    if is_shadow_marked(version):
+        strat_row = conn.execute(
+            select(strategies).where(strategies.c.id == version.strategy_id)
+        ).one_or_none()
+        cv_row = (
+            conn.execute(
+                select(strategy_card_versions).where(
+                    strategy_card_versions.c.id == version.card_version_id
+                )
+            ).one_or_none()
+            if version.card_version_id is not None
+            else None
+        )
+        inst_rows = conn.execute(
+            select(strategy_instances).where(
+                strategy_instances.c.user_id == user_id,
+                strategy_instances.c.strategy_version_id == version.id,
+                strategy_instances.c.status == "active",
+            )
+        ).all()
+        cfg_now = get_settings()
+        if not any(
+            is_authorized_shadow(
+                cfg_now, user_id, ir, version, strat_row, card_version=cv_row
+            )
+            for ir in inst_rows
+        ):
+            return {"id": None, "diagnostic": "version_not_runnable"}
+    elif not runnable(version.lifecycle, role):
         return {"id": None, "diagnostic": "version_not_runnable"}
     declared_rules = {
         rule["id"]: rule for rule in version.config.get("spec", version.config).get("rules", [])
@@ -1636,7 +1666,13 @@ def write_candidate(
                 }
             ]
 
+        this_shadow = is_shadow_marked(version)
         for peer in opposites:
+            peer_ver = locked.execute(
+                select(versions).where(versions.c.id == peer.strategy_version_id)
+            ).one_or_none()
+            if is_shadow_marked(peer_ver) != this_shadow:
+                continue
             add_reason(
                 locked,
                 signal_id=peer.id,

@@ -151,8 +151,36 @@ def test_shadow_seed_idempotent_keeps_formal_heads_and_handles_h01_lifecycle(
         ).one()
         assert s01_after.paused_by == "user"
 
-    # CLI entrypoint smoke test.
+    # CLI entrypoint smoke tests (--enable, --disable, user_not_found, database_url_missing).
+    assert seed_main(["--enable", "--username", "shadow_u1"], engine=isolated_pg) == 0
     assert seed_main(["--disable", "--username", "shadow_u1"], engine=isolated_pg) == 0
+    assert seed_main(["--disable", "--username", "nonexistent_user"], engine=isolated_pg) == 1
+    assert seed_main(
+        ["--disable", "--username", "shadow_u1"],
+        engine=None,
+        settings=Settings(_env_file=None, app_env="test", database_url=None),
+    ) == 1
+
+    # Re-holding reactivates system-paused H-01; hash conflict on same version raises ValueError.
+    with isolated_pg.begin() as conn:
+        uid = conn.scalar(select(users.c.id).where(users.c.username == "shadow_u1"))
+        aid = conn.scalar(select(accounts.c.id).where(accounts.c.user_id == uid))
+        conn.execute(update(holdings).where(holdings.c.account_id == aid).values(quantity=200))
+        enable_shadow_strategies(conn, uid)
+        h01_re = conn.execute(
+            select(strategy_instances).where(
+                strategy_instances.c.user_id == uid, strategy_instances.c.origin == "system"
+            )
+        ).one()
+        assert h01_re.status == "active"
+        # Corrupt stored config_hash -> _ensure_shadow_version must refuse.
+        conn.execute(
+            update(strategy_versions)
+            .where(strategy_versions.c.id == h01_re.strategy_version_id)
+            .values(config_hash="0" * 64)
+        )
+        with pytest.raises(ValueError, match="shadow_version_hash_conflict"):
+            enable_shadow_strategies(conn, uid)
 
 
 def test_shadow_authorization_3way_digest_cross_db_and_tamper_rejection(
@@ -231,3 +259,50 @@ def test_shadow_authorization_3way_digest_cross_db_and_tamper_rejection(
         # Negative 5: W-01 f.main_net_20d non-core shield allows A1/C2 only, rejects core reference.
         assert _w01_noncore_main_net_only({"rules": [{"role": "entry", "core": False, "expr": "f.main_net_20d > 0"}, {"role": "counter", "expr": "f.main_net_20d < 0"}]}) is True
         assert _w01_noncore_main_net_only({"rules": [{"role": "entry", "core": True, "expr": "f.main_net_20d > 0"}]}) is False
+
+        # Negative 6: suggestions.service.view() projects simulating suggestion as blocked when revoked.
+        from types import SimpleNamespace
+        from app.suggestions import service as sug_svc
+        fake_row = SimpleNamespace(
+            id=uuid.uuid4(), user_id=uid, status="active", origin="daily", name="虚构",
+            created_at=dt.datetime(2026, 12, 12, 10, 0, tzinfo=dt.UTC),
+            supersedes_id=None, superseded_by_id=None,
+            holding_context={"suggestion_view": {
+                "security_code": CODE,
+                "strategies": [{"strategy_key": "st_pullback_ma", "lifecycle": "simulating", "score": None}],
+                "executability": {"status": "executable"},
+            }},
+        )
+        projected = sug_svc.view(fake_row)
+        assert projected["status"] == "blocked"
+        assert projected["executability"]["status"] == "blocked"
+
+        # Additional is_authorized_shadow fail-closed branches (disabled switch, param_overrides, wrong batch).
+        cfg_off = Settings(_env_file=None, app_env="test", post_close_strategy_eval_enabled=False, shadow_eval_user_ids=(uid,))
+        assert is_authorized_shadow(cfg_off, uid, inst, ver, strat, card_version=cv) is False
+        assert is_authorized_shadow(cfg_ok, uid, {"user_id": uid, "status": "paused"}, ver, strat, card_version=cv) is False
+        assert is_authorized_shadow(cfg_ok, uid, {"user_id": uid, "status": "active", "param_overrides": {"k": 1}}, ver, strat, card_version=cv) is False
+        assert is_authorized_shadow(cfg_ok, uid, {"user_id": uid, "status": "active", "param_overrides": {}, "strategy_version_id": ver.id, "risk_settings_snapshot": {"shadow_batch": "wrong"}}, ver, strat, card_version=cv) is False
+
+
+def test_runtime_shadow_predicates_fail_closed_branches() -> None:
+    from app.strategy.runtime import runnable
+    uid = uuid.uuid4()
+    sid, vid = uuid.uuid4(), uuid.uuid4()
+    cfg = Settings(_env_file=None, app_env="test", post_close_strategy_eval_enabled=True, shadow_eval_user_ids=(uid,))
+    assert runnable("published", "user") is True
+    assert is_shadow_marked(None, {"risk_settings_snapshot": {"shadow_batch": SHADOW_BATCH}}) is True
+    assert is_shadow_marked(None, None) is False
+    assert is_authorized_shadow(cfg, None, {}, {}, {}) is False
+    assert is_authorized_shadow(cfg, uid, None, {}, {}) is False
+    inst = {"user_id": uid, "status": "active", "param_overrides": {}, "strategy_version_id": vid}
+    assert is_authorized_shadow(cfg, uid, inst, {"id": vid, "strategy_id": uuid.uuid4()}, {"id": sid, "owner_user_id": None, "key": "st_pullback_ma"}) is False
+    assert is_authorized_shadow(cfg, uid, inst, {"id": vid, "strategy_id": sid}, {"id": sid, "owner_user_id": None, "key": "unknown_key"}) is False
+    assert is_authorized_shadow(cfg, uid, inst, {"id": uuid.uuid4(), "strategy_id": sid}, {"id": sid, "owner_user_id": None, "key": "st_pullback_ma"}) is False
+    assert is_authorized_shadow(cfg, uid, inst, {"id": vid, "strategy_id": sid, "lifecycle": "draft"}, {"id": sid, "owner_user_id": None, "key": "st_pullback_ma"}) is False
+    assert is_authorized_shadow(cfg, uid, inst, {"id": vid, "strategy_id": sid, "lifecycle": "simulating", "config": "not-dict"}, {"id": sid, "owner_user_id": None, "key": "st_pullback_ma"}) is False
+    assert is_authorized_shadow(cfg, uid, inst, {"id": vid, "strategy_id": sid, "lifecycle": "simulating", "version_no": 1, "config": {}}, {"id": sid, "owner_user_id": None, "key": "st_pullback_ma"}) is False
+    exp_vno, exp_src, _ = expected_shadow_templates()["st_pullback_ma"]
+    assert is_authorized_shadow(cfg, uid, inst, {"id": vid, "strategy_id": sid, "lifecycle": "simulating", "version_no": exp_vno, "card_version_id": None, "config": {"source_hash": exp_src}}, {"id": sid, "owner_user_id": None, "key": "st_pullback_ma"}) is False
+    cv_id = uuid.uuid4()
+    assert is_authorized_shadow(cfg, uid, inst, {"id": vid, "strategy_id": sid, "lifecycle": "simulating", "version_no": exp_vno, "card_version_id": cv_id, "config": {"source_hash": exp_src}}, {"id": sid, "owner_user_id": None, "key": "st_pullback_ma"}, card_version={"id": uuid.uuid4(), "version_no": exp_vno}) is False
