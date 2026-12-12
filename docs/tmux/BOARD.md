@@ -991,3 +991,4 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 11:45 MST｜POSTCLOSE-1C-PREP-FIX1-AI0｜PASS｜收紧同批去重行数、可投影集合和重叠期校验，隔离自测 56/56，转 ai.3 复跑｜done/IDLE-FILL-1212/postclose-1c-ai0/README.md
 - 2026-12-12 11:47 MST｜POSTCLOSE-1C-FIX1-XREVIEW-AI3｜PASS｜11:46 MST 严格版 1c 原件重跑 56/56，独立探针 66/66，少报、多报、投影重叠均拒；未触实库，不代 12-14 验收｜done/IDLE-FILL-1212/postclose-1c-fix1-xreview-ai3.md
 - 2026-12-12 11:47 MST｜POSTCLOSE-PREP-AI1-FIX1｜DONE｜脚本默认启用严格信号验收，空结果与未求值分列，隔离自测 22/22，已转 ai.3 复核｜done/IDLE-FILL-1212/postclose-ai1/selfcheck-ai1.md
+- 2026-12-12 11:52 MST｜POSTCLOSE-FIX1-XREVIEW-AI3｜BLOCK｜原件 22 例通过，独立反例揭示 5 类可见性误判和环境代理风险，已一次退回补同日关联、回环限制与失败测试，不作为实产验收脚本｜done/IDLE-FILL-1212/postclose-fix1-xreview-ai3.md

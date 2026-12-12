@@ -101,3 +101,4 @@
 85. S2 修订卡把替换终态简写成单个字段，且离线样例未覆盖本机历史记录缺页账的情形｜直接套用会误验审计结果，遇既往尝试范围不明也无法放行｜读写前先核目标集历史保护；验收对照 `ea9a9c2b:src/backend/app/marketdata/daily_bars.py`，每个替换 ID 须恰有一个 `kind=replace_result` 且 `value=committed` 终态｜`done/8080-GAP1-1212/{xcheck-s2-19bars-zero-ai2,s2-19bars-preflight-ai0}.md`。
 86. `FOCUS-GAPS-AI3` 初稿以终端行的 focus 标记计数代替“今日关注”页面｜不能说明 /today 上哪些提示仍缺，容易误报整页为空｜先从导航映射到页面，再逐项查请求、组件和缺失键；已有本机只读接口与新增对外端点分别判断｜`ea9a9c2b:src/frontend/src/app/nav.ts:4,6`、`src/frontend/src/pages/today/TodayPage.tsx:28`。
 87. S2 正式入口预检查询把匹配串内冒号当成参数，导致首槽前中断｜无预约、入队或实发｜以绑定值或明确后缀比较，并在占额前跑通无副作用的整套查询；若已占额或结果不明立即停，不得恢复为未用｜`done/8080-GAP1-1212/s2-19bars-b-exec-ai0.md`。
+88. 收盘验收仅要求库内候选与页面建议二者之一有值，可能在用户看不到信号时通过｜原正负例全过仍漏 5 类错误，且进程默认代理会影响本机请求｜分别核目标日候选、建议列表和终端同一条目及其策略/日期，三处齐备才通过；固定回环并隔离代理与重定向，严禁向外发送登录数据｜`done/IDLE-FILL-1212/postclose-fix1-xreview-ai3.md`。
