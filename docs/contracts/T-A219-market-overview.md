@@ -108,7 +108,7 @@ MK-03 验收（按入口）：
 
 保守默认如下。
 
-- 沪、深股票进入候选池，停牌与零量成员仍在资格池中。沪深资格池为空时，响应返回 `basis=null`。北交所门闩筛空资格池时列出 `market.breadth/no_source`。完全没有股票、指数或报价材料时沿用 `market/no_source`。有行情证据的指数卡独立展示。
+- 沪、深股票进入候选池，停牌与零量成员仍在资格池中。沪深资格池为空时，响应返回 `basis=null`。北交所门闩说明使用 `market.breadth.bj_gate/no_source`，筛空后缺少宽度的原因另列在 `market.breadth/no_source`。完全没有股票、指数或报价材料时沿用 `market/no_source`。有行情证据的指数卡独立展示。
 - 北交所股票默认拦截，不进入沪深合计、宽度分母、涨跌停计数或成交额。只有独立来源、规则版本和同日对账门闩全部具备时，另行启用 BJ 口径。当前 `MarketBasis.scope` 仍为既有的「沪深股票口径」。
 - `type='etf'`、`type='index'`、基金、债券和其他非股票证券不计入宽度和成交额资格池。指数只出现在 `indices` 卡片。
 - `listing_status='listed'` 才进入。`delisting_period`、`delisted`、`missing_from_list` 和无法在观察日确定上市状态的行排除，并给资格缺口。
@@ -189,13 +189,15 @@ BJ 门闩的收口依据是 PR #182 的 `docs/T-A172` 分支 `docs/contracts/dai
 
 有 `breadth` 且 N=0 时，`up`、`down`、`flat` 和三个 `*_ratio` 均为 `null`，`missing_change` 仍返回计数。没有股票行进入 `_tally`，或进入收盘统计的股票行全部为已确认停牌时，返回 `breadth=null`，没有 `missing_change` 键。
 
+北交所过滤条件不变。门闩生效时单列 `market.breadth.bj_gate/no_source`，文案为「BJ 门闩待 T-A172 §10 可信证据」。仅确认本人有效自选与未归档账户持仓均无北交所标的时，追加「（本人池无北交所标的，沪深口径照常统计）」并允许二级折叠。其余情况保持一级提示。此折叠不影响沪深或盘中观察的缺口。
+
 宽度缺口沿用 `{key:"market.breadth", reason:"no_source"}`。`_overview` 按以下顺序收集适用文案，再用中文分号 `；` 合成一条 gap 的 `message`。
 
-- BJ 门闩分支使用 `BJ 门闩待 T-A172 §10 可信证据`。其余分支在无 `breadth` 时使用 `没有具备完整比较字段的同批次股票。`。提前返回的全空态见 §8，不走本段的 `market.breadth` 合并。
+- 无 `breadth` 时使用 `没有具备完整比较字段的同批次股票。`。提前返回的全空态见 §8，不走本段的 `market.breadth` 合并。
 - 主口径的 `breadth.missing_change` 大于零时使用 `{n} 行缺涨跌幅比较值，未计入涨跌家数`。
 - 盘中观察的 `breadth.missing_change` 大于零时使用 `盘中观察有 {n} 行缺涨跌幅比较值，未计入涨跌家数`。
 
-`{n}` 取各自对象的 `missing_change`。`_dedupe_gaps` 在同一响应内按 `(key, reason)` 去重，同键同原因保留先出现的一条。
+`{n}` 取各自对象的 `missing_change`。宽度与门闩各按 `(key, reason)` 去重，保留先出现的一条。逐码指数例外见 §6.1。
 
 ### 5.2 涨跌停
 
@@ -228,6 +230,7 @@ BJ 门闩的收口依据是 PR #182 的 `docs/T-A172` 分支 `docs/contracts/dai
 
 - `market.indices.<code>`
 - `market.breadth`
+- `market.breadth.bj_gate`
 - `market.breadth.limit_counts`
 - `market.turnover_total`
 - `market.regime`
@@ -237,7 +240,13 @@ BJ 门闩的收口依据是 PR #182 的 `docs/T-A172` 分支 `docs/contracts/dai
 
 本节为 MK-01 目标契约，空态、部分态、跨日和重复 gap 的实现验收仍未完成。
 
-同一响应内的 gap 以 `(key, reason)` 去重，同键同原因只保留一条，`message` 使用稳定文案【未验证】。不同原因仍可并列。`trade_date` 是按北京时间交易日历确定的日期，`session` 按北京时间时段计算，所有相关时点字段（包括 `data_as_of`）使用带 `+08:00` 的 ISO 8601 表示，不能用服务器本地时区或当前时钟替代。
+同一响应内，逐码 `market.indices.<code>` 按 `(key, reason, message)` 去重，其他键按 `(key, reason)` 去重，均保留首次出现顺序。客户端须展示同码所有不同的故障，不能按代码只取首条。
+
+- 缺行、价格或行情时点时，只报「指数行情缺失。」。否则先检查 `change_pct`，缺少时报告「指数前收/涨跌幅未验证。」。
+- `amount` 为空时，按所选指数版本的 `raw_payload_id` 核对本人同证历史日线请求、端点和摘要键。请求须成功完成且不晚于版本观察时点，原包状态须为 `ok` 或 `projected`，实收时点等于版本观察时点且不晚于读取截点。对应交易日须恰有一行，字段 `a` 为有限正十进制数。
+- 证据缺失或不符时另报「指数成交额原包字段缺失或异常。」，可与前收缺口并列。仅原包有效且价格、时点、涨跌幅齐全时，才对空成交额报「指数成交额单位核实中。」。只折叠这条 `no_source` 提示。阶段 A 维持成交额空值。
+
+`trade_date` 是按北京时间交易日历确定的日期，`session` 按北京时间时段计算，所有相关时点字段（包括 `data_as_of`）使用带 `+08:00` 的 ISO 8601 表示，不能用服务器本地时区或当前时钟替代。
 
 `market.breadth` 的 `message` 按 §5.1 可含 `missing_change` 计数，并用 `；` 合并适用文案。
 
