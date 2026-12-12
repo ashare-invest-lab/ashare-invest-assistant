@@ -989,3 +989,5 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 11:45 MST｜S2-19BARS-B-RESULT-XCHECK-AI2｜DONE｜11:44 MST 独立验原 9 槽、9 次 HTTP 200、9 格逐格提交，零重试、零未决；余 10 格为 7 条本地参考和 3 条缺行，复权保持关闭｜done/8080-GAP1-1212/xcheck-s2-19bars-b-result-ai2.md
 - 2026-12-12 11:45 MST｜S2-19BARS-B-CLOSE｜DONE｜11:45 MST 整单直报并读回输入已清，实发 9/19，保护不自动到期，余 10 格转普通评审，未触碰旧账｜docs/tmux/backlog/S2-DAILY-STORED-1212.md
 - 2026-12-12 11:45 MST｜POSTCLOSE-1C-PREP-FIX1-AI0｜PASS｜收紧同批去重行数、可投影集合和重叠期校验，隔离自测 56/56，转 ai.3 复跑｜done/IDLE-FILL-1212/postclose-1c-ai0/README.md
+- 2026-12-12 11:47 MST｜POSTCLOSE-1C-FIX1-XREVIEW-AI3｜PASS｜11:46 MST 严格版 1c 原件重跑 56/56，独立探针 66/66，少报、多报、投影重叠均拒；未触实库，不代 12-14 验收｜done/IDLE-FILL-1212/postclose-1c-fix1-xreview-ai3.md
+- 2026-12-12 11:47 MST｜POSTCLOSE-PREP-AI1-FIX1｜DONE｜脚本默认启用严格信号验收，空结果与未求值分列，隔离自测 22/22，已转 ai.3 复核｜done/IDLE-FILL-1212/postclose-ai1/selfcheck-ai1.md
