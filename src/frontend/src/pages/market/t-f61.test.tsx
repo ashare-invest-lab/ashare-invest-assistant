@@ -371,7 +371,7 @@ describe.each(paths)('%s 共用市场展示', (path) => {
     if (nextIndices.length) {
       const strip = await screen.findByRole('list', { name: '主要指数' });
       const remainingName = await within(strip).findByText(indexGamma.name);
-      expect(remainingName.closest('[role="listitem"]')).toHaveAttribute('aria-pressed', 'true');
+      expect(remainingName.closest('button')).toHaveAttribute('aria-pressed', 'true');
       expect(container.querySelector('.chart-caption')).toHaveTextContent(indexGamma.name);
       await waitFor(() => expect(requested.slice(requestCountBeforeRefresh)).toEqual([indexGamma.security_code]));
     } else {
@@ -413,6 +413,27 @@ describe.each(paths)('%s 共用市场展示', (path) => {
     const card = await screen.findByRole('listitem');
     expect(within(card).getByTitle('2026-10-30 15:00')).toHaveTextContent('行情时点 15:00');
     expect(card).not.toHaveTextContent('无行情时点');
+  });
+
+  it('仅折叠同卡单位核实提示，另一卡原包异常直显，展开不切换指数', async () => {
+    trackIndexBars();
+    mount(path, {
+      ...base, indices: [indexAlpha, indexGamma].map((i) => ({ ...i, amount: null })), data_status: 'partial',
+      gaps: [
+        { key: `market.indices.${indexAlpha.security_code}`, reason: 'no_source', message: '指数成交额原包字段缺失或异常。' },
+        { key: `market.indices.${indexGamma.security_code}`, reason: 'no_source', message: '指数成交额单位核实中。' },
+      ],
+    });
+    const strip = await screen.findByRole('list', { name: '主要指数' });
+    const [alpha, gamma] = within(strip).getAllByRole('listitem');
+    expect(within(alpha).getByText(/行情来源缺口.*原包字段缺失或异常/)).toBeVisible();
+    expect(alpha.querySelector('details')).toBeNull();
+    expect(gamma).not.toHaveTextContent('行情来源缺口');
+    const explanation = within(gamma).getByText(/原包成交额已存/);
+    expect(explanation).not.toBeVisible();
+    await userEvent.click(within(gamma).getByText('单位核实中'));
+    expect(explanation).toBeVisible();
+    expect(within(alpha).getByRole('button')).toHaveAttribute('aria-pressed', 'true');
   });
 
   it('部分缺失时按卡独立显示时点和来源缺口', async () => {

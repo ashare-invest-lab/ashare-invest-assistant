@@ -408,12 +408,31 @@ describe('/market G1 F25 一级直显、BJ 二级折叠与 /today /market 双未
     gaps: [],
   };
 
+  it('本人池无北交所时仅折叠独立门闩，沪深缺涨跌幅仍直显', async () => {
+    const key = 'market.breadth.bj_gate';
+    const gate = 'BJ 门闩待 T-A172 §10 可信证据';
+    const absent = gate + '（本人池无北交所标的，沪深口径照常统计）';
+    expect(isPlannedMarketGap(mkGap(key, 'no_source', gate))).toBe(false);
+    expect(isPlannedMarketGap(mkGap(key, 'upstream_error', absent))).toBe(false);
+    expect(isPlannedMarketGap(mkGap('market.breadth', 'no_source', absent))).toBe(false);
+    const gaps = [mkGap(key, 'no_source', absent), mkGap('market.breadth', 'no_source', '沪深缺涨跌幅比较值')];
+    server.use(http.get('/api/v1/market/overview', () => HttpResponse.json({ ...baseMarket, gaps })));
+    mountPage('/market');
+    const note = await screen.findByTestId('market-gap-note');
+    expect(within(note).getByText(/沪深缺涨跌幅比较值/)).toBeVisible();
+    const details = within(note).getByTestId('market-gap-tier-planned');
+    expect(within(details).getByText(/本人池无北交所标的/)).not.toBeVisible();
+  });
+
   it('isPlannedMarketGap 移出 F25 market.regime 并保留 BJ 本人池无北交所标的折叠', () => {
     expect(isPlannedMarketGap(mkGap('market.regime', 'no_source', 'F25/G-02 参数未批准，未生成市场环境结论'))).toBe(false);
     expect(isPlannedMarketGap(mkGap('market.regime', 'no_source', '大盘环境（参数未验证｜仅供展示）：指数预热不足'))).toBe(false);
     expect(isPlannedMarketGap(mkGap('market.breadth.bj_gate', 'no_source', 'BJ 门闩待 T-A172 §10 可信证据（本人池无北交所标的）'))).toBe(true);
     expect(isPlannedMarketGap(mkGap('market.breadth.bj_gate', 'no_source', 'BJ 门闩待 T-A172 §10 可信证据'))).toBe(false);
     expect(isPlannedMarketGap(mkGap('market.breadth.bj_gate', 'upstream_error', '本人池无北交所标的'))).toBe(false);
+    expect(isPlannedMarketGap(mkGap('market.regime', 'no_source', '未生成市场环境结论（虚构夹具）'))).toBe(false);
+    expect(isPlannedMarketGap(mkGap('market.regime', 'upstream_error', 'F25/G-02 参数未批准，上游异常'))).toBe(false);
+    expect(isPlannedMarketGap(mkGap('market.breadth', 'no_source', 'F25/G-02 参数未批准'))).toBe(false);
   });
 
   it('折叠 BJ 门闩与可见指数卡重述至默认闭合二级区，保留单一 role=note 且展开可读', async () => {

@@ -109,6 +109,17 @@ describe('T-F51 交易终端', () => {
     expect(await screen.findByTestId('quote-head')).toHaveTextContent(rows[0].name);
   });
 
+  it('余额时点与可用资金、覆盖时点独立展示', async () => {
+    server.use(http.get('/api/v1/terminal', () => HttpResponse.json({ ...body, rows: [],
+      account: { ...TERMINAL_ACCOUNT, cash: '0', cash_available: null, cash_as_of: '2041-05-09T15:00:00+08:00' } })));
+    renderTerminal();
+    const strip = await screen.findByTestId('account-strip');
+    expect(strip).toHaveTextContent('本账户现金余额0');
+    expect(strip).toHaveTextContent('最新已证余额 2041-05-09 15:00');
+    expect(strip).toHaveTextContent('可用资金—');
+    expect(strip).not.toHaveTextContent('已核至');
+  });
+
   it.each([1, 0, null])('总资产采用账户级盘后估值家数 %s', async (count) => {
     server.use(http.get('/api/v1/terminal', () => HttpResponse.json({ ...body, rows: [],
       account: { ...TERMINAL_ACCOUNT, total_assets: '2100', post_close_snapshot_holdings: count } })));
@@ -116,7 +127,7 @@ describe('T-F51 交易终端', () => {
     const strip = await screen.findByTestId('account-strip');
     const asset = within(strip).getByText('总资产').parentElement;
     expect(asset).toHaveTextContent('2,100');
-    if (count === null) expect(asset).not.toHaveTextContent('盘后快照');
+    if (!count) expect(asset).not.toHaveTextContent('盘后快照');
     else expect(asset).toHaveTextContent(`${count} 只持仓按盘后快照估值`);
   });
 

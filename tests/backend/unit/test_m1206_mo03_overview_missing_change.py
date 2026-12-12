@@ -146,6 +146,8 @@ def test_full_market_turnover_and_observation_count_missing_changes(
         quote("999995.BJ", None, "500"),
     ]
     conn = Mock(spec=Connection)
+    conn.scalar.return_value = None
+    conn.scalars.return_value.all.return_value = []
     conn.execute.return_value.all.return_value = []
     monkeypatch.setattr(daily_snapshot, "active_licence_id", lambda *_: UUID(int=2))
     monkeypatch.setattr(market, "_stock_rows", lambda *_: rows)
@@ -167,7 +169,9 @@ def test_full_market_turnover_and_observation_count_missing_changes(
         assert (breadth.up_ratio, breadth.down_ratio, breadth.flat_ratio) == ("0.3333",) * 3
     gap, = (gap for gap in result.gaps if gap.key == "market.breadth")
     assert gap.reason is GapReason.NO_SOURCE
-    assert "BJ 门闩待 T-A172 §10 可信证据" in gap.message
+    gate, = (g for g in result.gaps if g.key == "market.breadth.bj_gate")
+    assert gate.message == "BJ 门闩待 T-A172 §10 可信证据（本人池无北交所标的，沪深口径照常统计）"
+    assert "BJ" not in gap.message
     assert "1 行缺涨跌幅比较值，未计入涨跌家数" in gap.message
     assert "2 行缺涨跌幅比较值，未计入涨跌家数" in gap.message
 

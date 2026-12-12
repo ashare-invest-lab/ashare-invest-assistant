@@ -191,6 +191,17 @@ function AccountPanel({ r }: { r: DailyReport }) {
             <div><label>总仓位</label><b className="mono">{a.position_pct === null ? '—（缺少资产分母）' : `${fmtNum(a.position_pct, 1)}%`}</b></div>
             <div><label>当日盈亏</label><b className={`mono ${pctClass(a.pnl_day)}`}>{a.pnl_day === null ? '—（缺少计算基准）' : signed(a.pnl_day)}</b></div>
           </div>
+          {a.cash_as_of && <div className="muted small">本账户最新已证余额 {fmtTime(a.cash_as_of)}
+            {a.cash_verified_through && <> · 已核至 {fmtTime(a.cash_verified_through)}</>}
+            {' · '}券商可用资金 {fmtNum(a.cash_available ?? null)}
+          </div>}
+          {r.combined_account && <details className="muted small">
+            <summary>归档时全部活跃账户合计</summary>
+            总资产 {fmtNum(r.combined_account.total_assets)} · 现金余额 {fmtNum(r.combined_account.cash)}
+            {r.combined_account.cash_as_of && <>（最早已证时点 {fmtTime(r.combined_account.cash_as_of)}）</>}
+            {' · '}总仓位 {r.combined_account.position_pct == null ? '—' : fmtNum(r.combined_account.position_pct, 1) + '%'}
+            {' · '}当日盈亏 {signed(r.combined_account.pnl_day)}
+          </details>}
           <ArchivedValuation report={r} />
         </>
       ) : (

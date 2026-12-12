@@ -31,6 +31,8 @@ class Cash:
     available: Decimal | None = None
     missing: str | None = None
     basis: CashBasis | None = None
+    as_of: dt.datetime | None = None
+    absent: bool = False
 
 
 BEIJING = dt.timezone(dt.timedelta(hours=8))
@@ -85,14 +87,80 @@ def unverified_same_time_cash(
     )
 
 
+def _verified_trade(conn: Connection, trade: Row[Any], now: dt.datetime) -> bool:
+    r, b = import_rows.c, import_batches.c
+    rows = conn.execute(
+        select(r.normalized, r.batch_id, r.row_no, r.kind, r.status, b.committed_at,
+               b.user_id, b.account_id, b.kind.label("batch_kind"), b.status.label("state"),
+               b.reverted_at, b.created_at)
+        .join_from(import_rows, import_batches, r.batch_id == b.id)
+        .where(r.committed_trade_id == trade.id)
+    ).all()
+    if len(rows) != 1 or trade.source != "import" or trade.traded_at.microsecond:
+        return False
+    row = rows[0]
+    raw = row.normalized
+    if not (
+        isinstance(raw, dict) and row.batch_id == trade.import_batch_id
+        and row.row_no == trade.import_row_no and row.kind == "trade"
+        and row.status in {"ok", "warning"} and row.batch_kind == "trades"
+        and row.state == "committed" and row.reverted_at is None
+        and row.user_id == trade.user_id and row.account_id == trade.account_id
+        and row.committed_at and trade.traded_at <= row.committed_at <= now
+        and row.created_at <= row.committed_at and trade.created_at <= now
+        and raw.get("security_code") == trade.security_code and raw.get("side") == trade.side
+        and raw.get("trade_date") == str(trade.trade_date)
+        and trade.traded_at.astimezone(BEIJING).date() == trade.trade_date
+        and raw.get("trade_time") == trade.traded_at.astimezone(BEIJING).strftime("%H:%M:%S")
+    ):
+        return False
+    fields = {
+        "qty": trade.quantity, "price": trade.price, "amount": trade.amount,
+        "_balance": trade.cash_balance_after, "net_amount": trade.net_amount,
+        "_commission": trade.commission, "_stamp_tax": trade.stamp_tax,
+        "_transfer_fee": trade.transfer_fee, "_other_fee": trade.other_fee,
+    }
+    try:
+        for key, expected in fields.items():
+            value = raw.get(key)
+            if value is None:
+                if expected is not None:
+                    return False
+            elif not isinstance(value, str) or not Decimal(value).is_finite() or (
+                Decimal(value) != expected
+            ):
+                return False
+        if trade.amount is None or not trade.amount.is_finite():
+            return False
+        signed = abs(trade.amount) * (-1 if trade.side == "buy" else 1)
+        fees = sum((fields[k] or Decimal(0)) for k in (
+            "_commission", "_stamp_tax", "_transfer_fee", "_other_fee",
+        ))
+        if raw.get("fee_total") is not None and Decimal(raw["fee_total"]) != fees:
+            return False
+        return trade.net_amount is None or bool(trade.net_amount == signed - fees)
+    except (TypeError, ValueError, ArithmeticError):
+        return False
+
+
 def read_cash(
     conn: Connection, account: uuid.UUID, snap: Row[Any] | None, now: dt.datetime
 ) -> Cash:
+    # A quantity-only statement must still be reconciled by positions_match.
+    s, b = broker_position_snapshots.c, import_batches.c
+    if snap is not None and snap.cash_balance is None:
+        snap = conn.execute(
+            live_snapshots(account).add_columns(
+                b.file_findings.contains([{"code": "IMPORT_SNAPSHOT_AS_OF_ASSUMED"}])
+                .label("assumed_time")
+            ).where(s.cash_balance.is_not(None), s.as_of <= now)
+            .order_by(s.as_of.desc(), s.version_no.desc()).limit(1)
+        ).first()
     s_at = snap.as_of if snap is not None else None
     s_day = s_at.astimezone(BEIJING).date() if s_at else None
     t = trades.c
     recent = conn.execute(
-        select(t.trade_date, t.traded_at, t.cash_balance_after)
+        select(trades)
         .where(t.account_id == account, t.voided_at.is_(None))
         .order_by(t.trade_date.desc(), t.traded_at.desc().nulls_first())
         .limit(2)
@@ -103,7 +171,9 @@ def read_cash(
         or (last.traded_at and last.traded_at > now)
     ):
         return Cash(missing="持仓账本含查询时点之后的成交，无法核实当前资产。")
-    if snap is not None and (s_at is None or snap.assumed_time):
+    if snap is not None and (s_at is None or (
+        snap.assumed_time and not (last and last.traded_at and last.traded_at > s_at)
+    )):
         return Cash(missing="资金快照缺少有效时点，无法与成交核对。")
     if last and s_day == last.trade_date and (last.traded_at is None or last.traded_at == s_at):
         return Cash(missing="快照与成交的先后无法区分，请补充成交后资金快照。")
@@ -116,22 +186,37 @@ def read_cash(
             or (s_day == last.trade_date and last.traded_at and s_at > last.traded_at)
         )
     ):
+        if not conn.scalar(select(live_snapshots(account).where(
+            s.id == snap.id, s.created_at <= now, s.as_of <= s.created_at,
+            or_(s.currency.is_(None), s.currency == "CNY"),
+            b.account_id == account, b.kind == "positions", b.reverted_at.is_(None),
+            b.user_id == select(accounts.c.user_id)
+            .where(accounts.c.id == account).scalar_subquery(),
+            b.created_at <= now, b.committed_at <= now, b.committed_at >= s.as_of,
+            or_(b.snapshot_as_of == s.as_of,
+                and_(b.snapshot_as_of.is_(None), s.as_of < b.created_at)),
+        ).exists())):
+            return Cash(missing="余额快照的归属或可见时点无法核实。")
+        if conn.scalar(select(live_snapshots(account).where(
+            s.as_of == s_at, s.id != snap.id, s.cash_balance.is_not(None),
+            or_(s.cash_balance != snap.cash_balance,
+                s.cash_available.is_distinct_from(snap.cash_available)),
+        ).exists())):
+            return Cash(missing="同一时点的券商余额相互矛盾。")
         stamp = s_at
         balance = snap.cash_balance
         available = snap.cash_available
-        basis: CashBasis | None = (
-            "broker_available" if available is not None else "snapshot_balance"
-        )
     elif last:
         stamp, balance = last.traded_at, last.cash_balance_after
         if stamp is None or (len(recent) == 2 and recent[1].traded_at == stamp):
             return Cash(missing="最新成交缺少可区分的成交时点，无法核实末余额。")
         if balance is None:
             return Cash(missing="最新成交未提供末余额，较早的现金不能代表成交后资金。")
+        if not _verified_trade(conn, last, now):
+            return Cash(missing="末笔交割单缺少唯一匹配的券商原收据。")
         available = None
-        basis = "trade_balance"
     else:
-        return Cash(missing="缺少可核实的资金快照或成交末余额。")
+        return Cash(missing="缺少可核实的资金快照或成交末余额。", absent=True)
     day = stamp.astimezone(BEIJING).date()
     # Account events currently carry an effective date only. On the same day their
     # order is unproven unless the import also records the business time.
@@ -170,23 +255,8 @@ def read_cash(
         )
     ):
         return Cash(missing="存在无法确认已计入资金凭据的账户事件，需补充余额。")
-    if available is None and balance is not None:
-        s = broker_position_snapshots.c
-        separate = snap is not None and conn.scalar(
-            select(
-                live_snapshots(account)
-                .where(s.cash_available.is_not(None), func.coalesce(s.as_of, s.created_at) <= stamp)
-                .exists()
-            )
-        )
-        if not separate:
-            available = balance
-    return Cash(
-        balance,
-        available,
-        "资金快照未提供现金余额。" if balance is None else None,
-        basis if available is not None else None,
-    )
+    return Cash(balance, available, None, "broker_available" if available is not None else None,
+                stamp)
 
 
 def positions_match(

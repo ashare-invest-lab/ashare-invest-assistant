@@ -1228,6 +1228,7 @@ def _seed_licence(conn: Any, user_id: uuid.UUID, *, status: str = "active") -> u
         id=lid, user_id=user_id, provider="mairui", ciphertext=b"\x00",
         seal_key_version=1, licence_hmac=uuid.uuid4().bytes, tier="free",
         has_quant_pro=False, status=status,
+        created_at=_at(OPEN_06, 9), status_changed_at=_at(OPEN_06, 9),
     ))
     return lid
 
