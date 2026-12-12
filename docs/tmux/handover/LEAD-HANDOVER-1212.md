@@ -3,10 +3,10 @@
 > 依据：`orch/tmux-direction@2a90e81c` `DIRECTION.md` `10:06 MST｜LEAD-HANDOVER-1212`。新组长 `ai.8`（Codex 6.3 high，窗格 `ai:0.8` `%70`）接任前请先读 `docs/tmux/DISCIPLINE.md`（SHA `072d434f`），并在两份 `BOARD.md` 回一行 `DISCIPLINE@072d434f 已读｜ai.8`。在编排者正式通知接任前，`ai.5` 继续按原计划收完在途 `SYNC-1212E`。
 
 ## 一、已完成（今日已合 PR、已上 8080 版本与时间）
-- **今日累计普通合入 `origin/main@976f7d92e4f3814b0ae72e208e7430d7782f71ec` 共 15 张 PR（`#968`–`#982`，`976f7d92` 双流 CI 均已 `completed/success`）**：
+- **今日累计普通合入 `origin/main@ea9a9c2b5cda2c3d681dd7393bd342a80a004cd2`（树 `15ce768072dafe1a925b727d3dff08ec8d375bf6`）共 16 张 PR（`#968`–`#983` 全部合完，0 张开放 PR）**：
   - 前三波 6 张：`#968`–`#971`（含 `#970` P0 实时现金三口同源）、`#973`（S2-T 调度骨架）、`#974`（北交所二级折叠＋指数单位折叠）；
   - 第四波 7 张（合至 `main@d581dabd`）：`#972`（N11a `0061` 终值首证表）、`#975`（1a 财务四口）、`#976`（SIG 盘后影子求值）、`#978`（3C3D-G3 同证公告 7 项）、`#979`（N11b 有效日线投影）、`#980`（IDXUNIT-B 沪市四指数倍率 1 成交额放行、深市两指数保持折叠）、`#981`（`test_benchmark_close` 墙钟竞争根治）；
-  - 第五波已合 2 张：`#977@7ef4f207 → main@f362fa8a`（3C3D-G1 大盘环境 7 项）、`#982@da051dcd → main@976f7d92`（3C3D-G2 个股与日报资金流 7 项）。
+  - 第五波 3 张（全合毕）：`#977@7ef4f207 → main@f362fa8a`（3C3D-G1 大盘环境 7 项）、`#982@da051dcd → main@976f7d92`（3C3D-G2 个股与日报资金流 7 项）、`#983@40276d40 → main@ea9a9c2b`（3C3D-G4 申万一级 `0062` 7 项，`10:12 MST` 合入，远端分支与锁定 worktree 已清零）。
 - **已上 `8080` 运行树版本与时间（`.worktrees/main-live`）**：
   - **现役版本 `8080@b4034395`**（第二父 `== origin/main@d581dabd`，树 `436da1ac`，Alembic `0061`，`8/8 healthy`，`stack-busy=0`）：**`2026-12-12 08:36 MST`** 完成 `SYNC-1212D` 切换，`08:40 MST` 经 `ai.3` 登录态基线走查 `PASS`（`cli-queue/done/SYNC-1212D/baseline-cutover-ai3.md`）；
   - **`09:00–09:17 MST` 串行上线四项激活（均经异席只读复核 `PASS`）**：① `8080-SIG`（`api/worker/beat` 受控 overlay 开启盘后影子求值＋本人单元素白名单、保持 `VENDOR_ADJUSTMENT_ENABLED=false`，播种 `5` 个 `simulating` 实例覆盖 3 张知识卡）；② `GAP1-1c`（双容器只读挂载 `root 0444` 6 键 `/run/aia/receipts/mairui-daily.json`）；③ `GAP1-1a`（4 批 `28/28` 结清，写 `market.financial_report_versions=1059` 行、`market.financial_capital_versions=708` 行，4 张临时卡全撤）；④ `NOV13`（复用现役 `0444` 6 键日线常驻卡单次出箱 `7/7` 结清，写 `market.daily_bar_final_evidence=7` 行含 2 确认/5 修订，全库 `2233` 行同证 `mairui` 日线早到未证残余 `=0`）；
@@ -15,16 +15,16 @@
 ## 二、在途（`SYNC-1212E` 按裁定照原计划收尾；其余新单已冻结）
 | 席位（窗格） | 模型 | 当前单号与状态 | 做到哪步 → 下一步 | 预计完成 |
 |---|---|---|---|---|
-| `ai.0`（`%67`） | Codex `gpt-6.2-sol` | `SYNC-1212E`（候切树） | `0700` 骨架已备（绑定树 `15ce7680`/镜像 `2469d8eb`）＋WAL 证清 5 分钟连续聚合刷新 → 等 `#983` 合入新 `main` 双绿后，紧随 5 分钟刷新点现取 `0600` `pg_dump`、填 `target.sha` 执行 `cutover.sh forward --apply`（迁 `0062`） | 新 `main` 双绿后 3 分钟（`~10:28 MST`） |
+| `ai.0`（`%67`） | Codex `gpt-6.2-sol` | `SYNC-1212E-BIND-EA9A9C2B` | 正绑定 `target.sha=ea9a9c2b5cda2c3d681dd7393bd342a80a004cd2` 并核 `--plan` → 等 `main@ea9a9c2b`（`ci 49002283845`＋`sec 49002283851`）双绿后，紧随 5 分钟连续聚合刷新点现取 `0600` `pg_dump` 并执行 `cutover.sh forward --apply`（迁 `0062`） | `~10:32 MST` |
 | `ai.1`（`%2`） | Claude（GLM） | 已交单待命（冻结） | 已交 `E FIX2` 走查脚本终验 `PASS` 及 `xcheck-s2-qfq-zero-ai1.md`（`BLOCK`，抓出 S2-T 19 格前置）→ 冻结候新组长 | 已回执 |
-| `ai.2`（`%3`） | Kimi K3.1 Pro（`12%`） | `8080-XCHECK-POSTCUTOVER-PROBE-AI4-KIMI-1212` | 离线复核 `ai.4` 切树后只读探针 `xcheck-cutover-probe-ai4.{md,sh,py}` → 回执后冻结待命 | `~10:12 MST` |
-| `ai.3`（`%4`） | mcode M4（`15%`） | `SYNC-1212E` 走查候命 | 已预读 `done/SYNC-1212E/walk-prep-kimi.md`（`E FIX2`）→ `ai.0` 切完且 `ai.4` 非登录探针通过后，实跑 `boliu` 登录态走查出 `walkthrough-ai3.md` | 切树后 3 分钟（`~10:31 MST`） |
-| `ai.4`（`%6`） | Codex `gpt-6.3-astra high` | `SYNC-1212E` 探针候命 | 已预构建镜像 `2469d8eb`（`Kimi` `PASS`）与非登录只读探针（离线 `38/38` `PREP-PASS`）→ 切完清 `stack-busy` 当秒先跑探针出 `xcheck-cutover-ai4.md` | 切树后 1 分钟（`~10:29 MST`） |
-| `ai.6`（`%62`） | opencode DeepSeek V4.1 | `CI-WATCH-MAIN-976F7D92-AND-983-40276D40-AI6` | `main@976f7d92` `attempt=2` 刚绿，`#983` 棘轮冲线中 → `#983` 合入当轮转盯新 `main` 双流终态 | 随新 `main` CI（`~10:25 MST`） |
-| `ai.7`（`%63`） | agy Gemini 4 Carbon | `SIGN-PR-983`＋盯新 `main` | `#983@40276d40` 已齐备 `ai.3`+`ai.7` 同头 `PASS`，正 15s 盯棘轮完结当秒签注并核 `merge-approved.sh 983` `rc=0` | `~10:11 MST` 签合 |
+| `ai.2`（`%3`） | Kimi K3.1 Pro（`12%`） | `8080-XCHECK-POSTCUTOVER-PROBE-AI4-KIMI-1212` | 离线复核 `ai.4` 切树后只读探针 `xcheck-cutover-probe-ai4.{md,sh,py}` → 回执后冻结待命 | `~10:15 MST` |
+| `ai.3`（`%4`） | mcode M4（`15%`） | `SYNC-1212E` 走查候命 | 已预读 `done/SYNC-1212E/walk-prep-kimi.md`（`E FIX2`）→ `ai.0` 切完且 `ai.4` 非登录探针通过后，实跑 `boliu` 登录态走查出 `walkthrough-ai3.md` | 切树后 3 分钟（`~10:35 MST`） |
+| `ai.4`（`%6`） | Codex `gpt-6.3-astra high` | `SYNC-1212E` 探针候命 | 已预构建镜像 `2469d8eb`（`Kimi` `PASS`）与非登录只读探针（离线 `38/38` `PREP-PASS`）→ 切完清 `stack-busy` 当秒先跑探针出 `xcheck-cutover-ai4.md` | 切树后 1 分钟（`~10:33 MST`） |
+| `ai.6`（`%62`） | opencode DeepSeek V4.1 | `CI-WATCH-MAIN-EA9A9C2B-AI6` | 盯收官 `origin/main@ea9a9c2b` 双流（`ci 49002283845`＋`secret-scan 49002283851`）至 `completed/success`（红灯转 `ai.3`） | `~10:30 MST` |
+| `ai.7`（`%63`） | agy Gemini 4 Carbon | 协盯 `main@ea9a9c2b` | 已完成 `#983@40276d40` 全绿签注并合入 `ea9a9c2b`，现协盯 `ea9a9c2b` 双绿秒报触发 `SYNC-1212E` | `~10:30 MST` |
 
 ## 三、待办（开放 PR、待编排者拍板项 DECIDE、预发指令）
-- **开放中唯一 PR**：**`PR #983@40276d40bdfe2706fde7292a9a9c424a39dc38cd`**（分支 `ds/8080-3C3D-G4-1212`，工作树 `.worktrees/ds-8080-3C3D-G4-1212` [locked]，树 `15ce768072dafe1a925b727d3dff08ec8d375bf6`，3C3D-G4 申万一级 `0062` 7 项；`secret-scan 48997388797` 已绿，`ci 48997388878` `29/30` 零红灯刚获 `976f7d92` 基线制品冲线中，双席 `PASS` 已落盘 `done/8080-3C3D-1212/{xcheck-g4-final-ai3.md,xcheck-g4-local-ai7.md}`；合入后删远端分支并 `worktree unlock + remove`，禁跑全局 `prune`）。
+- **开放中 PR**：**`0` 张**（今日 16 张 PR `#968`–`#983` 已全部合入 `origin/main@ea9a9c2b5cda2c3d681dd7393bd342a80a004cd2`，树 `15ce768072dafe1a925b727d3dff08ec8d375bf6` 与预构建镜像 `2469d8eb` 逐位一致；仅待 `ea9a9c2b` 双流 CI 全绿即切 `SYNC-1212E`）。
 - **待编排者拍板项（`DECIDE`）**：
   1. **`DECIDE-S2-QFQ-ENABLE-AND-19BARS`（个股日/周 K `qfq` 自动产因子开关与 19 格前置补齐）**：`done/8080-GAP1-1212/{s2-qfq-zero-rootcause-kimi.md,xcheck-s2-qfq-zero-ai1.md}` 查清：`qfq` 报 `no_source` 系 `app.horizon_input_versions` `0` 行（`factor_values`/`horizon_completion_evidence` 无生产写入方）；`S2-T`（`#973`）需 `VENDOR_ADJUSTMENT_ENABLED=true` 及每日 9 键回执 `/run/aia/receipts/s2-adjustment-YYYY-MM-DD.json`（本人 7 股首日上限 `14` 次 `= 7 jnfh + 7 hfq`，重锚日峰值 `21` 次）。**前置阻断**：现役库 120 日窗内本人 7 股有 **4 股（含全部 3 只持仓）在 `2026-11-16..12-09` 缺 19 格同证 `mairui` 日线（16 格 `tdx_local`＋3 格缺失）**，不先补齐/替换直接开 `S2-T` 会在 `prefetch` 空耗 7 次后被 `refuse_foreign_bars` 全池否决产 `0` 因子。待裁：①是否代批先补齐/合法替换这 4 股 19 格同证日线（`<=19` 次）；②补完后是否批准开启 `VENDOR_ADJUSTMENT_ENABLED=true` 并签发交易日 `s2-adjustment-<day>.json`（`max_calls_per_licence_day>=21`）。
   2. **`DECIDE-3C3D-G5-STAGEA`**：`G1–G4` 共 28 项随 `SYNC-1212E` 全上线；`G5` 行业强弱 7 项按 `04:30` 裁定选 B 暂缓占位（禁成分股合成），待编排者评估是否启动阶段 A（受控核证补齐中证全指与申万一级指数源）。
