@@ -10,10 +10,11 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import Connection, select
 
 from app.db.tables.daily_bars import outbox
-from app.db.tables.market import daily_bars, trading_calendar
+from app.db.tables.market import trading_calendar
 from app.db.tables.realtime import pipeline_runs
 from app.marketdata.daily_finality import BACKFILL_LATEST_START as BACKFILL_LATEST_START
 from app.marketdata.daily_finality import FINAL_AFTER as FINAL_AFTER
+from app.marketdata.daily_finality import effective_daily_bars
 from app.master.vendor import licence_available
 
 BEIJING = ZoneInfo("Asia/Shanghai")
@@ -95,6 +96,7 @@ def ready_for_window(
         return False
     if now.tzinfo is None:
         raise ValueError("now must include timezone")
+    daily_bars = effective_daily_bars(conn, now)
     rows = conn.execute(
         select(daily_bars).where(
             daily_bars.c.code == code,
@@ -114,7 +116,7 @@ def ready_for_window(
             or (
                 row.is_suspended is False
                 and all(
-                    getattr(row, field) is not None
+                    row._mapping[field] is not None
                     for field in ("open", "high", "low", "close", "volume", "amount")
                 )
             )

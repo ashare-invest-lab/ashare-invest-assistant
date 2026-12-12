@@ -7,7 +7,12 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from app.cli import daily_bars_bj as cli
-from app.db.tables.market import daily_bars, securities, trading_calendar
+from app.db.tables.market import (
+    daily_bar_final_evidence,
+    daily_bars,
+    securities,
+    trading_calendar,
+)
 from app.db.tables.realtime import pipeline_runs
 from app.ingest import bj_market_close as close
 from app.ingest import daily_bars as fetcher
@@ -305,7 +310,7 @@ def test_501_listed_prices_get_two_capped_groups(close_day, monkeypatch, install
 
 
 @pytest.mark.parametrize("state", ["preliminary", "suspended", "suspended_first"])
-def test_existing_projection_and_next_stock(close_day, state):
+def test_existing_projection_and_next_stock(close_day, state, monkeypatch):
     w = close_day
     code = CODES_BJ[0] if state == "suspended_first" else CODES_BJ[1]
     suspended = state != "preliminary"
@@ -334,8 +339,18 @@ def test_existing_projection_and_next_stock(close_day, state):
     else:
         assert row.status == "partial" and len(set(w.bj_wires)) == len(w.bj_wires) == 3
         assert row.stats["protected_reasons"][code] == "bj_listed_final_projection_missing"
-        body = OwnedDailyBarsReader(w.engine).read(OWNER,code,BarsQuery("d","none",w.day,w.day,None,1))
-        assert not body["items"][0]["is_final"]
+        # The task still records the immutable preliminary projection. Reads
+        # may use the separate same-licence evidence only from its receipt.
+        e = daily_bar_final_evidence.c
+        with w.engine.connect() as conn:
+            stamp = conn.execute(select(e.fetched_at).where(
+                e.code == code, e.trade_date == w.day, e.source_licence_id == w.grant.licence_id,
+            )).scalar_one()
+        reader = OwnedDailyBarsReader(w.engine)
+        query = BarsQuery("d", "none", w.day, w.day, None, 1)
+        for cutoff, expected in ((stamp - dt.timedelta(microseconds=1), False), (stamp, True)):
+            monkeypatch.setattr("app.marketdata.owned_daily_read._now", lambda at=cutoff: at)
+            assert reader.read(OWNER, code, query)["items"][0]["is_final"] is expected
 
 
 def test_window_expires_during_downtime_without_new_grant(close_day):

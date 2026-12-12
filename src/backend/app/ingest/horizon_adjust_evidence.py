@@ -12,7 +12,7 @@ from sqlalchemy import cast as sql_cast
 from sqlalchemy.exc import DBAPIError
 
 from app.bj_offline_volume import _trade_date
-from app.db.tables.market import daily_bars, raw_payloads, securities, trading_calendar
+from app.db.tables.market import raw_payloads, securities, trading_calendar
 from app.db.tables.realtime import pipeline_runs
 from app.features.horizon_adjust_identity import horizon_hash_v1
 from app.features.horizon_adjust_publication import BEIJING
@@ -35,14 +35,13 @@ from app.ingest.adjusted_jnfh_package import (
 from app.ingest.daily_bars import parse_history
 from app.ingest.daily_lists import DailyHaltError
 from app.marketdata.daily_bars import DailyBar
-from app.marketdata.daily_finality import FINAL_AFTER
+from app.marketdata.daily_finality import FINAL_AFTER, effective_daily_bars
 
 DB_ENDPOINT = "/hsstock/history/{code}/d/b/"
 DB_RECEIPT_STEP = "daily_adjustment.db_receipt"
 IDENTITY_FIELDS = ("code", "dm", "symbol", "secu_code", "security")
 HFQ_FIELDS = ("open", "high", "low", "close", "pre_close", "volume", "amount", "is_suspended")
 r = raw_payloads.c
-b = daily_bars.c
 runs = pipeline_runs.c
 
 
@@ -232,8 +231,19 @@ def _locked_pairs(
     days: tuple[date, ...],
     seen: datetime,
 ) -> dict[tuple[date, str], RowMapping]:
+    from app.db.tables.market import daily_bars
+
+    base = daily_bars.c
+    visible = effective_daily_bars(
+        conn, seen, lock_raw=(
+            (base.code == code) & base.trade_date.in_(days)
+            & base.adj_type.in_(("none", "hfq")) & (base.source == "mairui")
+            & (base.source_licence_id == licence) & (base.fetched_at <= seen)
+        ),
+    )
+    b = visible.c
     stmt = (
-        select(daily_bars)
+        select(visible)
         .where(
             b.code == code,
             b.trade_date.in_(days),
@@ -245,7 +255,6 @@ def _locked_pairs(
             b.fetched_at <= seen,
         )
         .order_by(b.trade_date, b.adj_type)
-        .with_for_update(read=True, nowait=True)
     )
     try:
         rows = conn.execute(stmt).mappings().all()

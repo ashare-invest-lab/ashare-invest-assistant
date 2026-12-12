@@ -26,8 +26,8 @@ from app.aggregates.market_limits import (
 )
 from app.cli.market_rule_seed import SOURCE
 from app.db.tables.licences import user_data_licence_status
-from app.db.tables.market import daily_bars, minute_bars, quotes_snapshot, securities
-from app.marketdata.daily_finality import final_daily_bar_clause
+from app.db.tables.market import minute_bars, quotes_snapshot, securities
+from app.marketdata.daily_finality import effective_daily_bars, final_daily_bar_clause
 from app.marketdata.opening_auction_read import PRICES, SESSIONS
 from app.reports.index_regime import verified_report_sessions
 from app.reports.prior_roster import initial_ordinary
@@ -184,10 +184,13 @@ def read(
         return {str(s["code"]): dict.fromkeys((COUNT, UP, DOWN), missing) for s in stocks}
 
     codes = [str(s["code"]) for s in stocks]
-    b = daily_bars.c
+    visible = effective_daily_bars(
+        conn, cutoff, recovery=(day, same_day_cutoff) if same_day_cutoff else None,
+    )
+    b = visible.c
     bars: dict[dt.date, dict[str, dict[str, Any]]] = defaultdict(dict)
     for row in conn.execute(
-        select(daily_bars).where(
+        select(visible).where(
             b.code.in_(codes),
             b.trade_date.in_(dates),
             b.adj_type == "none",

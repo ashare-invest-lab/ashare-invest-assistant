@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import Connection, select
 
 from app.aggregates.service import select_account
-from app.api.v1.portfolio import _account, _has_ledger, _ledger_as_of, latest_daily_close
+from app.api.v1.portfolio import _account, _has_ledger, _ledger_as_of
 from app.common.errors import AppError, ErrorCode
 from app.config import Settings
 from app.config_files import RiskControlsConfig
@@ -176,9 +176,16 @@ def _inputs(
     if aid is not None and not future and currency == "CNY":
         known = snap is not None or _has_ledger(conn, aid)
         account = _account(conn, aid, today)
-        # Reject unclosed future daily prices rather than using them as current.
-        closed_day = today if at.astimezone(SHANGHAI).hour >= 15 else today - dt.timedelta(days=1)
-        prices = latest_daily_close(conn, set(account.positions) | {code}, closed_day)
+        from app.marketdata.daily_snapshot import active_licence_id
+        from app.marketdata.quotes_read import _daily_closes
+
+        licence = active_licence_id(conn, owner, at)
+        symbols = tuple(sorted(set(account.positions) | {code}))
+        closes = _daily_closes(conn, symbols, licence, at) if licence else {}
+        prices = {
+            symbol: (bar.close, dt.datetime.combine(bar.trade_date, dt.time(15), SHANGHAI))
+            for symbol, bar in closes.items() if bar.close > 0
+        }
         values: dict[str, Decimal] = {}
         marks: list[dt.datetime] = []
         for symbol, position in account.positions.items():
@@ -187,7 +194,7 @@ def _inputs(
                 missing.append("position_price:" + symbol)
             else:
                 values[symbol] = price * position.qty
-                marks.append(stamp)
+                marks.append(closes[symbol].fetched_at if symbol in prices else stamp)
         stamp = ledger_at or (snap.as_of or snap.created_at if snap is not None else None)
         if stamp is not None and known:
             endpoint = "app.accounts/" + str(aid) + "/cached-valuation"
@@ -225,6 +232,10 @@ def _inputs(
             obs["price"] = observation(
                 "price", price, stamp, "market.daily_bars|owned-broker-snapshot"
             )
+            if code in prices:
+                obs["price"] = obs["price"].model_copy(
+                    update={"fetched_at": closes[code].fetched_at}
+                )
     else:
         missing.append(
             "account_as_of" if future else "account_currency" if aid is not None else "account"

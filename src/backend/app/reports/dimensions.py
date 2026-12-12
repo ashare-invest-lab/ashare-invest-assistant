@@ -21,12 +21,13 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.common.errors import AppError, ErrorCode
 from app.db.tables.accounts import accounts
-from app.db.tables.market import daily_bars, trading_calendar
+from app.db.tables.market import trading_calendar
 from app.db.tables.reviews import data_snapshots
 from app.db.tables.strategy import feature_catalog
 from app.features.horizon_zero_events import identifier
 from app.features.pipeline import FEATURE_SET_VERSION, instant, prepare
 from app.marketdata.daily_amount_unit import load_amount_unit, proved_amount_unit
+from app.marketdata.daily_finality import effective_daily_bars
 from app.marketdata.owned_valuation_scalars import (
     CALC_VERSION,
     PE,
@@ -116,7 +117,7 @@ def _daily_amount_basis(
     """Bind an owned frame observation to its normalized source row at generation."""
     from app.marketdata.daily_snapshot import active_licence_id, same_day_bar_cutoff
 
-    bar = daily_bars.c
+    bar = effective_daily_bars(conn, seen).c
     active = active_licence_id(conn, owner, now)
     source = conn.execute(
         select(bar.source).where(
@@ -285,12 +286,12 @@ def load_inputs(
             r
             for r in raw["bars"]
             if r.get("is_final") is True
-            and instant(r["first_seen_at"]) <= cutoff
+            and instant(r.get("final_fetched_at", r["first_seen_at"])) <= cutoff
             and (
                 not post_close_bar_recovery or r["trade_date"] == str(day)
-                or instant(r["first_seen_at"]) <= standard_cutoff
+                or instant(r.get("final_fetched_at", r["first_seen_at"])) <= standard_cutoff
             )
-            and instant(r["first_seen_at"])
+            and instant(r.get("final_fetched_at", r["first_seen_at"]))
             >= dt.datetime.combine(dt.date.fromisoformat(r["trade_date"]), FINAL_AFTER, BEIJING)
         ],
     )
@@ -306,7 +307,7 @@ def load_inputs(
         amount = frame["features"].get("f.amount")
         if amount is not None and frame["visible_dates"] and frame["visible_dates"][-1] == str(day):
             observation = next(r for r in raw["bars"] if r["trade_date"] == str(day))
-            seen = instant(observation["first_seen_at"])
+            seen = instant(observation.get("final_fetched_at", observation["first_seen_at"]))
             visible = seen <= bar_cutoff
             if visible and sources[0]["kind"] == OWNED_VERSION:
                 visible, amount_basis = _daily_amount_basis(
@@ -446,7 +447,7 @@ def _valuation_pit(
             return False
         return any(
             bar.get("trade_date") == str(day) and bar.get("is_final") is True
-            and instant(bar["first_seen_at"]) == price
+            and instant(bar.get("final_fetched_at", bar["first_seen_at"])) == price
             and bar.get("close") is not None
             and Decimal(str(bar["close"])) == Decimal(basis["close_raw"])
             for bar in data.get("raw", {}).get("bars", [])

@@ -15,14 +15,14 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from app.common.errors import AppError, ErrorCode
 from app.db.tables.licences import user_data_licence_holds as licence_holds
 from app.db.tables.licences import user_data_licence_status as licence_status
-from app.db.tables.market import daily_bars, securities, trading_calendar
+from app.db.tables.market import securities, trading_calendar
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.reviews import data_snapshots
 from app.features.horizon_adjust_identity import horizon_hash_v1
 from app.features.horizon_adjust_publication import report_selection
 from app.features.horizon_zero_events import identifier, stamp
 from app.marketdata.daily_bars import TDX_LOCAL_SOURCE, daily_universe
-from app.marketdata.daily_finality import BACKFILL_LATEST_START, final_at
+from app.marketdata.daily_finality import BACKFILL_LATEST_START, effective_daily_bars, final_at
 from app.marketdata.daily_finality import FINAL_AFTER as FINAL_AFTER
 from app.marketdata.owned_financial_versions import latest_np_yoy_scalars
 from app.marketdata.owned_readers import ReadScope
@@ -65,7 +65,7 @@ def visible_final_bar_times(
     if not codes or (licence := active_licence_id(conn, owner, now)) is None:
         return {}
     cutoff = same_day_bar_cutoff(day, now, post_close_bar_recovery=post_close_bar_recovery)
-    b = daily_bars.c
+    b = effective_daily_bars(conn, cutoff).c
     rows = conn.execute(select(b.code, b.fetched_at).where(
         b.code.in_(codes), b.trade_date == day, b.adj_type == "none", b.source == "mairui",
         b.source_licence_id == licence, b.fetched_at >= final_at(day),
@@ -192,6 +192,7 @@ def _bar_item(row: object) -> dict[str, Any]:
     fetched = _col(row, "fetched_at")
     if not isinstance(fetched, dt.datetime):
         raise TypeError("fetched_at")
+    first = getattr(row, "_mapping", {}).get("first_seen_at", fetched)
     trade_date = _col(row, "trade_date")
     if not isinstance(trade_date, dt.date):
         raise TypeError("trade_date")
@@ -204,7 +205,8 @@ def _bar_item(row: object) -> dict[str, Any]:
         "pre_close": _as_str(_col(row, "pre_close")),
         "volume": _as_str(_col(row, "volume")),
         "amount": _as_str(_col(row, "amount")),
-        "first_seen_at": _iso(fetched),
+        "first_seen_at": _iso(first),
+        **({"final_fetched_at": _iso(fetched)} if first != fetched else {}),
         "is_final": fetched >= _at(trade_date, FINAL_AFTER),
     }
 
@@ -246,7 +248,11 @@ def _load_boards(conn: Connection, codes: list[str]) -> dict[str, str | None]:
     return {row.code: row.board for row in rows}
 
 
-def _load_bars(conn: Connection, codes: list[str], trade_date: dt.date) -> dict[str, list[Any]]:
+def _load_bars(
+    conn: Connection, codes: list[str], trade_date: dt.date,
+    cutoff: dt.datetime, day_cutoff: dt.datetime,
+) -> dict[str, list[Any]]:
+    daily_bars = effective_daily_bars(conn, cutoff, recovery=(trade_date, day_cutoff))
     grouped: dict[str, list[Any]] = {code: [] for code in codes}
     if not codes:
         return grouped
@@ -581,7 +587,6 @@ def prepare_owned_snapshot(
         return None, ()
 
     boards = _load_boards(conn, codes)
-    grouped = _load_bars(conn, codes, trade_date)
     as_of = _at(trade_date, ANALYZE_AS_OF)
     final_after = _at(trade_date, FINAL_AFTER)
     instruments: list[dict[str, Any]] = []
@@ -596,6 +601,7 @@ def prepare_owned_snapshot(
     )
     # Financial point-in-time never widens with the bars: it stays at the report window.
     fin_cutoff = report_bar_cutoff(trade_date, now)
+    grouped = _load_bars(conn, codes, trade_date, fin_cutoff, day_cutoff)
     selected, batch_id = report_selection(conn, owner, active, codes, trade_date, fin_cutoff)
     financial_scalars = latest_np_yoy_scalars(conn, owner, active, codes, as_of=fin_cutoff)
     valuations = latest_valuation_scalars(
