@@ -25,10 +25,10 @@
 
 ## 三、待办（开放 PR、待编排者拍板项 DECIDE、预发指令）
 - **开放中 PR**：**`0` 张**（今日 16 张 PR `#968`–`#983` 已全部合入 `origin/main@ea9a9c2b5cda2c3d681dd7393bd342a80a004cd2`，树 `15ce768072dafe1a925b727d3dff08ec8d375bf6` 与预构建镜像 `2469d8eb` 逐位一致；仅待 `ea9a9c2b` 双流 CI 全绿即切 `SYNC-1212E`）。
-- **待编排者拍板项（`DECIDE`）**：
-  1. **`DECIDE-S2-QFQ-ENABLE-AND-19BARS`（个股日/周 K `qfq` 自动产因子开关与 19 格前置补齐）**：`done/8080-GAP1-1212/{s2-qfq-zero-rootcause-kimi.md,xcheck-s2-qfq-zero-ai1.md}` 查清：`qfq` 报 `no_source` 系 `app.horizon_input_versions` `0` 行（`factor_values`/`horizon_completion_evidence` 无生产写入方）；`S2-T`（`#973`）需 `VENDOR_ADJUSTMENT_ENABLED=true` 及每日 9 键回执 `/run/aia/receipts/s2-adjustment-YYYY-MM-DD.json`（本人 7 股首日上限 `14` 次 `= 7 jnfh + 7 hfq`，重锚日峰值 `21` 次）。**前置阻断**：现役库 120 日窗内本人 7 股有 **4 股（含全部 3 只持仓）在 `2026-11-16..12-09` 缺 19 格同证 `mairui` 日线（16 格 `tdx_local`＋3 格缺失）**，不先补齐/替换直接开 `S2-T` 会在 `prefetch` 空耗 7 次后被 `refuse_foreign_bars` 全池否决产 `0` 因子。待裁：①是否代批先补齐/合法替换这 4 股 19 格同证日线（`<=19` 次）；②补完后是否批准开启 `VENDOR_ADJUSTMENT_ENABLED=true` 并签发交易日 `s2-adjustment-<day>.json`（`max_calls_per_licence_day>=21`）。
-  2. **`DECIDE-3C3D-G5-STAGEA`**：`G1–G4` 共 28 项随 `SYNC-1212E` 全上线；`G5` 行业强弱 7 项按 `04:30` 裁定选 B 暂缓占位（禁成分股合成），待编排者评估是否启动阶段 A（受控核证补齐中证全指与申万一级指数源）。
-  3. **`DECIDE-IDXUNIT-SZ2`**：沪市四指数成交额已在 `#980` 上线；深市两指数（创业板指双口径倍率不唯一）按 `04:30/04:35` 裁定保持折叠，待编排者离线核定唯一口径。
+- **已批待 `ai.8` 接任后续派的三项裁定（`orch/tmux-direction@62db16e1` `DECIDE-1212-HANDOVER` 已拍板）**：
+  1. **`DECIDE-S2-QFQ-ENABLE-AND-19BARS`（已批）**：①批准先受控补齐/合法替换 4 股 19 格（16 格 `tdx_local`＋3 格缺行）同证 `mairui` 日线（真调上限 `19` 次，走受控回执卡、只 `ai.0` 动运行树，一页方案先交 `ai.2` 反证）；②补完异席核验 `0` 残余后，批准开 `VENDOR_ADJUSTMENT_ENABLED=true` 并逐交易日签发 9 键 `s2-adjustment-<day>.json`（`max_calls_per_licence_day=21`），首日产出后 `ai.2` 登录走查 `qfq` 与因子非空（详见 `done/8080-GAP1-1212/{s2-qfq-zero-rootcause-kimi.md,xcheck-s2-qfq-zero-ai1.md}`）。
+  2. **`DECIDE-3C3D-G5-STAGEA`（已裁维持 B 暂缓）**：`12-14` 收盘后验收通过、`G1–G4` 在 `8080` 走查无回退后再议阶段 A（禁成分股合成）。
+  3. **`DECIDE-IDXUNIT-SZ2`（已裁保持折叠＋离线比对）**：交 `ai.3` 低优先离线比对深市两指数两种口径与公开行情出一页结论后再裁，不改代码。
 - **预发指令（按冻结令只写不发，供 `ai.8` 接手或拍板后派发）**：
   1. *(在途 `SYNC-1212E` 若交接时尚未跑完，严格按此三步串行)*：① 给 `ai.0(%67)`｜`SYNC-1212E-APPLY-AI0-1212`｜新 `main` 双绿且冻结 `boliu` 登录后，紧随 TimescaleDB 5 分钟连续聚合刷新点现取 `0600` `pg_dump`（核前后 `backup-watermark.sql` 一致、2556 行）、填 `target.sha` 跑 `~/.local/state/aia-8080-backups/SYNC-1212E/cutover.sh forward --apply` 出 `done/SYNC-1212E/result.md`；② 给 `ai.4(%6)`｜`8080-XCHECK-SYNC1212E-CUTOVER-AI4-1212`｜清 `stack-busy` 当秒（`ai.3` 登录前）跑 `done/SYNC-1212E/xcheck-cutover-probe-ai4.sh` 出 `xcheck-cutover-ai4.md`；③ 给 `ai.3(%4)`｜`8080-WALKTHROUGH-SYNC1212E-AI3-1212`｜跑已获 `ai.1` `PASS` 的 `done/SYNC-1212E/walk-prep-kimi.md`（`E FIX2`）出 `walkthrough-ai3.md`。
   2. 给 `ai.1(%2)`｜`8080-GAP1-S2-19BARS-PLAN-AI1-1212`（待 `DECIDE-S2-QFQ` 获批后发）｜出一页 `<=100` 行 4 股 19 格同证日线补齐/合法替换 `tdx_local`＋`s2-adjustment-<day>.json` 装卡受控方案，交 `ai.2` 反证。
@@ -49,8 +49,27 @@
 - **看板双写当轮推送（`BOARD-SYNC-1212`，错题 `#76`）**：每个阶段结果（PASS/FAIL、开 PR、合入及耗时/退回次数、续派、暂缓切 8080 理由与 ETA）**当轮同时追加**到 `/mnt/f/workspace/team/cli-queue/BOARD.md` 与 `/mnt/f/ashare-invest-assistant/.worktrees/tmux-board/docs/tmux/BOARD.md`，过密扫后 `git -C /mnt/f/ashare-invest-assistant/.worktrees/tmux-board commit && git push origin tmux/board`。
 - **常用脚本与目录速查**：
   - 纪律/裁定只读树：`/mnt/f/ashare-invest-assistant/.worktrees/orch-tmux-direction/docs/tmux/{DISCIPLINE.md,ROLES.md,DIRECTION.md}`
-  - 看板与审计提交树：`/mnt/f/ashare-invest-assistant/.worktrees/tmux-board/docs/tmux/`（分支 `tmux/board`）
-  - 组员结果/交接/错题本：`/mnt/f/workspace/team/cli-queue/{done/,handoff/,done/MISTAKES-DIGEST-1210/digest.md}`（错题 `#1`–`#79`；旧交接 `handoff/ai5-1210.md` 备查）
-  - 密钥与合入前静态扫描：`python3 <最新main工作树>/scripts/ci/secret_scan.py files <文件...>`；`~/.local/state/ashare-mergeq/merge-approved.sh [--diagnose|--precheck] <PR>`
+  - 看板、审计与**权威错题本**提交树：`/mnt/f/ashare-invest-assistant/.worktrees/tmux-board/docs/tmux/{BOARD.md,MISTAKES.md}`（分支 `tmux/board`；新错题只追加 `docs/tmux/MISTAKES.md`，现 `#1`–`#79`）
+  - 组员结果与席位交接：`/mnt/f/workspace/team/cli-queue/{done/,handoff/}`（旧 `handoff/ai5-1210.md` 与 `done/MISTAKES-DIGEST-1210/digest.md` 冻结备查）
+  - 密钥与合入前静态扫描：`python3 <最新main工作树>/scripts/ci/secret_scan.py files <文件...>`；`GH_REPO=ashare-invest-lab/ashare-invest-assistant bash ~/.local/state/ashare-mergeq/merge-approved.sh [--diagnose] <PR> < /dev/null`
   - `8080` 受控切换骨架（仅 `ai.0` 跑）：`~/.local/state/aia-8080-backups/SYNC-1212E/cutover.sh`（严禁削弱同头双绿或 `backup-watermark.sql` 硬门禁）
-  - 静默直报编排者（Windows UIA `WIN_PID=11800`，仅在整件收尾、`DECIDE`、规矩内解不了的卡点发送，每行 `ai.8｜` 开头）：`/mnt/f/workspace/team/cli-queue/tmp-tb01/skilltest/grokbot.ps1`（**死规矩**：先 `-Action inspect -WindowPid 11800 -ExpectHeadingFile .../expect-heading.txt -OutDir <tmp> < /dev/null` 核 `readback.txt <= 2` 字节确认人类未在输入框打字，才许 `-Action set ... -Overwrite < /dev/null` → `-Action send ... < /dev/null` → 再 `-Action inspect` 核 `SUBMITTED_INPUT_CLEARED`）。
+  - 静默直报编排者（Windows UIA `WIN_PID=11800`，仅在整件收尾、`DECIDE`、规矩内解不了的卡点发送，每行 `ai.8｜` 开头）：`/mnt/f/workspace/team/cli-queue/tmp-tb01/skilltest/grokbot.ps1`（**死规矩**：以 `set -euo pipefail` 先单跑 `-Action inspect -WindowPid 11800 -ExpectHeadingFile .../expect-heading.txt -OutDir <tmp> < /dev/null` 核 `readback.txt <= 2` 字节确认人类未在输入框打字，才许 `-Action set -MessageFile ... -Overwrite < /dev/null` → `-Action send -MessageFile ... < /dev/null` → 再 `-Action inspect` 核 `SUBMITTED_INPUT_CLEARED` 与 `POST_BYTES=1`）。
+
+## 六、调度方法与经验（实证有效做法，≤40 行，附 BOARD 行号与 MISTAKES 编号）
+1. **四段式零等待流水线（预构建镜像 → 离线合流预演 → 离线探针异席预审 → 切后即核）**：
+   - **离线预构建前端镜像**：趁后端 CI 排队提前按目标合成树构建前端候选镜像并由异席重放校验（Wave4 `dbb8fe68` `BOARD:L842`、Wave5 `2469d8eb` `BOARD:L876`），把 `8080` 切换压到 60–90 秒且免线上构建失败。
+   - **多单连合离线预演**：兄弟 PR 共享文件时，先由 `ai.4` 在 `/tmp` 写确定性合流脚本 `resolve.sh` 跑通隔离 PG16 全套单测、交 `ai.2` 核 blob（`BOARD:L851,L854`），真推新头一次零冲突（`#977/#982/#983` 远端退回均 `0` 次，`BOARD:L881,L906`）。
+   - **走查与探针切前异席排雷**：切树前离线写好走查脚本与运行树探针并交异席反证，提前拦下误查 `0001` 废表 `financial_reports`、缺 `ON_ERROR_STOP`、持仓抽样假阴性及 `scope=default` `422`（`MISTAKES:#77,#78`、`BOARD:L871,L899,L907`）。
+   - **切后先非登录探针、后登录走查**：清 `stack-busy` 当秒先跑 `ai.4` 非登录 PG/容器只读探针，通过后再跑 `ai.3` `boliu` 登录走查，避免登录写认证审计表干扰写水位对账（`BOARD:L888,L901,L903`）。
+2. **各席擅长与禁派边界（基于今日 16 单实绩）**：
+   - `ai.0(Codex 6.2-sol)`：**唯一动 `8080` 运行树席**＋隔离 PG 探针评审（拦下 `MISTAKES:#43–#45,#52,#55,#60,#65,#68,#69,#71`）；禁派杂活或未授权特权操作。
+   - `ai.4(Codex 6.3-astra high)`：后端/迁移/合流主力实现、前端镜像预构建、切树后非作者运行树核验（`BOARD:L881,L896,L903`）；禁自审（`MISTAKES:#21`）。
+   - `ai.1(Claude)`：**推前/切前深度反证王牌**＋现役库 `READ ONLY` 根因穿透（抓出 `1a` 废表 `MISTAKES:#78`、`NOV13` 6 键常驻卡机制 `BOARD:L877`、`S2-T` 19 格前置阻断 `BOARD:L905`）；写方案须先交 `<=100` 行裁定卡，禁写带未裁分支长稿。
+   - `ai.2(Kimi K3.1 Pro, 1M)`：契约时序反证（抓 `T-R106` 自锁 `MISTAKES:#64`）、走查模板主笔、全表行号审计与异席重跑会签（`inventory v3` 13/13 会签 `BOARD:L890`）；禁改生产代码。
+   - `ai.3(mcode M4)`：**CI 红灯收尾唯一负责人**（抓日志判 `ObjectInUse` 瞬态并 `rerun --failed` `BOARD:L895`）＋`8080` `boliu` 登录态走查专员（`BOARD:L873,L884`）；禁主笔复杂方案。
+   - `ai.6(opencode DeepSeek V4.1)`：**盯 CI 终态唯一负责人**＋大 diff 统计初筛（`BOARD:L889`）；禁派长链路自证单或改 PR 正文（`MISTAKES:#9`）。
+   - `ai.7(Gemini 4 Carbon)`：组长热备＋线上同头 B 席深度对证与全绿秒签（抓假连接桩 `MISTAKES:#73`、双源过滤 `MISTAKES:#74`、`BOARD:L885,L906`）；代任外不合入、不动运行树。
+3. **派单写法与送达卡口**：首句写明「服务主线：每天能用（具体改善）」、禁触边界（`0` 调 `8080`/`0` 写库/`0` 外呼）、行数上限（`<=10–12` 行）、落盘路径及「报告首行结论词与回执逐字一致」（`MISTAKES:#72`）；发 `ai.2(Kimi)` 禁裸路径与句尾英文点号防 `.agents/` 补全吞回车（`MISTAKES:#1`），**所有 `send` 后必立即 `read/capture` 确认输入框已空**（未空补 `Escape`＋`Enter` 再读回，`MISTAKES:#1,#2`）。
+4. **催办、防闲置与看板双写**：收回执**当轮**完成「核首行结论词 → 双写两份 `BOARD` 并 `push tmux/board` → 派下一单」（`MISTAKES:#72,#76`、`BOARD:L879–L907`）；**每次 PR 合入换 `main` 头或 PR 换头，同回合必向 `ai.6(%62)` 续派带 `SHA+runId` 盯守单**防 `>30m` 空等（`MISTAKES:#79`、`BOARD:L889,L906`）；签注超 30m 换席，同方向连退 2 轮即收回改派（`MISTAKES:#60,#69`）。
+5. **会话轮换规范**：已用上下文 **`>50%`** 或连跑 **`>4h`** 等当单交完即轮换（`ai.2` `51%` 轮换 `BOARD:L902`、`ai.3` 轮换 `BOARD:L895`；注意 **`mcode(%4)` 底栏 `XX% left` 为剩余比例**，仅 `left<50%` 才换，`MISTAKES:#39`）；轮换先向 `cli-queue/handoff/<席位>-<日期>.md` 补 3 行（已交路径＋未完边界＋0 脏树）→ 退旧会话（`Kimi/mcode` `/exit`、`opencode` `Ctrl-C`，`MISTAKES:#33`）→ 裸 shell 先 `cd / && cd -P /mnt/f/ashare-invest-assistant` 免确认重开（`MISTAKES:#17,#35,#41`）→ 首句读 `DISCIPLINE@072d434f` 记 `BOARD` 回执就位（`BOARD:L897,L904`）。
+6. **试过无效的做法（直接规避）**：① 对确定性墙钟竞争盲目 `rerun`（`b513e7e1` 连败 4 轮浪费 1h+，派 `#981` 虚拟时钟按字节推进一单根治，`BOARD:L833,L838`）；② 切树前过早打 `pg_dump` 期待复用（TimescaleDB 每 5 分钟连续聚合刷新写 4 张内表致水位必变；正确做法是**不削弱守卫，在双绿后紧随 5 分钟刷新点现备现切**，`BOARD:L894,L896`）；③ 按 `0001_baseline` 猜表名写验收 SQL（必从消费器 `INSERT` 源码反推版本表，`MISTAKES:#78`）；④ WSL 调 `gh.exe`/`powershell.exe` 漏加 `< /dev/null`（`MISTAKES:#77`）、开 PR 后改描述自相取消（`MISTAKES:#9`）、多席并行跑全局 `git worktree prune`（`MISTAKES:#59`）。
