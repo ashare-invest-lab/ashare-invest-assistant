@@ -57,6 +57,10 @@ class MairuiAdjustmentSource:
     receive: Callable[[bytes], None]
     deadline: dt.datetime
     priority: Priority = Priority.P2
+    read_deadline: dt.datetime | None = None
+    reserve: Callable[[], None] | None = None
+    cancel: Callable[[], None] | None = None
+    observe: Callable[[str, dict[str, object]], None] | None = None
 
     def jnfh(self, code: str) -> egress.EgressResult:
         self._check_code(code)
@@ -86,6 +90,11 @@ class MairuiAdjustmentSource:
                     raise egress.EgressDenied("halt_present")
                 require_wire_licence(conn, self.owner, self.licence, self.clock())
 
+        def reserve() -> None:
+            preflight()
+            if self.reserve is not None:
+                self.reserve()
+
         def allowed() -> bool:
             preflight()
             # The limiter charge is already durable here. An intervening pause refunds it.
@@ -110,7 +119,7 @@ class MairuiAdjustmentSource:
                 raise egress.EgressDenied("licence_unavailable")
             self.begin_attempt()
             # CLI and prefetch default to P2. Both priorities use the shared and licence limits.
-            return egress.mairui_get(
+            result = egress.mairui_get(
                 engine=self.engine,
                 core=self.core,
                 lease=lease,
@@ -126,7 +135,14 @@ class MairuiAdjustmentSource:
                 decimal=True,
                 preflight=preflight,
                 wire_allowed=allowed,
+                before_send=reserve if self.reserve is not None else None,
+                on_pre_send_refusal=self.cancel,
+                on_transport=self.observe,
                 wire_deadline=self.deadline,
+                read_deadline=self.read_deadline,
                 on_raw_response=self.receive,
                 persist_network_backoff=True,
             )
+            if self.read_deadline is not None and self.clock() >= self.read_deadline:
+                raise TimeoutError("read_deadline_exceeded")
+            return result
