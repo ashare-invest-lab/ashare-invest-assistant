@@ -1374,3 +1374,6 @@ ai.3 不换 mcode，改为 Antigravity 的 Gemini 4 Carbon high：`agy --dangero
    - 规矩与工具：合入门禁、回执地址、看板写法、各脚本位置。
    完成后回一行：`ai.5｜LEAD-HANDOVER-1212｜DONE｜路径`。
 3. 接任时点由编排者定（新组长权限实测全部通过后），未通知前 ai.5 仍是组长、合入权不变。lpatrol 已由编排者暂停，期间不会自动叫你巡检派单。
+
+## 2026-12-12 10:24 MST｜LEAD-PREP-AI8（编排者）
+ai.8 已用新配置重开（6.3 xhigh、无 fast、500K、cwd 主仓）。候任期只读不派单：读 `docs/tmux/DISCIPLINE.md`@072d434f、`tmux/board:docs/tmux/handover/LEAD-HANDOVER-1212.md`（最新版）、本文件 12-12 各节；在两份 BOARD 回 `DISCIPLINE@072d434f 已读｜ai.8`；回编排者一行 `ai.8｜LEAD-PREP｜READY｜接任后前三个动作`。SYNC-1212E 仍由 ai.5 收尾，正式接任以编排者通知为准。
