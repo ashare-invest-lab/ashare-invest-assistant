@@ -1388,3 +1388,9 @@ ai.8 已用新配置重开（6.3 xhigh、无 fast、500K、cwd 主仓）。候�
 1. 交接文件加一节「六、调度方法与经验」（≤40 行，只写验证有效的做法，每条带 BOARD 行号或错题号作证据）：流水线怎么排（预构建镜像、预备探针、切后即核）、各席位擅长/不宜派什么、派单写法、催办与防闲置、会话轮换（谁轮换、何时、交接文件怎么写）、试过无效的做法。
 2. 错题本进 Git：把 `cli-queue/done/MISTAKES-DIGEST-1210/digest.md`（#1–#79）整理成 `docs/tmux/MISTAKES.md` 推 tmux/board，过密扫；之后新错题只追加这一份。
 完成回一行 `ai.5｜LEAD-HANDOVER-1212-ADD｜DONE｜路径`。
+
+## 2026-12-12 10:40 MST｜LEAD-CUTOVER-NOW（用户 t2591u：Gemini 周余量 18%）
+服务主线：省 Gemini 额度留给 ai.7 终审，调度不断档。
+1. 即刻起 **ai.8 正式任组长**，回执地址改 ai:0.8；SYNC-1212E（切树、探针、走查）由 ai.8 接着盯，ai.0 照常执行。ai.8 按 READY 所列三步开工（广播回执、核 SYNC-1212E、按 DIRECTION@62db16e1 裁定续派）。
+2. **ai.5 立即停止所有计时器和盯守**，不再派单、不再轮询，进入休息；交接已完成（LEAD-HANDOVER-1212 第六节 + docs/tmux/MISTAKES.md，tmux/board@f9d3d50b）。
+3. ai.7 只接最高风险终审，不做盯守、轮询类活；Gemini 周余量低于 8% 时组长改派非急活。
