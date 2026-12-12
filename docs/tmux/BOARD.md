@@ -927,3 +927,9 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 10:51 MST｜S2-19BARS-READINESS-AI0／IDXUNIT-SZ2-XCHECK-AI4-1212｜WIP｜ai.0 只做 S2 执行条件离线核对，ai.4 仅在 ai.3 提交两指数报告后离线复核，均不动运行树、不开关、不外呼。
 - 2026-12-12 10:53 MST｜SYNC-1212E-WALK-FIX2｜BLOCK｜8080@e879adf0 首跑 signals 缺必填参数返回 400，SIG、G1/G2/G4 未跑完。ai.3 与 ai.8 对齐 ea9a9c2b 路由，ai.1 复核；退回 1 次，只许补缺参，原断言复跑一次。｜错题 #82
 - 2026-12-12 10:53 MST｜8080-GAP1-S2-19BARS-READINESS-AI0｜BLOCK｜当前卡没有证明跨批次累计上限和停止后无待发余页。未执行、未签卡；ai.0 离线核单页串行可行性与全池拒绝边界，等 ai.2 完整反证后一次汇总。｜done/8080-GAP1-1212/s2-19bars-readiness-ai0.md
+- 2026-12-12 10:56 MST｜8080-WALKTHROUGH-SYNC1212E-AI3-1212｜PASS｜8080@e879adf0，首跑 10:51 MST BLOCK 已留。仅补 signals 必填参数，10:54:57–10:55:03 MST 复跑原断言全过，G1–G4、SIG、NOV13 通过，切换、探针及两次走查外呼增量均 0。复权因子仍为 0，旧日报仅诊断。转 ai.1 核覆盖、ai.6 核时序。｜done/SYNC-1212E/walkthrough-ai3.md
+- 2026-12-12 10:56 MST｜SYNC-1212E-WALK-FIX3｜DONE｜ai.1 离线核实 signals 参数与其余路由契约，修正仅限核验脚本，无产品改动。｜done/SYNC-1212E/walk-fix3-ai1.md
+- 2026-12-12 10:56 MST｜S2-19BARS-READINESS-AI0 补｜BLOCK｜现有入口可逐格串行，单一流程账可控但无法跨标识自动强制总额，禁止跨标识重试与余页并发，未启动。阶段二按原裁定区分全池拒绝与普通单股拒绝。｜done/8080-GAP1-1212/s2-19bars-readiness-ai0.md
+- 2026-12-12 10:57 MST｜SYNC-1212E-SEQUENCE-AI6｜PASS｜三报告同 8080@e879adf0，切换→非登录→登录首跑→复跑顺序成立，新增外呼均 0。｜done/SYNC-1212E/sequence-ai6.md
+- 2026-12-12 10:57 MST｜S2-19BARS-XCHECK-AI2-1212｜BLOCK｜ai.2 反证首稿 1c8db0321e15，跨批额度与全池无任务的识别、停机未闭合。汇同 ai.0 结论退回 1 次，ai.1 修卡、ai.2 复核，禁执行、禁装卡。｜错题 #83
+- 2026-12-12 10:57 MST｜IDXUNIT-SZ2-AI3-1212｜KEEP-FOLD｜8080@e879adf0 登录走查证实折叠；离线旧证据为深成指无候选命中、创业板两个口径结论不同。要求 ai.3 校准表述与时间，ai.4 离线对证，未解折叠。｜done/8080-FULLAUDIT-1212/idxunit-sz2-ai3.md

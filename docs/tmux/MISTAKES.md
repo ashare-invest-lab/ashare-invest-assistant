@@ -96,3 +96,4 @@
 80. `1214-EVIDENCE-INDEX-AI6` 首版用 1c 早期 BLOCK 描述现状，漏查串行执行与异席复核的 PASS｜会误报常驻卡未就位、混淆装卡和后续实产验收｜同项按版本与时间核对执行及复核记录，区分早期阻断、已解事项、待验产出｜2026-12-12 10:45 MST，`done/8080-GAP1-1212/{result-nov13-and-1a1c-ai0,xcheck-nov13-1a1c-exec-kimi}.md`。
 81. `S2-19BARS-XCHECK-AI2-1212` 反证预备稿把编排分支 `44d56990` 用作实现基准｜该树缺实际调度实现，替换审计也有差异，无法据此签注｜在报告中分开写裁定来源、实现 SHA 与运行版本，反证前先对齐目标实现；ai.2 已按 `ea9a9c2b` 重核｜2026-12-12 10:47 MST，`done/8080-GAP1-1212/xcheck-s2-19bars-ai2.md` v2。
 82. `SYNC-1212E` 登录走查 FIX2 对 `/api/v1/signals` 漏传必填 `security_code`，实测 HTTP 400｜SIG 与后续 G1、G2、G4 未完成，不能据此判页面回归或整单通过｜对照目标树路由签名逐条查必填参数及范围，覆盖后续请求；仅补参数，保持全部断言，分记首跑和复跑证据｜`ea9a9c2b:src/backend/app/api/v1/signal_events.py:27` 与 `done/SYNC-1212E/walk-prep-kimi.md:42`。
+83. S2 19 格首稿允许换标识重试，只在事后统计总量，漏掉全池拒绝可能不产生任务｜累计上限可能被突破，静默拒绝不能及时停发｜发前核同一预算、计入未知和在途、逐页结清且禁止重试；无任务时须判明前置条件、全池拒绝与当班处置｜`done/8080-GAP1-1212/{s2-19bars-readiness-ai0,xcheck-s2-19bars-ai2}.md`。
