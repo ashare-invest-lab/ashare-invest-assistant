@@ -88,33 +88,50 @@ function LiveMarket({ openLocal }: { openLocal: (view: 'file' | 'registered') =>
           {m.indices.map((i) => {
             const active = i.security_code === selected.security_code;
             const clock = fmtClock(i.t);
-            const sourceGaps = m.gaps
-              .filter((gap) => gap.key === `market.indices.${i.security_code}`)
+            const cardGaps = m.gaps.filter((gap) => gap.key === `market.indices.${i.security_code}`);
+            const isUnitGap = (gap: typeof cardGaps[number]) =>
+              gap.reason === 'no_source' && gap.message === '指数成交额单位核实中。';
+            const sourceGaps = cardGaps
+              .filter((gap) => !isUnitGap(gap))
               .map((gap) => {
                 const reason = labelOf(GAP_REASON, gap.reason) ?? '未知';
                 return gap.message ? `${reason}（${gap.message}）` : reason;
               });
             return (
-              <button
-                type="button"
+              <div
                 role="listitem"
                 key={i.security_code}
                 className={`index-card${active ? ' active' : ''}`}
-                onClick={() => setPicked(i.security_code)}
-                aria-pressed={active}
               >
-                <span className="ic-name">{i.name}</span>
-                <span className="muted small mono">{i.security_code}</span>
-                <span className={`ic-price mono ${pctClass(i.change_pct)}`}>{fmtNum(i.price)}</span>
-                <span className={`mono ${pctClass(i.change_pct)}`}>{i.change_pct === null ? '—' : `${signed(i.change_pct)}%`}</span>
-                <span className="muted small mono">成交 {fmtAmount(i.amount)}</span>
-                {clock.text === '—'
-                  ? <span className="muted small">无行情时点</span>
-                  : <span className="muted small mono" title={clock.title}>行情时点 {clock.text}</span>}
+                <button
+                  type="button"
+                  style={{
+                    background: 'none', color: 'inherit', font: 'inherit', border: 0, padding: 0,
+                    cursor: 'pointer', display: 'flex', alignItems: 'flex-start',
+                    flexDirection: 'column', gap: 2, width: '100%',
+                  }}
+                  onClick={() => setPicked(i.security_code)}
+                  aria-pressed={active}
+                >
+                  <span className="ic-name">{i.name}</span>
+                  <span className="muted small mono">{i.security_code}</span>
+                  <span className={`ic-price mono ${pctClass(i.change_pct)}`}>{fmtNum(i.price)}</span>
+                  <span className={`mono ${pctClass(i.change_pct)}`}>{i.change_pct === null ? '—' : `${signed(i.change_pct)}%`}</span>
+                  <span className="muted small mono">成交 {fmtAmount(i.amount)}</span>
+                  {clock.text === '—'
+                    ? <span className="muted small">无行情时点</span>
+                    : <span className="muted small mono" title={clock.title}>行情时点 {clock.text}</span>}
+                </button>
+                {cardGaps.some(isUnitGap) && (
+                  <details className="muted small ic-unit-fold">
+                    <summary>单位核实中</summary>
+                    <span>原包成交额已存，待完成交易所公开量纲比对后放行</span>
+                  </details>
+                )}
                 {sourceGaps.length > 0 && (
                   <span className="muted small ic-gap">行情来源缺口：{sourceGaps.join('；')}</span>
                 )}
-              </button>
+              </div>
             );
           })}
         </div>

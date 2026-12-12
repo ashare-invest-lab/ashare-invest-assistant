@@ -20,11 +20,13 @@ from alembic import command
 from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from app.aggregates.market_overview import _index_daily_rows, _pool_excludes_bj
 from app.aggregates.models import MarketClock
 from app.api.v1.securities import security_bars
 from app.config import Settings
 from app.config_files import IngestConfig
 from app.db.migration_check import MigrationLineageError
+from app.db.tables.accounts import accounts, holdings, opening_positions
 from app.db.tables.market import (
     daily_bars,
     index_daily_bar_versions,
@@ -33,6 +35,7 @@ from app.db.tables.market import (
     trading_calendar,
 )
 from app.db.tables.ops import ingest_request_log
+from app.db.tables.research import watchlist_items
 from app.ingest import egress, index_bars
 from app.ingest.core import IngestCore
 from app.ingest.index_bars import IndexCollector, IndexWindow, _directory, plan_window
@@ -681,6 +684,30 @@ def test_invalid_directory_is_settled_without_retry(db, monkeypatch, tmp_path) -
     assert calls == ["/hsindex/list/"]
 
 
+def test_bj_gate_only_folds_for_empty_personal_bj_pool(db) -> None:
+    engine, _ = db
+    with engine.begin() as conn:
+        owner, _ = seed_owner(conn)
+        other, _ = seed_owner(conn)
+        bj = "999995.BJ"
+        conn.execute(insert(watchlist_items).values(user_id=other, security_code=bj))
+        assert _pool_excludes_bj(conn, owner, STAMP)
+        conn.execute(insert(watchlist_items).values(user_id=owner, security_code=bj))
+        assert not _pool_excludes_bj(conn, owner, STAMP)
+        conn.execute(update(watchlist_items).where(
+            watchlist_items.c.user_id == owner
+        ).values(removed_at=STAMP))
+        assert _pool_excludes_bj(conn, owner, STAMP)
+        account = uuid.uuid4()
+        conn.execute(insert(accounts).values(id=account, user_id=owner, name="fictional"))
+        position = dict(account_id=account, security_code=bj, quantity=1)
+        conn.execute(insert(opening_positions).values(**position, as_of_date=DAY))
+        conn.execute(insert(holdings).values(**position))
+        assert not _pool_excludes_bj(conn, owner, STAMP)
+        conn.execute(update(accounts).where(accounts.c.id == account).values(archived_at=STAMP))
+        assert _pool_excludes_bj(conn, owner, STAMP)
+
+
 def test_market_get_uses_visible_index_close_versions(db, monkeypatch, tmp_path) -> None:
     engine, _ = db
     previous_day = DAYS[-2]
@@ -689,7 +716,7 @@ def test_market_get_uses_visible_index_close_versions(db, monkeypatch, tmp_path)
         conn.execute(delete(securities))
         seed_security(conn, STOCK, kind="stock")
         owner, licence = seed_owner(conn)
-        other, _ = seed_owner(conn)
+        other, other_licence = seed_owner(conn)
         price = Decimal(11)
         stock = DailyBar(STOCK, previous_day, "none", price, price, price, price, Decimal(10), Decimal(100), Decimal(1100), False)
         assert upsert_daily_bars(
@@ -706,7 +733,11 @@ def test_market_get_uses_visible_index_close_versions(db, monkeypatch, tmp_path)
         code = path.split("/")[3]
         days = (previous_day, DAY) if code == INDEX else (DAY,)
         close = {previous_day: Decimal(10), DAY: Decimal(12)}
-        return 200, [{"t": str(day), **{key: close[day] for key in "ohlc"}} for day in days]
+        amounts = {"a": "1"} if code == INDEX else {}
+        return 200, [
+            {"t": str(day), **amounts, **{key: close[day] for key in "ohlc"}}
+            for day in days
+        ]
 
     monkeypatch.setattr(egress, "get_settings", lambda: Settings(_env_file=None, app_env="test"))
     ingest = IngestConfig.model_validate(yaml.safe_load((ROOT / "config/ingest.yaml").read_text()))
@@ -730,14 +761,51 @@ def test_market_get_uses_visible_index_close_versions(db, monkeypatch, tmp_path)
             return read_three_entries(engine, user, mp, tmp_path, now=at, clock=clock)
 
     result = get()
-    print("FIRST_GET", result.model_dump(mode="json"))
     cards = {card.security_code: card for card in result.indices}
     assert cards[INDEX].price == "12" and Decimal(cards[INDEX].change_pct) == 20
     assert cards[INDEX].amount is None and cards[INDEX].t == dt.datetime.combine(DAY, dt.time(15), final_at(DAY).tzinfo)
     assert cards[MISSING].price == "12" and cards[MISSING].change_pct is None
     messages = {code: [g.message for g in result.gaps if g.key == "market.indices." + code] for code in (INDEX, MISSING)}
-    assert messages[INDEX] == ["指数成交额未验证。"]
-    assert messages[MISSING] == ["指数前收/涨跌幅、成交额未验证。"]
+    assert messages[INDEX] == ["指数成交额单位核实中。"]
+    assert messages[MISSING] == ["指数前收/涨跌幅未验证。", "指数成交额原包字段缺失或异常。"]
+    with engine.connect() as conn:
+        v = index_daily_bar_versions.c
+        receipt = conn.scalar(select(v.raw_payload_id).where(v.code == INDEX, v.trade_date == DAY))
+        assert receipt is not None
+        raw = raw_payloads.c
+        request_id = conn.scalar(select(raw.request_id).where(raw.id == receipt))
+        assert request_id is not None
+
+    with engine.begin() as conn:
+        def present():
+            return _index_daily_rows(conn, (INDEX,), licence, DAY, STAMP)[0]["raw_amount_present"]
+
+        assert present() is True
+        change_log = update(ingest_request_log).where(ingest_request_log.c.id == request_id)
+        conn.execute(change_log.values(licence_id=other_licence))
+        assert present() is False
+        conn.execute(change_log.values(licence_id=licence))
+        change_raw = update(raw_payloads).where(raw.id == receipt)
+        conn.execute(change_raw.values(index_projected_at=None, fetched_at=STAMP + dt.timedelta(days=1)))
+        assert present() is False
+        conn.execute(change_raw.values(fetched_at=STAMP, status="ok"))
+        assert present() is True
+        conn.execute(change_raw.values(status="failed"))
+        assert present() is False
+        conn.execute(change_raw.values(status="projected"))
+        missing_id = conn.scalar(select(v.raw_payload_id).where(v.code == MISSING, v.trade_date == DAY))
+        conn.execute(update(raw_payloads).where(raw.id == missing_id).values(body=[{"t": str(DAY), "a": "1"}]))
+    assert [g.message for g in get().gaps if g.key == "market.indices." + MISSING] == [
+        "指数前收/涨跌幅未验证。"
+    ]
+    for fields in ({}, {"a": "bad"}, {"a": "-1"}, {"a": "NaN"}, {"a": "0"}, {"a": "Infinity"}):
+        with engine.begin() as conn:
+            body = [{"t": str(previous_day), "a": "1"}, {"t": str(DAY), **fields}]
+            conn.execute(update(raw_payloads).where(raw_payloads.c.id == receipt).values(body=body))
+        invalid = get()
+        assert [g.message for g in invalid.gaps if g.key == "market.indices." + INDEX] == [
+            "指数成交额原包字段缺失或异常。"
+        ]
     assert result.basis and result.basis.observed_date == previous_day and result.basis.observed == 1
     assert result.breadth and result.breadth.up == 1 and Decimal(result.turnover_total) == 1100
     early = {card.security_code: card for card in get(at=STAMP - dt.timedelta(microseconds=1)).indices}

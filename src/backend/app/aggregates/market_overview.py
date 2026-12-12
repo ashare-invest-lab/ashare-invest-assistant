@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -15,18 +16,22 @@ from sqlalchemy import cast as sql_cast
 from app.aggregates import models as m
 from app.aggregates.market_limits import close_limit_counts
 from app.config_files import MarketRulesConfig
+from app.db.tables.accounts import accounts
 from app.db.tables.market import (
     daily_bars,
     index_daily_bar_versions,
     quotes_snapshot,
+    raw_payloads,
     securities,
     security_listing_status_history,
     trading_calendar,
 )
 from app.db.tables.ops import ingest_request_log
+from app.db.tables.research import watchlist_items
 from app.marketdata.change_pct import RATIO_QUANTUM, change_pct_text, daily_change_pct
 from app.marketdata.daily_finality import FINAL_AFTER as FINAL_AFTER
 from app.marketdata.daily_finality import final_daily_bar_clause
+from app.marketdata.index_bars import DATASET, ENDPOINT, ENDPOINT_KEY
 from app.schemas.enums import DataStatus, GapReason, MarketRegime, MarketSession
 
 BEIJING = ZoneInfo("Asia/Shanghai")
@@ -133,10 +138,11 @@ def _gap(key: str, message: str, reason: GapReason = GapReason.NO_SOURCE) -> m.G
 
 
 def _dedupe_gaps(gaps: list[m.Gap]) -> list[m.Gap]:
-    seen: set[tuple[str, GapReason]] = set()
+    seen: set[tuple[str, GapReason, str]] = set()
     result: list[m.Gap] = []
     for gap in gaps:
-        identity = (gap.key, gap.reason)
+        detail = gap.message if gap.key.startswith("market.indices.") else ""
+        identity = (gap.key, gap.reason, detail)
         if identity not in seen:
             seen.add(identity)
             result.append(gap)
@@ -383,6 +389,42 @@ def _latest_full_market(
     return list(conn.execute(statement).all())
 
 
+def _pool_excludes_bj(conn: Connection, user_id: uuid.UUID, at: dt.datetime) -> bool:
+    from app.api.v1.portfolio import _account
+
+    if not hasattr(conn, "scalars"):
+        return False  # Cannot establish absence from a partial reader.
+    w = watchlist_items.c
+    watched = select(w.id).where(
+        w.user_id == user_id, w.removed_at.is_(None), w.security_code.endswith(".BJ"),
+    ).limit(1)
+    if conn.scalar(watched) is not None:
+        return False
+    a = accounts.c
+    active = select(a.id).where(a.user_id == user_id, a.archived_at.is_(None))
+    day = at.astimezone(BEIJING).date()
+    return not any(
+        code.endswith(".BJ")
+        for account in conn.scalars(active).all()
+        for code in _account(conn, account, day, at).positions
+    )
+
+
+def _raw_amount_present(body: object, day: dt.date) -> bool:
+    if not isinstance(body, list):
+        return False
+    dates = {day.isoformat(), day.strftime("%Y%m%d"), f"{day} 00:00:00"}
+    matches = [
+        item.get("a") for item in body
+        if isinstance(item, dict) and str(item.get("t")).strip() in dates
+    ]
+    if len(matches) != 1:
+        return False
+    value = str(matches[0]).strip()
+    decimal_pattern = r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+    return bool(re.fullmatch(decimal_pattern, value)) and _positive(_decimal(value))
+
+
 def _index_daily_rows(
     conn: Connection,
     codes: tuple[str, ...],
@@ -399,8 +441,19 @@ def _index_daily_rows(
     ).scalar_one_or_none()
     if selected is None:
         return []
+    raw, log = raw_payloads.c, ingest_request_log.c
+    receipt = raw_payloads.join(ingest_request_log, and_(
+        raw.request_id == log.id, raw.params_hash == log.dedup_key,
+    ))
     rows = conn.execute(
-        select(v.code, v.trade_date, v.close, v.seen_at)
+        select(v.code, v.trade_date, v.close, v.seen_at, raw.body)
+        .select_from(index_daily_bar_versions.outerjoin(receipt, and_(
+            raw.id == v.raw_payload_id, log.licence_id == v.licence_id,
+            raw.endpoint == ENDPOINT, log.endpoint_key == ENDPOINT_KEY,
+            log.dataset == DATASET, log.status == "done", log.http_status == 200,
+            log.finished_at <= v.seen_at, raw.fetched_at == v.seen_at,
+            raw.status.in_(("ok", "projected")), raw.fetched_at <= as_of,
+        )))
         .where(*visible, v.trade_date == selected)
         .distinct(v.code)
         .order_by(v.code, v.seen_at.desc())
@@ -424,6 +477,7 @@ def _index_daily_rows(
         {
             "code": row.code, "trade_date": row.trade_date, "close": row.close,
             "pre_close": previous.get(row.code), "fetched_at": row.seen_at,
+            "raw_amount_present": _raw_amount_present(row.body, row.trade_date),
             "amount": None, "volume": None, "is_suspended": False,
         }
         for row in rows
@@ -883,18 +937,17 @@ def _overview(
             card.t = _row_time(row, close_mode)
             if card.t is not None:
                 as_of_values.append(card.t)
+        key = f"market.indices.{card.security_code}"
         if card.price is None or card.t is None:
-            gaps.append(_gap(f"market.indices.{card.security_code}", "指数行情缺失。"))
-        elif card.change_pct is None or card.amount is None:
-            missing_fields = []
-            if card.change_pct is None:
-                missing_fields.append("前收/涨跌幅")
-            if card.amount is None:
-                missing_fields.append("成交额")
-            gaps.append(_gap(
-                f"market.indices.{card.security_code}",
-                "指数" + "、".join(missing_fields) + "未验证。",
-            ))
+            gaps.append(_gap(key, "指数行情缺失。"))
+            continue
+        if card.change_pct is None:
+            gaps.append(_gap(key, "指数前收/涨跌幅未验证。"))
+        if card.amount is None:
+            if row is None or _row_mapping(row).get("raw_amount_present") is not True:
+                gaps.append(_gap(key, "指数成交额原包字段缺失或异常。"))
+            elif card.change_pct is not None:
+                gaps.append(_gap(key, "指数成交额单位核实中。"))
     candidate = set(stock_codes)
     covered = candidate & set(by_code)
     covered_rows = [by_code[code] for code in sorted(covered)]
@@ -933,8 +986,11 @@ def _overview(
     gaps.append(_gap("market.regime", "F25/G-02 参数未批准，未生成市场环境结论。"))
     breadth_messages = []
     if bj_gate_applied:
-        breadth_messages.append("BJ 门闩待 T-A172 §10 可信证据")
-    elif breadth is None:
+        gate = "BJ 门闩待 T-A172 §10 可信证据"
+        if _pool_excludes_bj(conn, user_id, query_as_of):
+            gate += "（本人池无北交所标的，沪深口径照常统计）"
+        gaps.append(_gap("market.breadth.bj_gate", gate))
+    if breadth is None:
         breadth_messages.append("没有具备完整比较字段的同批次股票。")
     if breadth is not None and breadth.missing_change:
         breadth_messages.append(f"{breadth.missing_change} 行缺涨跌幅比较值，未计入涨跌家数")
