@@ -501,12 +501,15 @@ def financial_wire(
     from app.ingest import income_statement_raw
 
     monkeypatch.chdir(tmp_path)
-    paths = tmp_path / "var"
-    paths.mkdir()
+    paths = tmp_path / "halt"
+    paths.mkdir(exist_ok=True)
     receipts = tmp_path / "receipts"
-    receipts.mkdir()
+    receipts.mkdir(exist_ok=True)
     monkeypatch.setattr(
         income_statement_raw, "AUTHORIZATION", receipts / "mairui-financial-income.json"
+    )
+    monkeypatch.setattr(
+        income_statement_raw, "HALT", paths / "mairui-financial-income.HALTED"
     )
     world.now = at(world.now.astimezone(BEIJING).date().isoformat(), "17:00")
     user, licence = world.owner()
@@ -605,7 +608,7 @@ def test_capture_refusals_leave_wire_and_budget_empty(
     if condition == "stop":
         daily_lists.STOP.touch()
     elif condition == "halt":
-        (w.paths / "balance_raw.HALT").touch()
+        (w.paths / "mairui-financial-balance.HALTED").touch()
     elif condition == "pause":
 
         def paused() -> None:
@@ -667,9 +670,9 @@ def test_batch_budget_is_durable_and_uncertain_result_latches_only_its_dataset(
     w.reply = lambda _: ("unknown", b"")
     rc, lines = w.run_all("capture", "--dataset", "cashflow", "--codes", f"{CODE},{OTHER}")
     assert rc == 1 and "uncertain_network_result" in lines[-1]
-    assert (w.paths / "cashflow_raw.HALT").read_bytes() == b"uncertain_network_result"
-    assert not (w.paths / "balance_raw.HALT").exists()
-    assert not (w.paths / "capital_raw.HALT").exists()
+    assert (w.paths / "mairui-financial-cashflow.HALTED").read_bytes() == b"uncertain_network_result"
+    assert not (w.paths / "mairui-financial-balance.HALTED").exists()
+    assert not (w.paths / "mairui-financial-capital.HALTED").exists()
     assert w.calls == [
         (f"/hsstock/financial/balance/{CODE}/", ""),
         (f"/hsstock/financial/cashflow/{CODE}/", ""),
@@ -689,18 +692,28 @@ def test_four_datasets_default_authorization_paths_and_rejection(
         assert income_statement_raw.authorization_path(kind) == Path(
             f"/run/aia/receipts/mairui-financial-{kind}.json"
         )
-    # Legacy relative path var/<dataset>_raw.auth.json is NOT accepted when mounted receipt is absent.
+        assert income_statement_raw._halt_path(kind) == Path(
+            f"/run/aia/state/halt/mairui-financial-{kind}.HALTED"
+        )
+    # Legacy relative paths var/<dataset>_raw.{auth.json,HALT} are NOT accepted when mounted files are absent.
     monkeypatch.chdir(tmp_path)
     legacy_dir = tmp_path / "var"
     legacy_dir.mkdir()
     receipts_dir = tmp_path / "receipts"
     receipts_dir.mkdir()
+    halt_dir = tmp_path / "halt"
+    halt_dir.mkdir()
     monkeypatch.setattr(
         income_statement_raw, "AUTHORIZATION", receipts_dir / "mairui-financial-income.json"
+    )
+    monkeypatch.setattr(
+        income_statement_raw, "HALT", halt_dir / "mairui-financial-income.HALTED"
     )
     monkeypatch.setattr(income_statement_raw.daily_bars, "_receipt_permission_ok", Path.is_file)
     for kind in ("balance", "cashflow", "capital"):
         (legacy_dir / f"{kind}_raw.auth.json").write_text("{}", encoding="utf-8")
+        (legacy_dir / f"{kind}_raw.HALT").write_text("legacy", encoding="utf-8")
+        assert not income_statement_raw._halt_path(kind).exists()
         with pytest.raises(income_statement_raw.IncomeStatementError) as exc:
             income_statement_raw.scope(kind)
         assert "income_statement_scope_missing" in str(exc.value)

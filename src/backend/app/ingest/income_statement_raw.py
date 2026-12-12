@@ -157,7 +157,9 @@ def _kind(dataset_kind: DatasetKind) -> str:
 
 
 def _halt_path(dataset_kind: DatasetKind) -> Path:
-    return HALT if dataset_kind == "income" else Path("var") / f"{dataset_kind}_raw.HALT"
+    if dataset_kind == "income":
+        return HALT
+    return HALT.parent / f"mairui-financial-{dataset_kind}.HALTED"
 
 
 @dataclass(frozen=True)
