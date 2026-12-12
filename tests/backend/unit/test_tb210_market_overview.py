@@ -488,6 +488,19 @@ def test_no_licence_and_future_rows_are_unavailable_with_public_cards() -> None:
     assert future.data_status is DataStatus.UNAVAILABLE and future.breadth is None
 
 
+@pytest.fixture
+def verified_previous_index(monkeypatch: pytest.MonkeyPatch) -> None:
+    # These stale cases require a complete index component, including its own receipt.
+    def versions(conn: Connection, codes: tuple[str, ...], *_: object) -> list[dict[str, object]]:
+        return [
+            dict(bar._mapping, raw_amount_present=True)
+            for bar in conn.daily_rows if bar._mapping["code"] in codes
+        ]
+
+    monkeypatch.setattr("app.aggregates.market_overview._index_daily_rows", versions)
+
+
+@pytest.mark.usefixtures("verified_previous_index")
 @pytest.mark.parametrize("session", [MarketSession.PRE_OPEN, MarketSession.NON_TRADING_DAY])
 def test_pre_open_and_non_trading_use_previous_final_bar_as_stale(
     session: MarketSession,
@@ -514,6 +527,7 @@ def test_pre_open_and_non_trading_use_previous_final_bar_as_stale(
     assert result.basis.observed_date == previous
 
 
+@pytest.mark.usefixtures("verified_previous_index")
 def test_after_final_deadline_uses_previous_final_bar_as_stale() -> None:
     previous = DAY - dt.timedelta(days=1)
     result = overview(
@@ -717,7 +731,8 @@ def test_pit_reads_only_current_licence_and_excludes_future_and_unbound_rows() -
     ]
     result = overview(Connection(quotes=quotes), dt.datetime(2031, 2, 3, 10, 1, tzinfo=BEIJING))
     assert (
-        result.indices[0].amount == "100.00"
+        result.indices[0].amount is None
+        and result.indices[0].t == same_ts
         and result.basis is not None
         and result.basis.observed == 2
     )

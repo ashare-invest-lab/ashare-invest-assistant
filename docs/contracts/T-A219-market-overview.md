@@ -68,7 +68,7 @@ RegimePositionRange { min_pct: string(decimal), max_pct: string(decimal) }
 | 指数代码、名称 | `market.securities.code/name`，且 `type='index'` | 同左 | 清单来自后端配置，配置只确定展示卡，不证明有行情。 |
 | 指数 `price` | `market.quotes_snapshot.price` | `market.daily_bars.close`，`adj_type='none'` | 盘中行必须有 `source='mairui'` 且绑定本人证书。当前 `quotes_snapshot` 没有 `source`、`source_licence_id` 列，均为须迁移，未验证。 |
 | 指数 `change_pct` | `market.quotes_snapshot.pct_change` | 由 `daily_bars.close` 和 `daily_bars.pre_close` 以 Decimal 计算，或使用来源已给的同日涨跌幅 | 不用浮点容差。日线 `pre_close` 已有列，但旧行可能为空。 |
-| 指数 `amount` | `market.quotes_snapshot.payload` 中的来源成交额字段 | `market.daily_bars.amount` | `quotes_snapshot` 没有独立 `volume/amount` 列，payload 字段映射和单位均为须迁移，未验证。未知时为 null。 |
+| 指数 `amount` | 普通盘中报价不提供已核指数金额，返回 `null` | 仅取 §6.1 所选指数版本关联的本人同证原包 `a` | 仅四只已核沪指按倍率 1 输出元值。普通日线与报价金额均不得回填，缺口按 §6.1 披露。 |
 | 指数 `t` | `market.quotes_snapshot.ts` | 交易日 15:00（北京时间）的收盘行情时点 | `fetched_at` 只用于 PIT 可见性，不替代行情时点。 |
 | 宽度上涨/下跌 | 普通路径取有限的规范列 `quotes_snapshot.pct_change`，仅在该列为空或非有限时回退到 payload 同名 `pct_change`（`_row_metrics`），不使用 payload 前收推导涨跌幅。`mairui.ssjy_all` 全市场路径（`_tally` 的 `full_market`）只取有限的规范列 `pct_change`，不回退 payload。 | `daily_bars.close` 与 `pre_close` 均有限且 `pre_close` 严格大于 0 时，由 `daily_change_pct` 用 Decimal 计算。前收为空、非有限或小于等于 0 时视为缺比较值。 | 盘中只用同一批次、同一知识时点的行。缺比较值的成交行在有 `breadth` 时计入 `breadth.missing_change`，不计入 `basis.missing`、平盘或比例分母。 |
 | 宽度平盘 | 同上 | `daily_bars.close = pre_close` | 仅 Decimal 精确相等。缺失不是平盘。 |
@@ -92,7 +92,7 @@ RegimePositionRange { min_pct: string(decimal), max_pct: string(decimal) }
 
 `basis.source` 记录本次市场快照实际采用的来源标签，`basis.snapshot_id` 只引用该响应可见的 `data_snapshots.id`。来源或快照证据缺失时二者为 `null`，并给既有 `no_source`，不以零或应用版本填充。盘中批次的知识截止为同一 `batch_id` 的 `max(fetched_at)`，收盘知识截止为所选 T* 日线批次的可见 `fetched_at`。查询只接受不晚于 `query_as_of` 的证据。
 
-逐组件来源固定如下：指数卡的价格、涨跌幅和成交额来自同一可见批次的 `quotes_snapshot`，或收盘模式的同一 T* `daily_bars`。宽度方向计数只用同一批次资格池合格成交成员的比较字段。`turnover_total` 只累加该批次合格成员的 `amount`。任一组件缺少来源、批次、知识截止或单位证据时，该组件字段为 `null` 并给 `market.<component>/no_source`，不得补零、跨批次拼接或从其他组件反推。
+指数卡可从普通行情回退价格、涨跌幅和行情时点。成交额是例外，仅采用收盘指数专口同证同日原包通过字段与单位校验的值。盘中或缺少专口记录时成交额为空，价格和时点齐全时披露原包缺口，仅在原包有效且单位待核、涨跌幅齐全时折叠单位提示。宽度方向计数只用同一批次资格池合格成交成员的比较字段。`turnover_total` 只累加该批次合格成员的 `amount`。任一组件缺少来源、批次、知识截止或单位证据时，该组件字段为 `null` 并给 `market.<component>/no_source`，不得补零、跨批次拼接或从其他组件反推。
 
 MK-03 验收（按入口）：
 

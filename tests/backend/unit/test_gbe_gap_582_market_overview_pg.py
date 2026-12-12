@@ -231,17 +231,63 @@ def test_market_overview_index_null_fields_emit_one_gap_per_code(
     assert incomplete.price is incomplete.change_pct is incomplete.amount is None
     assert incomplete.t == NOW  # Proves that the persisted row participated in the batch.
     assert complete.security_code == COMPLETE_INDEX
-    assert all(
-        field is not None for field in (complete.price, complete.change_pct, complete.amount)
-    )
+    assert complete.price is not None and complete.change_pct is not None
+    assert complete.amount is None
     assert complete.t == NOW
     assert [gap for gap in result.gaps if gap.key.startswith("market.indices.")] == [
         Gap(
             key=f"market.indices.{INCOMPLETE_INDEX}",
             reason=GapReason.NO_SOURCE,
             message="指数行情缺失。",
-        )
+        ),
+        Gap(
+            key=f"market.indices.{COMPLETE_INDEX}",
+            reason=GapReason.NO_SOURCE,
+            message="指数成交额原包字段缺失或异常。",
+        ),
     ]
+
+
+@pytest.mark.parametrize("session", [MarketSession.MORNING, MarketSession.CLOSED])
+def test_missing_index_receipt_never_uses_ordinary_amount(
+    pg_engine: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, session: MarketSession,
+) -> None:
+    # 会让它失败的错误实现：把普通日线或盘中报价的正金额当作已核指数原包。
+    sh, sz = "999991.SH", "999994.SZ"
+    monkeypatch.setattr(
+        "app.aggregates.market_overview.VERIFIED_INDEX_AMOUNT_CNY_CODES", frozenset({sh}),
+    )
+    clock = MarketClock(trade_date=NOW.date(), session=session)
+    closed = session == MarketSession.CLOSED
+    now = NOW.replace(hour=10) if closed else NOW
+    with pg_engine.begin() as conn:
+        owner, licence = seed_owner(conn)
+        batch = uuid4()
+        for code in (sh, sz):
+            seed_security(conn, code)
+            if closed:
+                conn.execute(insert(daily_bars).values(
+                    code=code, trade_date=now.date(), adj_type="none", source="mairui",
+                    source_licence_id=licence, fetched_at=now, pre_close=100, close=101,
+                    amount=100, volume=1, is_suspended=False,
+                ))
+            elif code == sz:
+                # Ordinary payloads can restore a missing change, never the amount.
+                conn.execute(insert(quotes_snapshot).values(
+                    code=code, ts=now, fetched_at=now, source="mairui", source_licence_id=licence,
+                    batch_id=batch, price=101, payload={"pct_change": "1", "amount": "100"},
+                ))
+            else:
+                seed_quote(conn, licence, code, batch)
+    result = read_three_entries(pg_engine, owner, monkeypatch, tmp_path, now=now, clock=clock)
+    assert {card.security_code for card in result.indices} == {sh, sz}
+    for card in result.indices:
+        assert card.price is not None and card.change_pct is not None and card.t is not None
+        assert card.amount is None
+        assert [gap for gap in result.gaps if gap.key == f"market.indices.{card.security_code}"] == [
+            Gap(key=f"market.indices.{card.security_code}", reason=GapReason.NO_SOURCE,
+                message="指数成交额原包字段缺失或异常。"),
+        ]
 
 
 @pytest.mark.parametrize("with_card", [True, False], ids=["with-card", "empty-card-list"])

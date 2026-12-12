@@ -597,23 +597,24 @@ def _daily_rows(
     return list(chosen.values())
 
 
+def _price_change(row: object, close_mode: bool) -> tuple[Decimal | None, Decimal | None]:
+    if close_mode:
+        price = _decimal(_row_value(row, "close"))
+        return price, daily_change_pct(price, _decimal(_row_value(row, "pre_close")))
+    change = _decimal(_row_value(row, "pct_change"))
+    if change is None:
+        change = _decimal(_payload(row, "pct_change"))
+    return _decimal(_row_value(row, "price")), change
+
+
 def _row_metrics(
     row: object, close_mode: bool
 ) -> tuple[Decimal | None, Decimal | None, Decimal | None, bool | None, Decimal | None]:
-    price = _decimal(_row_value(row, "close")) if close_mode else _decimal(_row_value(row, "price"))
-    if close_mode:
-        previous = _decimal(_row_value(row, "pre_close"))
-        change = daily_change_pct(price, previous)
-        volume = _decimal(_row_value(row, "volume"))
-        amount = _decimal(_row_value(row, "amount"))
-        suspended = _row_value(row, "is_suspended")
-    else:
-        change = _decimal(_row_value(row, "pct_change"))
-        volume = _decimal(_row_value(row, "volume"))
-        amount = _decimal(_row_value(row, "amount"))
-        suspended = _row_value(row, "is_suspended")
-        if change is None:
-            change = _decimal(_payload(row, "pct_change"))
+    price, change = _price_change(row, close_mode)
+    volume = _decimal(_row_value(row, "volume"))
+    amount = _decimal(_row_value(row, "amount"))
+    suspended = _row_value(row, "is_suspended")
+    if not close_mode:
         if volume is None:
             volume = _decimal(_payload(row, "volume"))
         if amount is None:
@@ -967,12 +968,14 @@ def _overview(
     by_code = {str(_row_value(row, "code")): row for row in rows}
     as_of_values = [observation.data_as_of] if observation is not None else []
     for card in cards:
-        row = index_by_code.get(card.security_code, by_code.get(card.security_code))
+        # Ordinary quotes can supply prices, never evidence of index amount units.
+        index_row = index_by_code.get(card.security_code)
+        row = index_row if index_row is not None else by_code.get(card.security_code)
         if row is not None:
-            price, change, amount, _suspended, _volume = _row_metrics(row, close_mode)
+            price, change = _price_change(row, close_mode)
             card.price = _text(price)
             card.change_pct = change_pct_text(change)
-            card.amount = _text(amount)
+            card.amount = _text(index_row["amount"]) if index_row is not None else None
             card.t = _row_time(row, close_mode)
             if card.t is not None:
                 as_of_values.append(card.t)
@@ -983,7 +986,7 @@ def _overview(
         if card.change_pct is None:
             gaps.append(_gap(key, "指数前收/涨跌幅未验证。"))
         if card.amount is None:
-            if row is None or _row_mapping(row).get("raw_amount_present") is not True:
+            if index_row is None or index_row.get("raw_amount_present") is not True:
                 gaps.append(_gap(key, "指数成交额原包字段缺失或异常。"))
             elif card.change_pct is not None:
                 gaps.append(_gap(key, "指数成交额单位核实中。"))

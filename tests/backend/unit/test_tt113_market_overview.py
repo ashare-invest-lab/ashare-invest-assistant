@@ -1082,7 +1082,7 @@ def test_fixture_connection_does_not_infer_owner_licence_from_market_facts() -> 
     ],
 )
 def test_market_overview_nontrading_and_preopen_use_stale_close(
-    world: OverviewState, session: MarketSession, trade_date: dt.date
+    world: OverviewState, session: MarketSession, trade_date: dt.date, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     world.licence = LICENCE_A
     world.clock = aggregate_models.MarketClock(
@@ -1133,6 +1133,13 @@ def test_market_overview_nontrading_and_preopen_use_stale_close(
             kind="index",
         ),
     ]
+    # Without a dedicated receipt the old batch is incomplete, even with an amount.
+    incomplete = get_overview(world)
+    assert incomplete["data_status"] == "partial"
+    assert incomplete["indices"][0]["amount"] is None
+    # Preserve the stale-only case with a verified previous index version.
+    version = dict(vars(world.facts[1]), trade_date=previous_trade_date, raw_amount_present=True)
+    monkeypatch.setattr(market_overview, "_index_daily_rows", lambda *_: [version])
     payload = get_overview(world)
     require_component(
         payload,
