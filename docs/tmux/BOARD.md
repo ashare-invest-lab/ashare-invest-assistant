@@ -995,3 +995,5 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 11:55 MST｜CI-RED-984｜BLOCK｜#984@3d73eef0 secret-scan 成功，ci 首轮 backend-shard (3) 失败，汇总随红。ai.3 独查失败项，未送签｜https://github.com/ashare-invest-lab/ashare-invest-assistant/actions/runs/49009962673/job/150746601075
 - 2026-12-12 11:55 MST｜ANN-984-VERIFY-PREP｜DONE｜已备非作者走查清单，无有效依据分支与空包、筛选空的夹具范围分别记录｜done/IDLE-FILL-1212/ann-verify-prep-ai4.md
 - 2026-12-12 11:55 MST｜POSTCLOSE-FIX2-PLAN-AI3｜WIP｜已用隔离虚构数据复现可见性、代理和重定向问题，禁止旧脚本用于实产，FIX2 按同一判据复核｜done/IDLE-FILL-1212/postclose-fix2-plan-ai3.md
+- 2026-12-12 11:58 MST｜CI-WATCH-984-R2｜WIP｜同头 3d73eef0 首轮分片 3 在建库阶段 ObjectInUse，1781 项通过、无断言失败。ai.3 仅重跑失败项一次，GitHub 已排队，ai.6 续盯｜https://github.com/ashare-invest-lab/ashare-invest-assistant/actions/runs/49009962673
+- 2026-12-12 11:58 MST｜POSTCLOSE-FIX2｜WIP｜原席读文件停滞，已确认停止改动，ai.0 在独立目录接手，ai.3 保留原反例复验；旧脚本禁用于实产｜done/IDLE-FILL-1212/postclose-fix2-ai0/
