@@ -1,3 +1,4 @@
+import { ResearchNotice } from '../signals/LifecycleBadge';
 import { labelOf } from '../../lib/explanations';
 import { useState } from 'react';
 import { Link } from 'react-router';
@@ -36,7 +37,7 @@ export function StrategiesPage() {
   const accountId = accounts.data?.items[0]?.id ?? null;
   const runnable = (t: StrategyTemplate) => RUNNABLE.includes(t.current_version.lifecycle) && t.horizons.length > 0;
   const instOf = (t: StrategyTemplate): StrategyInstance | undefined =>
-    iq.data.items.find((x) => x.strategy_id === t.id && x.scope === 'account' && x.account_id === accountId && x.status !== 'archived');
+    iq.data.items.find((x) => !x.shadow_research && x.strategy_id === t.id && x.scope === 'account' && x.account_id === accountId && x.status !== 'archived');
 
   const toggle = (t: StrategyTemplate, next: boolean) => {
     setWarnings([]);
@@ -67,6 +68,11 @@ export function StrategiesPage() {
     <div className="page-scroll" data-testid="strategies-page">
       <div className="page">
         <h2 className="page-title">策略库</h2>
+        {iq.data.items.filter((x) => x.shadow_research).map((x, i, items) => (
+          <div key={x.id} id={items.findIndex((y) => y.strategy_key === x.strategy_key) === i ? `shadow-${x.strategy_key}` : undefined}>
+            <ResearchNotice item={x} security={x.name ?? undefined} />
+          </div>
+        ))}
         <p className="muted">
           每个模板在主账户上启用后，每日按规则生成候选信号；模拟中的版本仅作模拟跟踪。
           {' '}<Link to="/strategy-cards" data-testid="strategies-cards-entry">阅读策略知识卡 ›</Link>

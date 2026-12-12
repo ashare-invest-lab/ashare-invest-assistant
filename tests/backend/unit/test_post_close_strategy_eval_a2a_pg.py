@@ -907,3 +907,407 @@ def test_t5_expanded_version_set_aggregates_and_daily_analysis_does_not_duplicat
         r["state"] == "gate_rejected" and r["key"][2] == str(new)
         for r in downgraded["receipts"]
     )
+
+
+@pytest.mark.parametrize("prior_formal", [False, True])
+def test_shadow_owned_card_evaluation(world: World, prior_formal: bool) -> None:
+    # 会让它失败的错误实现：假卡空规则通过授权，清仓未补挂，或用未来余额计算仓位。
+    from app.api.v1.candidate_signals import signal_out
+    from app.api.v1.instances import instance_out
+    from app.cli.seed_shadow_strategies import (
+        disable_shadow_strategies,
+        enable_shadow_strategies,
+    )
+    from app.db.tables.accounts import broker_position_snapshots, holdings, trades
+    from app.db.tables.signals import plan_drafts
+    from app.strategy.cards.preflight import feature_registry
+    from app.strategy.cards.source_reviews import load_reviews, persist_reviews
+    from app.strategy.runtime import shadow_access
+    from app.suggestions.service import summary, view
+
+    code = CODES[0]
+    first = DAY - dt.timedelta(days=31)
+    _clock(world.monkeypatch, DAY)
+    days = [first + dt.timedelta(days=i) for i in range(32)]
+    with world.engine.begin() as conn:
+        owner, account = _owner(conn)
+        if prior_formal:
+            formal = _mount(conn, owner, account, code)
+            _snapshot(conn, owner)
+            daily.analyze(conn, world.settings, owner, DAY, "user", latest_policy(conn))
+            original = conn.execute(select(suggestions)).one()
+            assert original.status == "active"
+            conn.execute(
+                update(strategy_instances)
+                .where(strategy_instances.c.strategy_version_id == formal)
+                .values(status="paused", paused_by="user")
+            )
+        licence = _owned_licence(conn, owner)
+        enable_shadow_strategies(conn, owner)
+        registry = feature_registry(
+            (ROOT / "docs/strategies/feature_spec.md").read_text()
+        )
+        persist_reviews(
+            conn,
+            registry,
+            load_reviews(
+                registry,
+                (ROOT / "docs/strategies/T-R18_source_matrix.yaml").read_text(),
+            ),
+        )
+        conn.execute(
+            insert(trading_calendar), [{"date": d, "is_open": True} for d in days[:-2]]
+        )
+        conn.execute(
+            update(trading_calendar).values(
+                source="reference", first_seen_at=CLOSE, fetched_at=CLOSE
+            )
+        )
+        conn.execute(
+            update(securities)
+            .where(securities.c.code == code)
+            .values(
+                list_date=first,
+                list_date_basis="listing",
+                master_source="exchange",
+                master_as_of=CLOSE,
+            )
+        )
+        for day in days:
+            price = 24 if day < DAY else 12
+            conn.execute(
+                insert(daily_bars).values(
+                    code=code,
+                    trade_date=day,
+                    adj_type="none",
+                    source="mairui",
+                    source_licence_id=licence,
+                    is_suspended=False,
+                    open=price,
+                    high=price,
+                    low=price,
+                    close=price,
+                    volume=100,
+                    amount=100 * price,
+                    pre_close=price,
+                    fetched_at=dt.datetime.combine(day, dt.time(17, 15), daily.BEIJING),
+                )
+            )
+        conn.execute(
+            insert(pipeline_runs).values(
+                kind="daily_batch",
+                step="daily_bars.fetch",
+                run_date=DAY,
+                status="ok",
+                started_at=CLOSE - dt.timedelta(minutes=15),
+                finished_at=CLOSE,
+                stats={"user_id": str(owner)},
+            )
+        )
+        seen = CLOSE - dt.timedelta(minutes=14)
+        package = persist_jnfh(
+            conn,
+            owner,
+            licence,
+            code,
+            DAY,
+            _json([_event(DAY, first, give=10, send=0)]),
+            seen,
+        )
+        assert persist_hfq(
+            conn,
+            owner,
+            licence,
+            code,
+            DAY,
+            first,
+            _json([_bar(day, "24", code) for day in days]),
+            seen,
+        )
+        for i, (side, qty) in enumerate([("buy", 200), ("sell", 100), ("buy", 300)]):
+            conn.execute(
+                insert(trades).values(
+                    user_id=owner,
+                    account_id=account,
+                    security_code=code,
+                    trade_date=first,
+                    side=side,
+                    quantity=qty,
+                    price=24,
+                    source="manual",
+                    created_at=CLOSE + dt.timedelta(minutes=i - 1),
+                )
+            )
+        conn.execute(
+            insert(holdings).values(
+                account_id=account,
+                security_code=code,
+                quantity=100,
+                avg_cost=24,
+                rebuilt_at=CLOSE,
+            )
+        )
+        for n in (1, 2):
+            conn.execute(
+                insert(broker_position_snapshots).values(
+                    account_id=account,
+                    as_of=CLOSE,
+                    created_at=CLOSE + dt.timedelta(minutes=n - 1),
+                    total_assets_ref=2400 if n == 1 else 0,
+                    version_no=n,
+                )
+            )
+    produce_vendor_close(
+        world.engine,
+        owner=owner,
+        licence=licence,
+        code=code,
+        start=first,
+        anchor=DAY,
+        package=package,
+    )
+    cfg = world.settings.model_copy(
+        update={"shadow_eval_user_ids": (owner,), "daily_bars_source": "mairui"}
+    )
+    world.monkeypatch.setattr("app.config.get_settings", lambda: cfg)
+    with world.engine.begin() as conn:
+        source, _ = prepare_owned_snapshot(conn, owner, DAY, now=CLOSE)
+        assert source
+        raw = source.items["instruments"][0]
+        assert float(raw["position_weight"]["value"]) == 0.5
+        assert len(raw["lots"]) == 1 and int(float(raw["lots"][0]["qty"])) == 100
+        assert any(
+            r["feature_key"] == "f.list_days" and r["value"] == 32
+            for r in raw["shadow_scalars"]
+        )
+        from decimal import Decimal
+
+        from app.aggregates.market_limits import VerifiedLimitDay
+        from app.reports.index_regime import IndexRegime, MarketRegime
+
+        with world.monkeypatch.context() as m, conn.begin_nested() as save:
+            proof = VerifiedLimitDay(
+                Decimal(12),
+                Decimal(11),
+                Decimal(12),
+                Decimal(10),
+                DAY,
+                1,
+                None,
+                CLOSE,
+                "main",
+                Decimal(10),
+            )
+            m.setattr(
+                "app.aggregates.market_limits.verified_limit_days",
+                lambda *a, **kw: {code: proof},
+            )
+            m.setattr(
+                "app.reports.index_regime.read",
+                lambda *a: IndexRegime(value=MarketRegime.RANGE, available_at=CLOSE),
+            )
+
+            def read_raw() -> dict[str, Any]:
+                frozen, _ = prepare_owned_snapshot(conn, owner, DAY, now=CLOSE)
+                assert frozen
+                return frozen.items["instruments"][0]
+
+            vals = {r["feature_key"]: r["value"] for r in read_raw()["shadow_scalars"]}
+            assert vals["f.market_regime_idx"] == "range"
+            assert (
+                vals["f.limit_locked_up"] is True
+                and vals["f.limit_locked_down"] is False
+            )
+            conn.execute(
+                insert(broker_position_snapshots).values(
+                    account_id=account,
+                    version_no=3,
+                    as_of=CLOSE,
+                    created_at=CLOSE,
+                    total_assets_ref=0,
+                )
+            )
+            assert "position_weight" not in read_raw()
+            conn.execute(update(holdings).values(rebuilt_at=SLOT))
+            assert "entry" not in read_raw()
+            conn.execute(
+                update(daily_bars)
+                .where(daily_bars.c.trade_date == DAY)
+                .values(is_suspended=None)
+            )
+            assert not any(
+                r["feature_key"].startswith("f.limit")
+                for r in read_raw()["shadow_scalars"]
+            )
+            save.rollback()
+        results = []
+        evaluate = daily.evaluate_payload
+
+        def capture(*args: Any, **kwargs: Any) -> Any:
+            result = evaluate(*args, **kwargs)
+            results.append(result)
+            return result
+
+        world.monkeypatch.setattr(daily, "evaluate_payload", capture)
+        run = daily.strategy_eval(conn, cfg, owner, DAY, "user", latest_policy(conn))
+        assert run and len(results) == 6, (
+            [r.get("reason") for r in run["receipts"]] if run else []
+        )
+        assert any(r["state"] == "archived" for r in run["receipts"])
+        assert any("f.main_net_20d" in r.get("gaps", []) for r in run["receipts"])
+        assert all(r["frame"]["context"]["ctx.cost_price_qfq"] == 12 for r in results)
+        assert all(
+            r["frame"]["context"]["ctx.position_weight"] * 2 == 1 for r in results
+        )
+        swing = next(r for r in results if "f.main_net_20d" in r["inputs_missing"])
+        assert [
+            (r["rule_id"], r["passed"])
+            for r in swing["rule_refs"]
+            if r["rule_id"] in ("A1", "C2")
+        ] == [("A1", None), ("C2", None)]
+        assert conn.scalar(select(func.count()).select_from(plan_drafts)) == 0
+        assert any(
+            any(g["key"] == "f.main_net_20d" for g in signal_out(conn, row)["gaps"])
+            for row in conn.execute(
+                select(
+                    candidate_signals,
+                    candidate_signals.c.state.label("effective_state"),
+                )
+            )
+        )
+        from app.db.tables.notify import notifications
+        from app.db.tables.signals import non_executable_reasons
+
+        assert not conn.scalar(select(func.count()).select_from(notifications))
+        if prior_formal:
+            assert (
+                conn.scalar(select(suggestion_threads.c.current_suggestion_id))
+                == original.id
+            )
+            assert conn.execute(select(suggestions)).one() == original
+            assert not conn.scalar(
+                select(func.count())
+                .select_from(non_executable_reasons)
+                .where(non_executable_reasons.c.code == "STRATEGY_CONFLICT")
+            )
+            return
+        sig = conn.execute(
+            select(
+                candidate_signals, candidate_signals.c.state.label("effective_state")
+            )
+        ).first()
+        assert sig and signal_out(conn, sig)["shadow_research"]
+        inst = conn.execute(
+            select(strategy_instances).where(strategy_instances.c.id == sig.instance_id)
+        ).one()
+        assert instance_out(conn, inst)["shadow_research"]
+        assert shadow_access(conn, owner, sig.instance_id, sig.strategy_version_id) == (
+            True,
+            True,
+        )
+        sug = conn.execute(select(suggestions)).one()
+        assert summary(sug, conn)["actions"][0]["shadow_research"]
+        from types import SimpleNamespace
+
+        from app.api.v1 import suggestions as api
+
+        assert not shadow_access(
+            conn, uuid.uuid4(), sig.instance_id, sig.strategy_version_id
+        )[1]
+        with world.monkeypatch.context() as m:
+            m.setattr("app.config.get_settings", lambda: world.settings)
+            assert signal_out(conn, sig)["state"] == "blocked"
+            assert summary(sug, conn)["executability_status"] == "blocked"
+        disable_shadow_strategies(conn, owner)
+        assert disable_shadow_strategies(conn, owner) == 0
+        assert signal_out(conn, sig)["state"] == "blocked"
+        assert view(sug, conn)["executability"]["status"] == "blocked"
+        assert summary(sug, conn)["executability_status"] == "blocked"
+
+    auth = SimpleNamespace(user_id=owner)
+    assert (
+        api.detail(sug.id, auth, world.engine)["executability"]["status"] == "blocked"
+    )
+    assert (
+        api.chain(sug.id, auth, world.engine)[0]["executability"]["status"] == "blocked"
+    )
+    page = SimpleNamespace(limit=10, cursor=None)
+    assert (
+        api.listing(auth, world.engine, cfg, page)["items"][0]["executability_status"]
+        == "blocked"
+    )
+
+
+def test_marked_admin_never_enters_daily_analysis_or_intraday(world: World) -> None:
+    # 会让它失败的错误实现：仅按版本拒绝，交接时漏掉实例标记，或允许管理员模拟绕过。
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from app.cli.seed_shadow_strategies import (
+        disable_shadow_strategies,
+        enable_shadow_strategies,
+    )
+    from app.db.tables.notify import notifications
+    from app.intraday import engine as intraday
+    from app.strategy.runtime import SHADOW_BATCH
+
+    with world.engine.begin() as conn:
+        owner, account = _owner(conn, role="admin")
+        licence = _owned_licence(conn, owner)
+        formal = _mount(conn, owner, account, CODES[0])
+        conn.execute(
+            update(strategy_instances).values(
+                risk_settings_snapshot={"shadow_batch": SHADOW_BATCH}
+            )
+        )
+        enable_shadow_strategies(conn, owner)
+        snap = _snapshot(conn, owner)
+        daily.analyze(conn, world.settings, owner, DAY, "admin", latest_policy(conn))
+        assert _business(conn) == (0, 0, 0)
+        assert all(
+            not r.get("security_code")
+            for r in daily.replay_strategy_eval(
+                conn, world.settings, owner, DAY, "admin"
+            )["receipts"]
+        )
+        holder = SimpleNamespace(user_id=owner, id=None, role="admin")
+        event = SimpleNamespace(
+            input_snapshot_id=snap, strategy_version_id=formal, security_code=CODES[0]
+        )
+        rows = conn.execute(select(strategy_instances)).all()
+        assert intraday.matching(conn, event, holder, rows) == []
+        event.strategy_version_id = next(
+            i.strategy_version_id for i in rows if i.strategy_version_id != formal
+        )
+        assert intraday.matching(conn, event, holder, rows) == []
+    m = world.monkeypatch
+    m.setattr(intraday, "session", lambda *_: True)
+    m.setattr(intraday, "universe", lambda *_: {CODES[0]})
+    m.setattr(
+        intraday,
+        "source",
+        lambda *_: SimpleNamespace(items={"quote": {"t": SLOT.isoformat()}}),
+    )
+    evaluate = Mock(side_effect=AssertionError("shadow_intraday_evaluation"))
+    m.setattr(intraday, "evaluate", evaluate)
+    message = SimpleNamespace(
+        licence_id=licence,
+        codes=[CODES[0]],
+        published_at=SLOT,
+        quote_ts_max=SLOT,
+        tick_id=SLOT.strftime("%Y%m%dT%H%M%S"),
+    )
+    assert intraday.compute(world.settings, message) == []
+    evaluate.assert_not_called()
+    assert world.redis.llen(jobs.QUEUE_KEY) == 0
+    with world.engine.begin() as conn:
+        assert conn.scalar(select(func.count()).select_from(notifications)) == 0
+        assert disable_shadow_strategies(conn, owner) == 2
+        assert (
+            conn.scalar(
+                select(strategy_instances.c.status).where(
+                    strategy_instances.c.strategy_version_id == formal
+                )
+            )
+            == "active"
+        )

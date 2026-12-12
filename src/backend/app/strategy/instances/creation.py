@@ -313,6 +313,11 @@ def patch(
     conn: Connection, user_id: uuid.UUID, instance_id: uuid.UUID, changes: dict[str, Any]
 ) -> Row[Any]:
     row = owned(conn, user_id, instance_id, lock=True)
+    if is_shadow_marked(
+        version_owned(conn, user_id, row.derived_strategy_version_id or row.strategy_version_id),
+        row,
+    ):
+        raise AppError(ErrorCode.STRATEGY_VERSION_NOT_RUNNABLE)
     if row.status == "archived":
         raise AppError(ErrorCode.IMMUTABLE_RESOURCE)
     if not changes:

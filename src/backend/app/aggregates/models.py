@@ -83,6 +83,8 @@ class TerminalQuote(Model):
 
 
 class SummaryAction(Model):
+    shadow_research: bool | None = Field(default=None, exclude_if=lambda v: v is None)
+    data_as_of: dt.datetime | None = Field(default=None, exclude_if=lambda v: v is None)
     strategy_key: str
     strategy_name: str
     action: e.Action

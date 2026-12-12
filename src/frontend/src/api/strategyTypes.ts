@@ -53,6 +53,8 @@ export interface StrategyInstanceCreated { id: Uuid; status: 'active'; derived_s
 
 /** §5.1 StrategyInstance（v0.2.7 完整结构）：version/lifecycle/risk_level 指实际运行的版本（有派生版本时为派生版本） */
 export interface StrategyInstance {
+  shadow_research?: boolean;
+  as_of_date?: string;
   id: Uuid;
   strategy_id: Uuid;
   strategy_key: string;

@@ -828,6 +828,9 @@
 | `engine_policy` | `{version_no: int, content_sha256: string} \| null` | T-A16：生成时所用的 engine_policy 版本；只有非引擎产物（如手工合成建议）为 `null` |
 | `data_status`, `data_as_of`, `gaps` | DataStatusBlock | |
 
+**影子研究投影（8080-SIG）**。仅显式标记的实例、候选信号、建议的 `strategies[]` 与摘要的 `actions[]` 返回 `shadow_research: true`。摘要包括终端和今日关注。普通模拟项省略此字段，不能按生命周期推断。影子实例另给 `as_of_date`（实例状态日期），影子摘要动作另给 `data_as_of`（建议的数据时点）。展示须标明「影子/研究｜研究用、未经实盘验证」、策略链接与数据日期。
+启用只允许白名单内的盘后研究求值。公开挂载、确认、恢复、改参及晋升均拒绝。失权时重新读取的候选信号 `state`、建议 `executability.status` 和摘要 `executability_status` 均投影为 `blocked`，建议生命周期 `status` 保持原值。冲突只在同域比较，活跃正式建议优先，影子候选不得覆盖其线程。日报不引入影子建议。
+
 建议卡及其证据快照的库存原文与 hash 不回写。`suggestions/service.py` 的 `view()` 现行直接调用 `row.created_at.isoformat()`，UTC 会话下为 `+00:00`，其余冻结时点可保留存档偏移。HTTP 读投影的目标口径（TZ-03 落地后生效）按 §1 将声明的公开 datetime 转为同一瞬时的 `+08:00`。
 
 `StrategyConclusion`（`strategies[]` 的元素）：`{strategy_version_id, strategy_key, strategy_name: string, version_no: int, instance_id: uuid \| null, horizon, lifecycle, state: strategy_eval_state, action, t_leg: t_leg \| null, candidate_signal_id: uuid \| null（hold/wait 时为 null）, score: int(0–100) \| null, confidence: {level: confidence_level, value: number(0–1), components: ConfidenceComponents（T-A16）}, rule_refs: RuleRef[], model_refs: ModelRef[], priority_weight: string(decimal), priority_downweighted: boolean, dimension_views: [{dimension, view: dimension_view, score: int(0–100) \| null, rules: RuleRef[]}], stops: Stops, reasons: TextWithEvidence[], counter_evidence: TextWithEvidence[], invalidation: TextWithEvidence[], valid_until: string(datetime) \| null}`

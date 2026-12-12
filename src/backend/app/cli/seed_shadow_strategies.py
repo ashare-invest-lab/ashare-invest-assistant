@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import sys
 import uuid
+from typing import Any, cast
 
 from sqlalchemy import Connection, Engine, insert, select, update
 
@@ -20,11 +22,15 @@ from app.db.tables.strategy import (
     strategy_versions,
 )
 from app.db.tables.users import users
+from app.strategy.cards.fixtures import run_fixtures
 from app.strategy.cards.persistence import digest
 from app.strategy.runtime import (
     SHADOW_BATCH,
     build_shadow_config,
+    card_fields,
     expected_shadow_templates,
+    is_shadow_marked,
+    trusted_shadow_version,
 )
 
 
@@ -33,11 +39,36 @@ def _now() -> dt.datetime:
 
 
 def _ensure_shadow_version(
-    conn: Connection, key: str, now: dt.datetime,
+    conn: Connection,
+    key: str,
+    now: dt.datetime,
 ) -> tuple[uuid.UUID, uuid.UUID, str]:
     """Ensure card_version + simulating version without moving current_version_id."""
-    exp_vno, exp_src, pending = expected_shadow_templates()[key]
-    card = conn.execute(select(strategy_cards).where(strategy_cards.c.key == key)).first()
+    exp_vno, _, pending = expected_shadow_templates()[key]
+    fields = card_fields(pending)
+    spec = pending.blocks["strategy-spec"]
+    fixtures = cast(list[dict[str, Any]], pending.blocks["validation"]["fixtures"])
+    if (
+        not spec["rules"]
+        or not spec["params_schema"]
+        or not fixtures
+        or not all(
+            r.passed
+            for r in run_fixtures(
+                fields,
+                spec,
+                fixtures,
+                Settings(_env_file=None).business.market_rules,
+                {n["feature_key"] for n in fields["data_needs"]},
+            )
+        )
+    ):
+        raise ValueError("shadow_fixture_mismatch")
+    card = conn.execute(
+        select(strategy_cards).where(
+            strategy_cards.c.key == key, strategy_cards.c.owner_user_id.is_(None)
+        )
+    ).first()
     if card is None:
         card_id = uuid.uuid4()
         conn.execute(
@@ -62,8 +93,6 @@ def _ensure_shadow_version(
     ).first()
     if cv is None:
         cv_id = uuid.uuid4()
-        fields = dict(pending.blocks.get("card") or {})
-        fields["source_hash"] = exp_src
         conn.execute(
             insert(strategy_card_versions).values(
                 id=cv_id,
@@ -76,14 +105,12 @@ def _ensure_shadow_version(
         )
     else:
         existing_fields = cv.fields if isinstance(cv.fields, dict) else {}
-        if existing_fields.get("source_hash") not in (None, exp_src):
+        if existing_fields != fields:
             raise ValueError(f"shadow_card_version_hash_conflict:{key}:v{exp_vno}")
         cv_id = cv.id
 
     strat = conn.execute(
-        select(strategies).where(
-            strategies.c.key == key, strategies.c.owner_user_id.is_(None)
-        )
+        select(strategies).where(strategies.c.key == key, strategies.c.owner_user_id.is_(None))
     ).first()
     if strat is None:
         strat_id = uuid.uuid4()
@@ -94,6 +121,7 @@ def _ensure_shadow_version(
                 name=pending.identity.name,
                 owner_user_id=None,
                 status="active",
+                horizons=fields["horizons"],
                 created_at=now,
             )
         )
@@ -120,11 +148,18 @@ def _ensure_shadow_version(
                 card_version_id=cv_id,
                 config=cfg,
                 config_hash=cfg_hash,
+                params_schema=cfg["params_schema"],
+                param_hash=digest({k: v["default"] for k, v in cfg["params_schema"].items()}),
                 created_at=now,
             )
         )
     else:
-        if ver.config_hash != cfg_hash or digest(ver.config) != cfg_hash:
+        if (
+            ver.lifecycle != "simulating"
+            or ver.card_version_id != cv_id
+            or ver.config_hash != cfg_hash
+            or digest(ver.config) != cfg_hash
+        ):
             raise ValueError(f"shadow_version_hash_conflict:{key}:v{exp_vno}")
         ver_id = ver.id
     horizon = "short" if key == "st_pullback_ma" else "swing"
@@ -132,7 +167,9 @@ def _ensure_shadow_version(
 
 
 def enable_shadow_strategies(
-    conn: Connection, user_id: uuid.UUID, now: dt.datetime | None = None,
+    conn: Connection,
+    user_id: uuid.UUID,
+    now: dt.datetime | None = None,
 ) -> dict[str, int]:
     """Enable 3 shadow/research instances for user's first active account (locked FOR UPDATE)."""
     at = now or _now()
@@ -145,13 +182,31 @@ def enable_shadow_strategies(
     ).first()
     if acct is None:
         raise ValueError("active_account_not_found")
+    return _attach(conn, user_id, acct.id, at, seed=True)
+
+
+def sync_holdings(conn: Connection, user_id: uuid.UUID, at: dt.datetime) -> None:
+    account_id = conn.scalar(
+        select(accounts.c.id)
+        .where(accounts.c.user_id == user_id, accounts.c.archived_at.is_(None))
+        .order_by(accounts.c.created_at, accounts.c.id)
+        .limit(1)
+        .with_for_update()
+    )
+    if account_id is not None:
+        _attach(conn, user_id, account_id, at, seed=False)
+
+
+def _attach(
+    conn: Connection, user_id: uuid.UUID, account_id: uuid.UUID, at: dt.datetime, *, seed: bool
+) -> dict[str, int]:
     created, reused = 0, 0
-    for key in ("st_pullback_ma", "sw_ma_trend_pullback"):
+    for key in ("st_pullback_ma", "sw_ma_trend_pullback") if seed else ():
         _, ver_id, horizon = _ensure_shadow_version(conn, key, at)
         existing = conn.execute(
             select(strategy_instances).where(
                 strategy_instances.c.user_id == user_id,
-                strategy_instances.c.account_id == acct.id,
+                strategy_instances.c.account_id == account_id,
                 strategy_instances.c.strategy_version_id == ver_id,
                 strategy_instances.c.scope == "account",
             )
@@ -161,7 +216,7 @@ def enable_shadow_strategies(
                 insert(strategy_instances).values(
                     id=uuid.uuid4(),
                     user_id=user_id,
-                    account_id=acct.id,
+                    account_id=account_id,
                     strategy_version_id=ver_id,
                     origin="user",
                     scope="account",
@@ -175,7 +230,7 @@ def enable_shadow_strategies(
             )
             created += 1
         else:
-            if existing.status != "active":
+            if existing.status == "paused" and existing.paused_by == "system":
                 conn.execute(
                     update(strategy_instances)
                     .where(strategy_instances.c.id == existing.id)
@@ -184,14 +239,36 @@ def enable_shadow_strategies(
             reused += 1
 
     # H-01 hold_risk_monitor: system_only security-scoped shadow instance per active holding.
-    _, h01_ver_id, h01_horizon = _ensure_shadow_version(conn, "hold_risk_monitor", at)
+    if seed:
+        _, h01_ver_id, h01_horizon = _ensure_shadow_version(conn, "hold_risk_monitor", at)
+    else:
+        v = strategy_versions.c
+        row_ver = conn.execute(
+            select(strategy_versions)
+            .join(strategies, strategies.c.id == v.strategy_id)
+            .where(
+                strategies.c.key == "hold_risk_monitor",
+                strategies.c.owner_user_id.is_(None),
+                v.lifecycle == "simulating",
+                v.version_no == 5,
+            )
+        ).first()
+        if not row_ver or not trusted_shadow_version(
+            conn,
+            row_ver,
+            conn.execute(select(strategies).where(strategies.c.id == row_ver.strategy_id)).one(),
+        ):
+            return {}
+        h01_ver_id, h01_horizon = row_ver.id, "swing"
+
     held_codes = set(
         conn.scalars(
             select(holdings.c.security_code)
             .join(securities, securities.c.code == holdings.c.security_code)
             .where(
-                holdings.c.account_id == acct.id,
+                holdings.c.account_id == account_id,
                 holdings.c.quantity > 0,
+                (holdings.c.rebuilt_at.is_(None) | (holdings.c.rebuilt_at <= at)),
                 securities.c.type.in_(("stock", "cdr")),
             )
         )
@@ -199,7 +276,7 @@ def enable_shadow_strategies(
     h01_rows = conn.execute(
         select(strategy_instances).where(
             strategy_instances.c.user_id == user_id,
-            strategy_instances.c.account_id == acct.id,
+            strategy_instances.c.account_id == account_id,
             strategy_instances.c.strategy_version_id == h01_ver_id,
             strategy_instances.c.scope == "security",
         )
@@ -212,7 +289,7 @@ def enable_shadow_strategies(
                 insert(strategy_instances).values(
                     id=uuid.uuid4(),
                     user_id=user_id,
-                    account_id=acct.id,
+                    account_id=account_id,
                     strategy_version_id=h01_ver_id,
                     origin="system",
                     scope="security",
@@ -227,7 +304,7 @@ def enable_shadow_strategies(
             )
             created += 1
         else:
-            if row.status != "active" and row.paused_by != "user":
+            if row.status == "paused" and row.paused_by == "system":
                 conn.execute(
                     update(strategy_instances)
                     .where(strategy_instances.c.id == row.id)
@@ -245,21 +322,36 @@ def enable_shadow_strategies(
 
 
 def disable_shadow_strategies(
-    conn: Connection, user_id: uuid.UUID, now: dt.datetime | None = None,
+    conn: Connection,
+    user_id: uuid.UUID,
+    now: dt.datetime | None = None,
 ) -> int:
     """Pause only shadow instances for user without touching user-paused or formal instances."""
     at = now or _now()
     rows = conn.execute(
-        select(strategy_instances).where(strategy_instances.c.user_id == user_id)
+        select(strategy_instances).where(strategy_instances.c.user_id == user_id).with_for_update()
     ).all()
     paused = 0
     for row in rows:
         snap = row.risk_settings_snapshot or {}
         if snap.get("shadow_batch") != SHADOW_BATCH:
             continue
-        if row.paused_by == "user":
+        version = conn.execute(
+            select(strategy_versions).where(
+                strategy_versions.c.id
+                == (row.derived_strategy_version_id or row.strategy_version_id)
+            )
+        ).first()
+        if (
+            not is_shadow_marked(version)
+            or version is None
+            or not isinstance(version.config.get("shadow_research"), dict)
+            or version.config["shadow_research"].get("batch") != SHADOW_BATCH
+            or row.status not in {"active", "paused"}
+            or row.paused_by == "user"
+        ):
             continue
-        if row.status != "paused" or row.paused_by != "system":
+        if row.status != "paused" or row.paused_by != "system" or row.paused_until is not None:
             conn.execute(
                 update(strategy_instances)
                 .where(strategy_instances.c.id == row.id)
@@ -270,7 +362,10 @@ def disable_shadow_strategies(
 
 
 def main(
-    argv: list[str], *, engine: Engine | None = None, settings: Settings | None = None,
+    argv: list[str],
+    *,
+    engine: Engine | None = None,
+    settings: Settings | None = None,
 ) -> int:
     parser = argparse.ArgumentParser(prog="seed-shadow-strategies", allow_abbrev=False)
     group = parser.add_mutually_exclusive_group(required=True)
@@ -299,3 +394,7 @@ def main(
             cnt = disable_shadow_strategies(conn, user_id)
             print(f"mode=disable paused={cnt}")
     return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

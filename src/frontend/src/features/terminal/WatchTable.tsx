@@ -1,3 +1,4 @@
+import { ResearchNotice } from '../../pages/signals/LifecycleBadge';
 import { labelOf, tagOf } from '../../lib/explanations';
 import { createContext, useContext, useMemo, useState } from 'react';
 import { Segmented, Tooltip } from 'antd';
@@ -206,6 +207,13 @@ export function WatchTable({ rows, loading, scope, onScope, selected, onSelect, 
         <Segmented size="small" options={SCOPES} value={scope} onChange={(v: string | number) => onScope(v as TerminalScope)} />
         <span className="muted small" style={{ marginLeft: 'auto' }}>{rows.length} 只</span>
       </div>
+      {rows.some((r) => r.suggestion?.actions.some((a) => a.shadow_research)) && (
+        <div style={{ maxHeight: '30%', overflowY: 'auto', flexShrink: 0 }}>
+          {rows.map((r) => r.suggestion?.actions.map((a) => (
+            <ResearchNotice key={r.security_code + a.strategy_key} item={a} security={r.name} />
+          )))}
+        </div>
+      )}
       {/* Instance results update the empty signal cells without rebuilding the grid columns. */}
       <WatchSignalState value={signalState}>
         <DataGrid<CachedTerminalRow>

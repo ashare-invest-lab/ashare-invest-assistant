@@ -162,8 +162,14 @@ def signal_out(conn: Connection, row: Any) -> dict[str, Any]:
         raise AppError(ErrorCode.SIGNAL_NOT_EXPLAINABLE) from None
     if row.instance_id is None:
         raise AppError(ErrorCode.MAINTENANCE, details={"issue": "legacy_signal_instance_missing"})
+    from app.strategy.runtime import shadow_access
+
+    marked, authorized = shadow_access(conn, row.user_id, row.instance_id, row.strategy_version_id)
+    if marked and not authorized:
+        body["state"] = "blocked"
     return {
         **body,
+        **({"shadow_research": True} if marked else {}),
         "strategy_key": strategy.key,
         "strategy_name": strategy.name,
         "lifecycle": version.lifecycle,

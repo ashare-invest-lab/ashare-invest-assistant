@@ -514,6 +514,8 @@ def _matching(
         return []
     result = []
     for inst in active:
+        if is_shadow_marked(ver, inst):
+            continue
         if (
             inst.derived_strategy_version_id or inst.strategy_version_id
         ) != event.strategy_version_id:
@@ -756,6 +758,15 @@ def handoff(settings: Settings, event_id: uuid.UUID, r: redis.Redis) -> int:
                 carry = None
                 if rows and policy is not None:
                     carried = _carried_conclusions(prior, {row.instance_id for row in rows})
+                    from app.strategy.runtime import shadow_access
+
+                    carried = [
+                        c
+                        for c in carried
+                        if not shadow_access(
+                            conn, authorized.user_id, c.instance_id, c.strategy_version_id
+                        )[0]
+                    ]
                     carry = prior["id"] if prior and carried else None
                     candidate_inputs_scope(
                         conn, locks, holder.user_id, [(r.instance_id, r.signal) for r in rows]
