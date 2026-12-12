@@ -12,7 +12,7 @@ from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Header, Request, Response
-from sqlalchemy import Engine
+from sqlalchemy import Engine, select
 from starlette.datastructures import QueryParams
 
 from app.api.v1.imports import etag_response
@@ -20,6 +20,7 @@ from app.auth.deps import AuthDep, EngineDep, SettingsDep
 from app.common.errors import AppError, ErrorCode
 from app.common.pagination import decode_cursor, encode_cursor
 from app.config import Settings
+from app.db.tables.market import securities
 from app.marketdata.datasets import empty_dataset
 from app.marketdata.subresource_read import (
     ResourceReader,
@@ -118,19 +119,38 @@ def aware_stamp(value: str) -> dt.datetime:
     return stamp
 
 
-class PlaceholderAnnouncementsReader:
+class OwnedAnnouncementsReader:
     def __init__(self, engine: Engine) -> None:
         self.engine = engine
 
     def read(self, owner: uuid.UUID, code: str, query: AnnouncementsQuery) -> dict[str, Any]:
         with self.engine.connect() as conn:
             result = empty_dataset(conn, owner, code, "announcements")
-        result.update(next_cursor=None, disclaimer=DISCLAIMER)
+            if result["gaps"][0]["reason"] != "no_source" or conn.scalar(
+                select(securities.c.type).where(securities.c.code == code)
+            ) != "stock":
+                return result
+            from app.ingest import announcement_raw
+            from app.marketdata import owned_announcements as owned
+
+            now = dt.datetime.now(dt.UTC)
+            receipts = owned.packets(conn, owner, code, now, now)
+            items = owned.titles(receipts)
+            if items:
+                stamp = receipts[-1].fetched.isoformat()
+                capped = len(receipts[-1].rows) >= announcement_raw.LIMIT
+                result.update(
+                    items=items, data_as_of=stamp, data_status="partial" if capped else "fresh",
+                    gaps=[{"key": "announcements", "reason": "no_source",
+                           "message": "公告单页触顶，历史覆盖未核实"}] if capped else [],
+                    sources=[{"provider": "mairui", "endpoint": announcement_raw.ENDPOINT,
+                              "fetched_at": stamp}],
+                )
         return result
 
 
 def get_announcements_reader(engine: EngineDep) -> ResourceReader[AnnouncementsQuery]:
-    return PlaceholderAnnouncementsReader(engine)
+    return OwnedAnnouncementsReader(engine)
 
 
 ReaderDep = Annotated[ResourceReader[AnnouncementsQuery], Depends(get_announcements_reader)]
