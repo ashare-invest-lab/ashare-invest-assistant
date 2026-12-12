@@ -102,27 +102,55 @@ def _ended(row: RowMapping, anchor: date, cutoff: datetime) -> bool:
         return False
 
 
+def _published_head(
+    conn: Connection, owner: UUID, licence: UUID, code: str, anchor: date, cutoff: datetime, *,
+    first_day: date | None = None,
+    selected: Sequence[ReportCandidate] | None = None, allowed_ids: Collection[UUID] | None = None,
+) -> RowMapping | None:
+    if selected is None:
+        selected, _ = report_selection(conn, owner, licence, {code}, anchor, cutoff,
+                                       allowed_ids=allowed_ids)
+    heads = [
+        candidate for candidate in selected
+        if candidate.row.code == code and not _ended(candidate.row, anchor, cutoff)
+        and (first_day is None or af._overlaps(candidate.row, str(first_day), str(anchor)))
+    ]
+    # Do not splice different cumulative series, even if their coverage is adjacent.
+    if len(heads) != 1 or heads[0].branches != 1:
+        return None
+    row = heads[0].row
+    if row.data_date > anchor or not _intact(row):
+        return None
+    af.validate_payload(row.payload, row.transform_version)
+    return row
+
+
+def window_qfq_coverage_start(
+    conn: Connection, owner: UUID, licence: UUID, code: str, anchor: date, cutoff: datetime,
+) -> date | None:
+    """Plan a page from a single published head; callers still have to prove its full window."""
+    try:
+        row = _published_head(conn, owner, licence, code, anchor, cutoff)
+        if row is None:
+            return None
+        floor = af._day(row.payload["coverage_start"])
+        return floor if floor <= anchor <= af._day(row.payload["coverage_end"]) else None
+    except (KeyError, ValueError, TypeError, ArithmeticError):
+        return None
+
+
 def _eligible(
     conn: Connection, owner: UUID, licence: UUID, raw: af.Payload,
     days: list[date], cutoff: datetime, *,
     selected: Sequence[ReportCandidate] | None = None, allowed_ids: Collection[UUID] | None = None,
 ) -> RowMapping | None:
     code = raw["security_code"]
-    if selected is None:
-        selected, _ = report_selection(conn, owner, licence, {code}, days[-1], cutoff,
-                                       allowed_ids=allowed_ids)
-    heads = [
-        candidate for candidate in selected
-        if candidate.row.code == code and not _ended(candidate.row, days[-1], cutoff)
-        and af._overlaps(candidate.row, str(days[0]), str(days[-1]))
-    ]
-    # Do not splice different cumulative series, even if their coverage is adjacent.
-    if len(heads) != 1 or heads[0].branches != 1:
+    row = _published_head(
+        conn, owner, licence, code, days[-1], cutoff, first_day=days[0],
+        selected=selected, allowed_ids=allowed_ids,
+    )
+    if row is None:
         return None
-    row = heads[0].row
-    if row.data_date > days[-1] or not _intact(row):
-        return None
-    af.validate_payload(row.payload, row.transform_version)
     p = row.payload
     declared = set(p["trade_dates"])
     if (str(days[-1]) not in declared or af._issue_dates(p, "trade_dates_incomplete")
