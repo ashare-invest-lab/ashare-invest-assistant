@@ -973,3 +973,26 @@ def test_g1_refuses_foreign_revoked_or_paused_and_reproves_trades(isolated_pg: E
             assert (last["sh_valid"], last["sh_total"], last["advancing"]) == (1, 2, 3)
         conn.execute(update(quotes_snapshot).where(where).values(payload=sparse, is_suspended=False))
         assert market_regime.read(conn, owner, lid, day, cutoff).regime == MarketRegime.UPTREND
+
+
+def test_g1_index_excludes_closed_days_early_and_bad_closes(isolated_pg: Engine) -> None:
+    from sqlalchemy.exc import IntegrityError
+
+    from tests.backend.unit.test_gbe_gap_582_market_overview_pg import seed_owner
+
+    days = _open_days(5)
+    day = days[-1]
+    weekend = next(d for d in days if d.weekday() == 4) + dt.timedelta(days=1)
+    cutoff = dt.datetime.combine(day, dt.time(17, 30), BEIJING)
+    with isolated_pg.begin() as conn:
+        _, lid = seed_owner(conn)
+        _seed_calendar(conn, days, dt.datetime.combine(days[0], dt.time(8), BEIJING))
+        # The table also enforces the 15:30 boundary. Do not disable its constraint.
+        with pytest.raises(IntegrityError, match="final_at"), conn.begin_nested():
+            _seed_index_versions(conn, lid, [(day, Decimal(1))], seen_time=dt.time(15, 29))
+        _seed_index_versions(
+            conn, lid, [(weekend, Decimal(1)), (days[-2], Decimal(0)), (day, Decimal(1))]
+        )
+        series = index_regime.read_benchmark_series(conn, lid, day, cutoff)
+        assert series.open_days == tuple(days)
+        assert list(series.closes) == [day]
