@@ -20,7 +20,7 @@ from app.db.tables.accounts import (
     import_rows,
     trades,
 )
-from app.db.tables.market import quotes_snapshot
+from app.db.tables.market import daily_bars, quotes_snapshot
 from app.db.read_snapshot import repeatable_read
 from app.schemas.enums import MarketSession
 from tests.backend.unit import test_be_1710a_s1_terminal as fixture
@@ -147,15 +147,15 @@ def snapshot(rows, day, time, version, qty, balance, available=None):
 
 
 @pytest.mark.parametrize(
-    ("side", "balance", "qty", "assets", "pnl"),
+    ("side", "balance", "qty"),
     [
-        ("buy", 8900, 200, 11100, "0.00"),
-        ("buy", None, 200, None, None),
-        ("sell", 10600, 50, 11150, "50.00"),
+        ("buy", 8900, 200),
+        ("buy", None, 200),
+        ("sell", 10600, 50),
     ],
 )
 def test_intraday_then_backfilled_snapshot(
-    rows, clock, business_config, side, balance, qty, assets, pnl
+    rows, clock, business_config, side, balance, qty
 ):
     day = fixture.DAY
     clock.now = fixture.slice1.at(day, "14:50")
@@ -195,18 +195,11 @@ def test_intraday_then_backfilled_snapshot(
     assert (
         body["session"] == "afternoon" and body["rows"][0]["quote"]["price"] is not None
     )
-    assert (
-        None if acc["total_assets"] is None else Decimal(acc["total_assets"])
-    ) == assets
-    assert (acc["pnl_day"], acc["cash_available"], acc["cash_available_basis"]) == (
-        pnl,
-        None,
-        None,
-    )
+    assert acc["total_assets"] is None and acc["pnl_day"] is None
+    assert acc["cash_available"] is None and acc["cash_available_basis"] is None
     assert acc["data_status"] == "partial"
-    gaps = {g["key"] for g in body["gaps"]}
-    assert ("cash" if balance is None else "account.cash_available") in gaps
-    assert (body["rows"][0]["holding"]["weight_pct"] is None) == (assets is None)
+    assert any(g["key"] == "cash" for g in body["gaps"])
+    assert body["rows"][0]["holding"]["weight_pct"] is None
     # Same-day broker evidence restores a real available amount, including a verified zero.
     cash = balance if balance is not None else 8900
     snapshot(rows, day, "14:45", 3, qty, cash, 0)
@@ -217,14 +210,15 @@ def test_intraday_then_backfilled_snapshot(
     assert Decimal(after["account"]["total_assets"]) == cash + qty * 11
     assert Decimal(after["account"]["cash_available"]) == 0
     assert after["account"]["cash_available_basis"] == "broker_available"
-    assert after["account"]["pnl_day"] == (pnl or "0.00")
-    assert after["account"]["data_status"] == "fresh"
+    assert after["account"]["pnl_day"] is None
+    assert after["account"]["data_status"] == "partial"
 
 
 @pytest.mark.parametrize("receipt", [None, "10050", "10500"])
 def test_same_second_prior_cash_needs_matching_receipt_or_later_balance(
     rows, clock, business_config, receipt
 ):
+    certify(rows, 11)
     prev, day = fixture.PRIOR_DAY, fixture.DAY
     stamp = fixture.slice1.at(prev, "16:15")
     batch = uuid4() if receipt is not None else None
@@ -290,3 +284,176 @@ def test_same_second_prior_cash_needs_matching_receipt_or_later_balance(
     second = fixture.api_get(rows, business_config, "/terminal")
     assert second["account"]["pnl_day"] == "0.00"
     assert second["account"]["data_status"] == "fresh"
+
+def certify(rows, close):
+    rows.conn.execute(
+        daily_bars.update().where(daily_bars.c.code == CODE, daily_bars.c.trade_date == fixture.DAY)
+        .values(close=close, fetched_at=fixture.slice1.at(fixture.DAY, "17:10"))
+    )
+    rows.conn.execute(
+        import_batches.update().where(import_batches.c.user_id == rows.owner,
+                                      import_batches.c.coverage_source == "declared")
+        .values(committed_at=fixture.QUERY_AT)
+    )
+
+
+@pytest.mark.parametrize("multiple", [False, True])
+def test_projection_three_routes_and_frozen_revision(rows, clock, business_config, monkeypatch, multiple):
+    import json
+    from dataclasses import replace
+    from app.api.v1 import daily_reports, portfolio
+    from app.db.tables.accounts import accounts
+    from app.reports import service
+    from app.reports.models import ArchivedReport
+
+    day, conn = fixture.DAY, rows.conn
+    other, archived = uuid4(), uuid4()
+    conn.execute(insert(accounts).values(
+        id=archived, user_id=rows.owner, name="已归档", archived_at=clock.now,
+    ))
+    snapshot(rows, day, "16:00", 2, 100, 10000)
+    if multiple:
+        fixture.seed_account(conn, rows.owner, other)
+        conn.execute(accounts.update().where(accounts.c.id == other)
+                     .values(created_at=fixture.PRIOR_CLOSE_AT))
+        snapshot(replace(rows, account=other), day, "16:10", 2, 100, 10000)
+    certify(rows, 12)
+    settings = fixture.slice1.settings_for(business_config, None)
+    app = fixture.slice1.route_app(rows, settings)
+    app.include_router(portfolio.router)
+    app.include_router(daily_reports.router)
+    app.dependency_overrides[deps.current_auth] = lambda: SimpleNamespace(user_id=rows.owner)
+    monkeypatch.setattr(portfolio, "dt", fixture.slice1.aggregates.dt)
+    monkeypatch.setattr(portfolio, "repeatable_read", lambda engine: engine.connect())
+    url = f"/daily-reports/{day}"
+    with TestClient(app) as client:
+        def get(path):
+            response = client.get(path)
+            assert response.status_code == 200
+            return response.json()
+
+        first = service.build(conn, rows.owner, day, clock.now)
+        frozen = service.latest(conn, rows.owner, day)
+        ArchivedReport.model_validate_json(json.dumps(frozen.body))
+        assert "combined_account" not in frozen.body and "cash_as_of" not in frozen.body["account"]
+        terminal, report = get("/terminal"), get(url)
+        for view, count in (
+            (terminal["account"], 1), (report["account"], 1),
+            (get(f"/portfolio?account_id={rows.account}"), 1),
+            (get("/portfolio"), 1 + multiple),
+            (terminal["combined_account"], 1 + multiple),
+            (report["combined_account"], 1 + multiple),
+        ):
+            assert Decimal(view["cash"]) == count * 10000
+            assert Decimal(view["total_assets"]) == count * 11200
+            assert Decimal(view["position_pct"]) == Decimal(1200) / 11200 * 100
+            assert Decimal(view["pnl_day"]) == count * 100
+            assert view["cash_as_of"] == fixture.slice1.at(day, "16:00").isoformat()
+            assert view["cash_verified_through"] == clock.now.isoformat()
+            assert view.get("cash_available") is None
+            mark, = view["marks"]
+            assert mark["qty"] == str(100 * count) and Decimal(mark["value"]) == count * 1200
+            assert mark["weight_pct"] == "10.71"
+        if multiple:
+            snapshot(replace(rows, account=other), day, "16:30", 3, 100, 10001)
+            assert service.build(conn, rows.owner, day, clock.now) != first
+            assert Decimal(get(url)["combined_account"]["cash"]) == 20001
+            # An unmatched withdrawal affects the combined scope only.
+            conn.execute(insert(cash_movements).values(
+                account_id=other, occurred_at=fixture.slice1.at(day, "16:40"),
+                kind="withdraw", amount=1,
+            ))
+            service.build(conn, rows.owner, day, clock.now)
+            deficient = [get("/portfolio"), get("/terminal")["combined_account"],
+                         get(url)["combined_account"]]
+            gaps = []
+            for view in deficient:
+                assert all(view[k] is None for k in ("cash", "total_assets", "position_pct", "pnl_day"))
+                gaps.append(next(g for g in view["gaps"] if g["key"] == "cash"))
+            assert gaps[0] == gaps[1] == gaps[2]
+            conn.execute(cash_movements.delete().where(cash_movements.c.account_id == other))
+            conn.execute(accounts.update().where(accounts.c.id == rows.account)
+                         .values(archived_at=clock.now))
+            assert Decimal(get("/terminal")["account"]["cash"]) == 10001
+            assert Decimal(get(url)["account"]["cash"]) == 10000
+        monkeypatch.setattr(service, "latest", lambda *_: SimpleNamespace(
+            body=frozen.body, summary={}, generated_at=frozen.generated_at,
+        ))
+        legacy = get(url)
+        assert "combined_account" not in legacy and "cash_as_of" not in legacy["account"]
+
+@pytest.mark.parametrize("case", ["rollback", "void", "late", "rebuilt"])
+def test_projection_rejects_unreconstructable_ledger(rows, clock, case):
+    from app.aggregates.account_valuation import value_account
+    from app.reports import service
+
+    day, conn = fixture.DAY, rows.conn
+    snapshot(rows, day, "16:00", 2, 100, 10000)
+    certify(rows, 12)
+    late = fixture.slice1.at(day, "18:01")
+    if case == "rollback":
+        batch = conn.scalar(import_batches.select().with_only_columns(import_batches.c.id).where(
+            import_batches.c.account_id == rows.account, import_batches.c.kind == "cash_movements"
+        ))
+        conn.execute(insert(cash_movements).values(
+            account_id=rows.account, occurred_at=fixture.slice1.at(day, "15:30"),
+            import_batch_id=batch, kind="deposit", amount=1,
+        ))
+        from app.importing.cash_movements import revert_cash
+        revert_cash(conn, conn.execute(import_batches.select().where(import_batches.c.id == batch)).one(), late)
+        assert conn.execute(cash_movements.select().where(cash_movements.c.account_id == rows.account)).first() is None
+    elif case == "void":
+        conn.execute(insert(trades).values(
+            account_id=rows.account, user_id=rows.owner, trade_date=day, side="buy",
+            price=11, quantity=100, security_code=CODE, source="manual", voided_at=late,
+        ))
+    elif case == "late":
+        conn.execute(import_batches.update().where(import_batches.c.account_id == rows.account)
+                     .values(committed_at=late))
+    else:
+        conn.execute(holdings.update().where(holdings.c.account_id == rows.account)
+                     .values(rebuilt_at=late))
+    account = value_account(conn, rows.owner, rows.account, day, clock.now)
+    assert account.total is account.cash is account.pnl_day is None
+    assert not account.positions
+    service.build(conn, rows.owner, day, late, post_close_bar_recovery=True)
+    row = service.latest(conn, rows.owner, day)
+    assert row.body["account"] is None
+    assert account.gaps[0] in row.body["gaps"]
+    assert row.summary["account_valuation"]["combined_account"]["cash"] is None
+
+
+@pytest.mark.parametrize("at,eligible", [("17:09", False), ("19:00", True), ("22:46", False)])
+def test_projection_recovery_only_widens_same_day_close(rows, clock, at, eligible):
+    from app.reports import service
+
+    conn, day = rows.conn, fixture.DAY
+    snapshot(rows, day, "16:00", 2, 100, 10000)
+    certify(rows, 12)
+    conn.execute(daily_bars.update().where(daily_bars.c.code == CODE, daily_bars.c.trade_date == day)
+                 .values(fetched_at=fixture.slice1.at(day, at)))
+    late = fixture.slice1.at(day, "23:00")
+    service.build(conn, rows.owner, day, late)
+    first = service.latest(conn, rows.owner, day)
+    assert first.body["account"]["total_assets"] == "11100.00"
+    assert first.body["account"]["pnl_day"] is None
+    service.build(conn, rows.owner, day, late, post_close_bar_recovery=True)
+    recovered = service.latest(conn, rows.owner, day)
+    assert recovered.body["account"]["total_assets"] == ("11200.00" if eligible else "11100.00")
+    assert recovered.body["account"]["pnl_day"] == ("100.00" if eligible else None)
+    assert recovered.body["account"]["cash"] == first.body["account"]["cash"]
+
+
+def test_projection_conflicting_snapshot_and_quantity_only(rows, clock):
+    from app.aggregates.account_valuation import value_account
+
+    def current():
+        return value_account(rows.conn, rows.owner, rows.account, fixture.DAY, clock.now)
+
+    snapshot(rows, fixture.DAY, "16:00", 2, 100, 0)
+    snapshot(rows, fixture.DAY, "16:20", 3, 100, None)
+    assert current().cash == 0
+    assert current().cash_available is None
+    assert current().cash_verified_through is None
+    snapshot(rows, fixture.DAY, "16:00", 4, 100, 1)
+    assert current().cash is None

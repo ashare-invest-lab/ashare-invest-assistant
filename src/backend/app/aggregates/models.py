@@ -240,6 +240,10 @@ class MarketOverview(DataBlock):
 
 
 class Account(Model):
+    cash: str | None = None
+    cash_as_of: dt.datetime | None = None
+    cash_verified_through: dt.datetime | None = None
+    marks: list[dict[str, str | None]] = Field(default_factory=list)
     model_config = ConfigDict(json_schema_serialization_defaults_required=True)
 
     basis: MarketBasis | None = None
@@ -267,6 +271,7 @@ class Terminal(DataBlock):
     session: MarketSession
     stale_threshold_s: int = Field(ge=1)
     account: Account | None
+    combined_account: dict[str, object] | None = None
     rows: list[TerminalRow] = Field(max_length=300)
     truncated: bool
     unread_notifications: int = Field(ge=0)

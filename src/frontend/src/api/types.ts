@@ -337,6 +337,18 @@ export interface DailyReportStock {
   next_watch: TextWithEvidence[];
 }
 export interface RegimePositionRange { min_pct: Decimal; max_pct: Decimal }
+export interface CashClock {
+  cash_as_of?: DateTime | null;
+  cash_verified_through?: DateTime | null;
+  cash_available?: Decimal | null;
+}
+export interface AccountTotals extends CashClock {
+  cash: Decimal | null;
+  total_assets: Decimal | null;
+  position_pct: Decimal | null;
+  pnl_day: Decimal | null;
+  gaps?: Gap[];
+}
 export interface DailyReport extends Omit<DataStatusBlock, 'data_as_of'> {
   /** T-A29：实际采用的非空来源时点取最早；全部无来源或旧版缺该键时为null，不借生成时刻。 */
   data_as_of: DateTime | null;
@@ -349,7 +361,8 @@ export interface DailyReport extends Omit<DataStatusBlock, 'data_as_of'> {
     breadth: { up: number; down: number; limit_up: number; limit_down: number } | null;
     summary: TextWithEvidence[];
   };
-  account: {
+  combined_account?: AccountTotals | null;
+  account: CashClock & {
     total_assets: Decimal;
     cash: Decimal;
     position_pct: Decimal | null;
@@ -465,7 +478,9 @@ export interface PortfolioPosition {
   /** v0.2.9 #2：true = 无行情、weight_pct 按成本估算 */
   estimated: boolean;
 }
-export interface Portfolio extends DataStatusBlock {
+export interface Portfolio extends DataStatusBlock, CashClock {
+  position_pct?: Decimal | null;
+  pnl_day?: Decimal | null;
   cash: Decimal | null;
   total_assets: Decimal | null;
   positions: PortfolioPosition[];
@@ -495,7 +510,8 @@ export interface BarsResponse extends DataStatusBlock {
   /** v0.2.7：前复权基准日（adjust=none 时为 null）；变化时客户端丢弃同证券同复权方式的缓存并重载 */
   adjust_as_of: DateStr | null;
 }
-export interface TerminalAccount {
+export interface TerminalAccount extends CashClock {
+  cash?: Decimal | null;
   account_id: Uuid;
   /** 账户完整持仓估值中实际采用盘后快照的数量。缺项表示未核实或旧响应。 */
   post_close_snapshot_holdings?: number | null;
@@ -519,6 +535,7 @@ export interface TerminalResponse<Q extends CachedTerminalQuote = TerminalQuote>
   /** 契约必填 int（≥1）。可选或 null 仅兼容旧后端，缺失或 null 按 stale。 */
   stale_threshold_s?: number | null;
   account: TerminalAccount | null;
+  combined_account?: AccountTotals | null;
   rows: TerminalRow<Q>[];
   truncated: boolean;
   unread_notifications: number;

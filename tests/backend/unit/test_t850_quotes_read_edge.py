@@ -338,7 +338,7 @@ def test_rest_published_fields_at_intrasession_and_formal_close(world: World) ->
     final = at(DAY, "17:10:00")
     world.snapshot(WATCH, tick, tick, 14)
     world.daily(WATCH, DAY, final, 21)
-    today_keys = (adj01.TERMINAL_FIELDS - {"account", "rows", "truncated"}) | {
+    today_keys = (adj01.TERMINAL_FIELDS - {"account", "combined_account", "rows", "truncated"}) | {
         "market", "focus", "pending_plan_drafts", "released_reasons", "risk_flags",
         "invalidations_today", "daily_report", "reconciliation", "alerts",
         "plan_triggers", "data_gaps", "evidence",

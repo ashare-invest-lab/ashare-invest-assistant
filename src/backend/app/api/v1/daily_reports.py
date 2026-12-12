@@ -118,6 +118,11 @@ def detail(date: dt.date, auth: AuthDep, engine: EngineDep) -> dict[str, Any]:
         body = project_component_clock(body, row.generated_at)
         body["gaps"] = project_legacy_pipeline_gaps(body.get("gaps", []))
         body["market"] = project_daily_report_market(body["market"])
+        extension = (getattr(row, "summary", None) or {}).get("account_valuation")
+        if extension:
+            body["combined_account"] = extension["combined_account"]
+            if body.get("account") is not None:
+                body["account"] = {**body["account"], **extension.get("account", {})}
         return body
 
 
