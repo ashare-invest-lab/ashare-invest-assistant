@@ -249,11 +249,10 @@ def _is_post_close_snapshot(
 
 def _formal_close_supersedes(
     close: Row[*tuple[Any, ...]], snapshot: Row[*tuple[Any, ...]],
-    *, post_close: bool, expired: bool,
 ) -> bool:
     close_day: dt.date = close.trade_date
     snapshot_time: dt.datetime = snapshot.ts
-    return (expired or post_close) and close_day >= snapshot_time.astimezone(BEIJING).date()
+    return close_day >= snapshot_time.astimezone(BEIJING).date()
 
 
 def read_quotes(
@@ -312,9 +311,7 @@ def read_quotes(
             )
             session_expired = (age_at - realtime_row.ts).total_seconds() > stale_threshold_s
             wall_clock_expired = (now - realtime_row.ts).total_seconds() > stale_threshold_s
-            if row is not None and _formal_close_supersedes(
-                row, realtime_row, post_close=post_close, expired=wall_clock_expired,
-            ):
+            if row is not None and _formal_close_supersedes(row, realtime_row):
                 realtime_row = None
         item = QuoteItem(
             security_code=code,
