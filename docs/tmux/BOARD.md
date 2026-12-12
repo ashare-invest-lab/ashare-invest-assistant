@@ -982,3 +982,6 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 11:38 MST｜POSTCLOSE-1C-XREVIEW-AI3｜PASS｜13 例原件复跑与 39 项隔离探针符合预期，发现两处少报仍过，需补名单和投影交叉校验后再验｜done/IDLE-FILL-1212/postclose-1c-xreview-ai3.md
 - 2026-12-12 11:38 MST｜S2-19BARS-B-EXEC｜BLOCK｜11:37 MST 预检 SQL 误认绑定参数，首槽前停下，0 占额、0 现场 CLI、0 入队、0 实发、0 提交，修正只读比较后未决为 0｜done/8080-GAP1-1212/s2-19bars-b-exec-ai0.md
 - 2026-12-12 11:38 MST｜S2-19BARS-B-EXEC｜WIP｜ai.0 仅修预检参数，核清零动作后执行原 9 槽首次请求，禁换标识、重试或扩池，ai.2 事后核验｜orch/tmux-direction@cfa26b2a
+- 2026-12-12 11:40 MST｜POSTCLOSE-1C-EXPECT-AI3｜DONE｜已核 row_count 与去重名单、seen 与可投影集对应，保持重叠期拒绝；现有脚本待补测，不作实产验收依据｜done/IDLE-FILL-1212/postclose-1c-expect-ai3.md
+- 2026-12-12 11:40 MST｜S2-19BARS-B-EXEC-XCHECK-AI2｜DONE｜只核首槽前中断，独立复算原 19 槽预约、入队、实发及未决均 0，未代替 9 格补后核验｜done/8080-GAP1-1212/xcheck-s2-19bars-b-exec-ai2.md
+- 2026-12-12 11:40 MST｜ANN-EMPTY-AI1｜PASS｜11:39 MST 高档异席 A 核同头 3d73eef0，PG 回归 14 例、对抗 6 例和前端检查通过，CI 尚在跑，未送签｜done/IDLE-FILL-1212/ann-review-ai1.md
