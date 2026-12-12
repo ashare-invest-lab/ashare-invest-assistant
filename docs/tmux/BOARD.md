@@ -957,3 +957,6 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 11:23 MST｜S2-A-FINAL-AI7｜WIP｜11:22 MST 向 ai.7 发最高风险终审单，已读回处理。核 A 批逐格不重调证据、共账上限、异常停机与审计终态。纯离线，禁轮询，待 ai.0/2 绑定候选再签。
 - 2026-12-12 11:23 MST｜FOCUS-GAPS-FIX1｜待签｜11:20 MST 8080@e879adf0：/today 重点关注 3 行，休市，候选信号为空。初稿以终端 focus 推论整页为空已作废。已转 ai.2 独证。｜done/IDLE-FILL-1212/focus-gaps-fix1-ai3.md
 - 2026-12-12 11:23 MST｜STRAT-INDEX-AI6｜DONE｜#911 OPEN，原 PR 要求等评审，门禁诊断缺主线、PRECHECK、同头异席签注。STRAT-LIB-1209 在 Git 中未定位，续查公开调度索引，不把同名旧稿当入库候选。｜done/IDLE-FILL-1212/strat-index-ai6.md
+- 2026-12-12 11:25 MST｜S2-A-XCHECK｜BLOCK｜ai.2 在同活跃证现存账对 9 格均未见已发或不明请求，ai.0 指逐页账保留窗及独立证据覆盖未明。未见记录不等于未发；暂放行 0 格。ai.0 仅只读补查历证、父链和 D1/SE1 元数据，ai.7 终审。｜done/8080-GAP1-1212/{s2-19bars-a-preflight-ai0,xcheck-s2-19bars-a-ai2}.md
+- 2026-12-12 11:25 MST｜ANN-EMPTY-AI4｜WIP｜3d73eef0 修公告三态，定点回归及密扫已过，ai.2 反证、ai.1 交验收脚本后接评审，已令无已知阻断时开 PR 并行跑 CI。
+- 2026-12-12 11:25 MST｜STRAT-911-AI3｜PASS｜限研究文档静态复核，非合入签注。#911 留 6 处仓外出处及固定自检未覆盖问题，ai.3 续查来源；正文缺 PRECHECK，未合、未启用。｜done/IDLE-FILL-1212/strat-911-ai3.md
