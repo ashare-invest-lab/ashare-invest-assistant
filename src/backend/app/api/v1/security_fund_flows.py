@@ -15,11 +15,10 @@ from app.api.v1.imports import etag_response
 from app.auth.deps import AuthDep, EngineDep
 from app.common.errors import AppError, ErrorCode
 from app.db.tables.market import securities, trading_calendar
-from app.ingest.fund_flow_raw import ENDPOINT
 from app.marketdata import owned_fund_flows
 from app.marketdata.daily_finality import BEIJING
-from app.marketdata.daily_snapshot import active_licence_id
 from app.marketdata.datasets import empty_dataset
+from app.marketdata.owned_fund_flows import ENDPOINT
 from app.marketdata.subresource_read import (
     DecimalText,
     NamedResponse,
@@ -112,6 +111,8 @@ class OwnedFundFlowsReader:
         validate_range(self.engine, query)
         if self.engine.dialect.name != "postgresql":
             return result
+        from app.marketdata.daily_snapshot import active_licence_id
+
         cutoff = dt.datetime.now(BEIJING)
         with self.engine.connect() as conn:
             code = result["security_code"]

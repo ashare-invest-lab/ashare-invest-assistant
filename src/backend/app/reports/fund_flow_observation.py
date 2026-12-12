@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import uuid
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import TYPE_CHECKING, Literal
 
 from pydantic import BaseModel, Field
@@ -14,6 +14,7 @@ from sqlalchemy import Connection, Date, and_, case, cast, func, or_, select
 from app.db.tables.market import daily_bars, quotes_snapshot, trading_calendar
 from app.db.tables.ops import ingest_request_log
 from app.marketdata.daily_finality import BEIJING, final_daily_bar_clause
+from app.marketdata.owned_fund_flows import format_bounded, parse_bounded_decimal, safe_add
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import Row
@@ -53,13 +54,7 @@ class Observation(BaseModel):
 
 
 def _number(value: object) -> str | None:
-    if not isinstance(value, (int, Decimal, str)) or isinstance(value, bool):
-        return None
-    try:
-        n = Decimal(value)
-    except InvalidOperation:
-        return None
-    return str(n) if n.is_finite() else None
+    return format_bounded(parse_bounded_decimal(value))
 
 
 def _positive_volume(volume: Decimal | None) -> bool:
@@ -75,7 +70,7 @@ def _days(
 ) -> None:
     values: dict[dt.date, dict[str, str | None]] = {}
     duplicates = set()
-    for row in json.loads(receipt.raw, parse_float=Decimal):
+    for row in json.loads(receipt.raw, parse_float=str):
         t = dt.datetime.fromisoformat(row["t"])
         day = t.astimezone(BEIJING).date() if t.tzinfo else t.date()
         if day in values:
@@ -260,7 +255,6 @@ def report_flow(
     conn: Connection, owner: uuid.UUID, code: str, day: dt.date, now: dt.datetime,
 ) -> tuple[str | None, dt.datetime | None, dict[str, object]]:
     """T-R106: the 21st open day proves maturity of the 20th, never its own flow."""
-    from decimal import localcontext
     from itertools import pairwise
 
     from app.ingest.daily_bars_bj import BjRefusedError, open_days
@@ -287,30 +281,33 @@ def report_flow(
     complete: list[dict[str, str]] = []
     stamps = []
     missing, conflicts = [], []
-    with localcontext() as ctx:
-        ctx.prec = 64
-        total = Decimal(0)
-        for d, following in pairwise(days):
-            bar = bars.get(d)
-            if not bar or bar.is_suspended is not False or not _positive_volume(bar.volume):
-                continue
-            flow = flows.get(d)
-            if d in flows and flow is None:
-                conflicts.append(str(d))
-            if (
-                flow is None or not flow.final or flow.main is None
-                or flow.available_at(following) > cutoff
-            ):
-                missing.append(str(d))
-                continue
-            available = flow.available_at(following)
-            stamps.append(max(available, bar.fetched_at))
-            total += flow.main
-            complete.append({
-                "day": str(d), "available_at": available.isoformat(),
-                "received_at": flow.received_at.isoformat(), "sha256": flow.sha256,
-                "bar_fetched_at": bar.fetched_at.isoformat(),
-            })
+    total: Decimal | None = Decimal(0)
+    for d, following in pairwise(days):
+        bar = bars.get(d)
+        if not bar or bar.is_suspended is not False or not _positive_volume(bar.volume):
+            continue
+        flow = flows.get(d)
+        if d in flows and flow is None:
+            conflicts.append(str(d))
+        main = flow.main if flow is not None else None
+        if (
+            flow is None or not flow.final or main is None
+            or flow.available_at(following) > cutoff
+        ):
+            missing.append(str(d))
+            continue
+        next_total = safe_add(total, main)
+        if next_total is None:
+            missing.append(str(d))
+            continue
+        total = next_total
+        available = flow.available_at(following)
+        stamps.append(max(available, bar.fetched_at))
+        complete.append({
+            "day": str(d), "available_at": available.isoformat(),
+            "received_at": flow.received_at.isoformat(), "sha256": flow.sha256,
+            "bar_fetched_at": bar.fetched_at.isoformat(),
+        })
     issue = (
         "fund_flow_conflict" if conflicts else
         "traded_days_missing_flow" if missing else
@@ -324,4 +321,4 @@ def report_flow(
     }
     if missing or len(complete) < 15:
         return None, None, basis
-    return format(total, "f"), max(stamps), basis
+    return format_bounded(total), max(stamps), basis

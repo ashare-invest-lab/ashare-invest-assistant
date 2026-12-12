@@ -11,7 +11,6 @@ import re
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from sqlalchemy import Connection, Engine, and_, delete, func, insert, select, update
@@ -27,14 +26,33 @@ from app.ingest.state import Priority
 from app.ingest.upstream import Signal
 from app.marketdata.daily_bars import _approved_owners
 from app.marketdata.daily_snapshot import BEIJING, active_licence_id
+from app.marketdata.owned_fund_flows import (
+    ENDPOINT,
+    OPTIONAL_AMOUNT_KEYS,
+    PRIMARY_AMOUNT_KEYS,
+    format_bounded,
+    parse_bounded_decimal,
+    safe_add,
+    safe_main_net_pct,
+    safe_sub,
+)
 
-ENDPOINT = "/hsstock/history/transaction/{code}/"
 DATASET = "stock_fund_flow"
 KEY = "mairui.stock_fund_flow.history"
 KIND = "mairui_stock_fund_flow"
 AUTHORIZATION = Path("/run/aia/receipts/mairui-stock-fund-flow.json")
 HALT = Path("/run/aia/state/halt/mairui-fund-flow.HALTED")
 CODE = re.compile(r"[0-9]{6}\.(SH|SZ)")
+__all__ = [
+    "ENDPOINT",
+    "OPTIONAL_AMOUNT_KEYS",
+    "PRIMARY_AMOUNT_KEYS",
+    "format_bounded",
+    "parse_bounded_decimal",
+    "safe_add",
+    "safe_main_net_pct",
+    "safe_sub",
+]
 
 
 class FundFlowError(ValueError):
@@ -195,6 +213,7 @@ def read_window(
 def _validate(
     conn: Connection, row: RowMapping, identity: dict[str, str],
     code: str, start: dt.date, end: dt.date,
+    *, strict_numbers: bool = True,
 ) -> Receipt:
     if (
         row["status"] != "ok"
@@ -208,7 +227,7 @@ def _validate(
         raise FundFlowError("fund_flow_raw_hash_mismatch")
     days = open_days(conn, start, end)
     if not _window(days, start, end) or not _matches(
-        json.loads(raw, parse_float=Decimal), code, days,
+        json.loads(raw, parse_float=str), code, days, strict_numbers=strict_numbers,
     ):
         raise FundFlowError("fund_flow_raw_identity_mismatch")
     return Receipt(
@@ -245,8 +264,10 @@ def owned_receipts(
             hi = dt.date.fromisoformat(request["end"])
             identity = _identity(owner, licence, code, lo, hi)
             if row.params_hash == _key(identity):
-                result.append(_validate(conn, row._mapping, identity, code, lo, hi))
-        except (BjRefusedError, KeyError, TypeError, ValueError, OverflowError):
+                result.append(
+                    _validate(conn, row._mapping, identity, code, lo, hi, strict_numbers=False)
+                )
+        except (BjRefusedError, KeyError, TypeError, ValueError, OverflowError, ArithmeticError):
             continue
     return result
 
@@ -274,7 +295,9 @@ def _check_halt() -> None:
         raise FundFlowError("fund_flow_halted")
 
 
-def _matches(body: object, code: str, days: tuple[dt.date, ...]) -> bool:
+def _matches(
+    body: object, code: str, days: tuple[dt.date, ...], *, strict_numbers: bool = True
+) -> bool:
     if not isinstance(body, list):
         return False
     for row in body:
@@ -284,15 +307,13 @@ def _matches(body: object, code: str, days: tuple[dt.date, ...]) -> bool:
             t = dt.datetime.fromisoformat(row["t"])
         except ValueError:
             return False
-        if not {"zmbtdcje", "zmbddcje", "zmstdcje", "zmsddcje"} <= row.keys():
+        if not set(PRIMARY_AMOUNT_KEYS) <= row.keys():
             return False
-        try:
-            if any(
-                not Decimal(str(row[k])).is_finite()
-                for k in ("zmbzdcje", "zmszdcje", "zmbxdcje", "zmsxdcje") if k in row
-            ):
-                return False
-        except InvalidOperation:
+        if strict_numbers and any(
+            row[k] is not None and parse_bounded_decimal(row[k]) is None
+            for k in (*PRIMARY_AMOUNT_KEYS, *OPTIONAL_AMOUNT_KEYS)
+            if k in row
+        ):
             return False
         if any(str(row[k]).upper() != code[-2:] for k in ("jys", "exchange") if k in row):
             return False

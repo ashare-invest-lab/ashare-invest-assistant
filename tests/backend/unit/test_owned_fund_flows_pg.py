@@ -4,6 +4,7 @@ import base64
 import datetime as dt
 import hashlib
 import json
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import Mock
 from uuid import uuid4
@@ -20,7 +21,8 @@ from app.db.tables.realtime import daily_reports
 from app.db.tables.research import watchlist_items
 from app.ingest import fund_flow_raw as raw
 from app.marketdata.daily_finality import BEIJING
-from app.reports import service
+from app.marketdata.owned_fund_flows import Flow
+from app.reports import fund_flow_observation, service
 from app.reports.fund_flow_observation import report_flow
 from app.reports.models import ArchivedReport
 from sqlalchemy import delete, insert, select, update
@@ -382,3 +384,234 @@ def test_closed_range_and_missing_primary_field(pg_engine, pool, monkeypatch):
     with pytest.raises(raw.FundFlowError, match="window_invalid"):
         raw.fetch_fund_flow(pg_engine, None, CODE, lambda: at(DAY))
     call.assert_not_called()
+
+
+def test_bounded_decimal_rejects_extreme_exponents_and_isolates_bands():
+    # 会让它失败的错误实现：只判 is_finite() 放行 1e999999/-1e999999/1e-999999，
+    # 或主力净额经过 nets 一起计算导致中/小单异常抛 decimal.Overflow。
+    extremes = (
+        "1e999999",
+        "-1e999999",
+        "1e1000000",
+        "-1e1000000",
+        "1e-999999",
+        "-1e-999999",
+        "0e999999",
+        "0e-999999",
+        "1e17",
+        "-1e17",
+        "1e-5",
+        "-1e-5",
+        "1.12345",
+        "1e9999999999999999999",
+        10**17,
+        -(10**17),
+        True,
+        False,
+        "",
+        "9" * 41,
+        "NaN",
+        "Infinity",
+        Decimal("1e1000000"),
+        Decimal("-1e-999999"),
+        Decimal("NaN"),
+        {},
+    )
+    for bad in extremes:
+        assert raw.parse_bounded_decimal(bad) is None
+    for field in (*raw.PRIMARY_AMOUNT_KEYS, *raw.OPTIONAL_AMOUNT_KEYS):
+        for bad in ("1e1000000", "-1e999999", "1e-999999", "-1e-999999", "1e17", "1e-5"):
+            assert not raw._matches([row(DAY) | {field: bad}], CODE, (DAY,))
+        assert raw._matches([row(DAY) | {field: None}], CODE, (DAY,))
+
+    for ok, expected in (
+        (0, "0"),
+        ("0.0000", "0"),
+        ("-1.25", "-1.25"),
+        ("0.0001", "0.0001"),
+        ("-0.0001", "-0.0001"),
+        ("12345678901234567.0001", "12345678901234567.0001"),
+    ):
+        parsed = raw.parse_bounded_decimal(ok)
+        assert parsed is not None
+        text = raw.format_bounded(parsed)
+        assert text == expected and "e" not in text.lower()
+        assert raw._matches([row(DAY) | {"zmbtdcje": ok}], CODE, (DAY,))
+
+    assert raw.safe_sub(Decimal(4), Decimal(1)) == Decimal(3)
+    assert raw.safe_sub(Decimal("1e1000000"), Decimal(1)) is None
+    assert raw.safe_add(Decimal("9e18"), Decimal("9e18")) is None
+    assert raw.safe_main_net_pct(Decimal(4), Decimal(0)) is None
+    assert raw.safe_main_net_pct(Decimal("1e18"), Decimal("0.0001")) is None
+
+    # Direct Flow construction with extreme Decimal on optional band must not break main/display.
+    opt_flow = Flow(
+        at(DAY),
+        True,
+        (
+            Decimal(4),
+            Decimal(1),
+            Decimal(2),
+            Decimal(1),
+            Decimal("1e1000000"),
+            Decimal(3),
+            Decimal(1),
+            Decimal(1),
+        ),
+        "sha",
+    )
+    assert opt_flow.main == Decimal(4)
+    assert opt_flow.nets["medium_net"] is None
+    opt_disp = opt_flow.display(DAY, Decimal(128))
+    assert opt_disp["main_net"] == "4" and opt_disp["medium_net"] is None
+    assert opt_disp["main_net_pct"] is None
+
+    # Direct Flow construction with extreme Decimal on primary band degrades main_net cleanly to None.
+    pri_flow = Flow(
+        at(DAY),
+        True,
+        (
+            Decimal("1e1000000"),
+            Decimal(1),
+            Decimal(2),
+            Decimal(1),
+            Decimal(2),
+            Decimal(3),
+            Decimal(1),
+            Decimal(1),
+        ),
+        "sha",
+    )
+    assert pri_flow.main is None and pri_flow.nets["super_large_net"] is None
+    assert pri_flow.nets["large_net"] == Decimal(1)
+    pri_disp = pri_flow.display(DAY, Decimal(128))
+    assert pri_disp["main_net"] is None and pri_disp["large_net"] == "1"
+
+
+@pytest.mark.parametrize(
+    "extreme",
+    ["1e1000000", "-1e999999", "1e-999999", "-1e-999999", None, "2"],
+    ids=["pos-huge", "neg-huge", "pos-tiny", "neg-tiny", "null", "normal"],
+)
+def test_extreme_optional_band_isolated_in_tab_and_daily_report(pg_engine, pool, extreme):
+    # 会让它失败的错误实现：中单越界科学计数拖垮个股 Tab 抛 Overflow 或令日报吞掉 summary['fund_flow']。
+    from types import SimpleNamespace
+
+    from app.auth import deps
+    from app.config import Settings
+    from app.main import create_app
+    from fastapi.testclient import TestClient
+
+    is_bad_text = isinstance(extreme, str) and extreme != "2"
+    assert raw._matches([row(DAYS[19]) | {"zmbzdcje": extreme}], CODE, (DAYS[19],)) is (
+        not is_bad_text
+    )
+    owner = pool[0]
+    with pg_engine.begin() as conn:
+        conn.execute(insert(watchlist_items).values(user_id=owner, security_code=CODE))
+        rows = [row(d) for d in DAYS[:19]] + [row(DAYS[19]) | {"zmbzdcje": extreme}]
+        receipt(conn, pool, DAYS[:20], at(DAYS[19]), rows=rows)
+
+    app = create_app(Settings(app_env="test", database_url=None, redis_url=None, _env_file=None))
+    app.dependency_overrides[deps.get_engine] = lambda: pg_engine
+    app.dependency_overrides[deps.current_auth] = lambda: SimpleNamespace(user_id=owner)
+    with TestClient(app) as client:
+        resp = client.get(
+            f"/api/v1/securities/{CODE}/fund-flows",
+            params={"from": str(DAYS[0]), "to": str(DAYS[19])},
+        )
+    assert resp.status_code == 200, resp.text
+    view = FlowsResponse.model_validate(resp.json())
+    assert len(view.items) == 20
+    last = view.items[-1]
+    assert last.main_net == "4" and last.super_large_net == "3" and last.large_net == "1"
+    assert last.small_net == "0"
+    if extreme == "2":
+        assert last.medium_net == "-1" and last.main_net_pct == "3.13"
+        assert view.data_status == "fresh"
+    else:
+        assert last.medium_net is None and last.main_net_pct is None
+
+    with pg_engine.begin() as conn:
+        rid = service.build(conn, owner, DAY, at(DAY))
+        rep = conn.execute(select(daily_reports).where(daily_reports.c.id == rid)).one()
+        assert CODE in rep.summary["fund_flow"]
+        ff = rep.summary["fund_flow"][CODE]
+        assert ff["complete_valid_days"] == 20 and ff["traded_days_missing_flow"] == 0
+        assert ff["issue"] == "source_verification_pending"
+        (proof,) = [e for e in rep.body["evidence"] if e["key"] == "f.main_net_20d"]
+        assert proof["value"] == "80"
+        assert service.build(conn, owner, DAY, at(DAY)) == rid
+        ArchivedReport.model_validate(rep.body)
+
+
+@pytest.mark.parametrize(
+    "extreme",
+    ["1e1000000", "-1e999999", "1e-999999", "-1e-999999", None],
+    ids=["pos-huge", "neg-huge", "pos-tiny", "neg-tiny", "null"],
+)
+def test_extreme_primary_band_degrades_to_missing_preserving_report_summary(
+    pg_engine, pool, extreme
+):
+    # 会让它失败的错误实现：主档越界在 report_flow 抛错并由 dimensions 兜底吞掉 summary['fund_flow']。
+    from types import SimpleNamespace
+
+    from app.auth import deps
+    from app.config import Settings
+    from app.main import create_app
+    from fastapi.testclient import TestClient
+
+    assert raw._matches([row(DAYS[19]) | {"zmbtdcje": extreme}], CODE, (DAYS[19],)) is (
+        extreme is None
+    )
+    owner = pool[0]
+    with pg_engine.begin() as conn:
+        conn.execute(insert(watchlist_items).values(user_id=owner, security_code=CODE))
+        rows = [row(d) for d in DAYS[:19]] + [row(DAYS[19]) | {"zmbtdcje": extreme}]
+        receipt(conn, pool, DAYS[:20], at(DAYS[19]), rows=rows)
+
+    app = create_app(Settings(app_env="test", database_url=None, redis_url=None, _env_file=None))
+    app.dependency_overrides[deps.get_engine] = lambda: pg_engine
+    app.dependency_overrides[deps.current_auth] = lambda: SimpleNamespace(user_id=owner)
+    with TestClient(app) as client:
+        resp = client.get(
+            f"/api/v1/securities/{CODE}/fund-flows",
+            params={"from": str(DAYS[0]), "to": str(DAYS[19])},
+        )
+    assert resp.status_code == 200, resp.text
+    view = FlowsResponse.model_validate(resp.json())
+    assert view.data_status == "partial" and len(view.items) == 20
+    last = view.items[-1]
+    assert last.super_large_net is None and last.main_net is None
+    assert last.large_net == "1" and last.medium_net == "-1" and last.small_net == "0"
+    assert last.main_net_pct is None
+
+    with pg_engine.begin() as conn:
+        rid = service.build(conn, owner, DAY, at(DAY))
+        rep = conn.execute(select(daily_reports).where(daily_reports.c.id == rid)).one()
+        assert CODE in rep.summary["fund_flow"]
+        ff = rep.summary["fund_flow"][CODE]
+        assert ff["complete_valid_days"] == 19 and ff["traded_days_missing_flow"] == 1
+        assert ff["missing"] == [str(DAYS[19])] and ff["issue"] == "traded_days_missing_flow"
+        (proof,) = [e for e in rep.body["evidence"] if e["key"] == "f.main_net_20d"]
+        assert proof["value"] is None
+        cap = next(
+            d for d in rep.body["stocks"][0]["dimensions"] if d["dimension"] == "capital"
+        )
+        assert not any(g["reason"] == "upstream_error" for g in cap["gaps"])
+        assert service.build(conn, owner, DAY, at(DAY)) == rid
+        ArchivedReport.model_validate(rep.body)
+
+
+def test_report_flow_sum_overflow_degrades_without_dropping_summary(
+    pg_engine, pool, monkeypatch
+):
+    # 会让它失败的错误实现：累计 20 日净额溢出时直接抛 ArithmeticError 而丢失覆盖证据。
+    with pg_engine.begin() as conn:
+        owner = pool[0]
+        receipt(conn, pool, DAYS[:20], at(DAYS[19]))
+        monkeypatch.setattr(fund_flow_observation, "safe_add", lambda _a, _b: None)
+        value, stamp, basis = report_flow(conn, owner, CODE, DAY, at(DAY))
+        assert value is None and stamp is None
+        assert basis["traded_days_missing_flow"] == 20
+        assert basis["issue"] == "traded_days_missing_flow"
