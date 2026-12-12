@@ -37,6 +37,18 @@ from app.schemas.enums import DataStatus, GapReason, MarketRegime, MarketSession
 BEIJING = ZoneInfo("Asia/Shanghai")
 _change_pct_text = change_pct_text
 FULL_MARKET_ENDPOINT = "mairui.ssjy_all"
+# IDXUNIT 阶段 B（DIRECTION@b4739f63 04:35 裁定，ai.0 + ai.7 双席离线复核）：
+# 仅放行 2026-12-11 公开表原精度 <= 0.5 ULP 下唯一命中倍率 1（元）的四只沪市指数；
+# 399001.SZ（亚元尾差逾 0.5 ULP）与 399006.SZ（公开表双口径未验证）继续保持折叠。
+VERIFIED_INDEX_AMOUNT_CNY_CODES: frozenset[str] = frozenset({
+    "000001.SH",
+    "000300.SH",
+    "000905.SH",
+    "000688.SH",
+})
+_INDEX_AMOUNT_MAX_ADJUSTED = 16
+_INDEX_AMOUNT_MAX_SCALE = 6
+_INDEX_AMOUNT_MAX_LEN = 40
 
 
 class Breadth(m.Model):
@@ -410,19 +422,33 @@ def _pool_excludes_bj(conn: Connection, user_id: uuid.UUID, at: dt.datetime) -> 
     )
 
 
-def _raw_amount_present(body: object, day: dt.date) -> bool:
+def _raw_amount_value(body: object, day: dt.date) -> Decimal | None:
     if not isinstance(body, list):
-        return False
+        return None
     dates = {day.isoformat(), day.strftime("%Y%m%d"), f"{day} 00:00:00"}
     matches = [
         item.get("a") for item in body
         if isinstance(item, dict) and str(item.get("t")).strip() in dates
     ]
-    if len(matches) != 1:
-        return False
+    if len(matches) != 1 or isinstance(matches[0], bool) or matches[0] is None:
+        return None
     value = str(matches[0]).strip()
     decimal_pattern = r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
-    return bool(re.fullmatch(decimal_pattern, value)) and _positive(_decimal(value))
+    if len(value) > _INDEX_AMOUNT_MAX_LEN or not re.fullmatch(decimal_pattern, value):
+        return None
+    parsed = _decimal(value)
+    if parsed is None or parsed <= 0:
+        return None
+    exp = parsed.as_tuple().exponent
+    if (
+        isinstance(exp, str)
+        or exp < -_INDEX_AMOUNT_MAX_SCALE
+        or exp > _INDEX_AMOUNT_MAX_ADJUSTED
+        or parsed.adjusted() < -_INDEX_AMOUNT_MAX_SCALE
+        or parsed.adjusted() > _INDEX_AMOUNT_MAX_ADJUSTED
+    ):
+        return None
+    return parsed
 
 
 def _index_daily_rows(
@@ -473,15 +499,28 @@ def _index_daily_rows(
                 .order_by(v.code, v.seen_at.desc())
             ).all()
         }
-    return [
-        {
-            "code": row.code, "trade_date": row.trade_date, "close": row.close,
-            "pre_close": previous.get(row.code), "fetched_at": row.seen_at,
-            "raw_amount_present": _raw_amount_present(row.body, row.trade_date),
-            "amount": None, "volume": None, "is_suspended": False,
-        }
-        for row in rows
-    ]
+    result: list[dict[str, object]] = []
+    for row in rows:
+        raw_amount = _raw_amount_value(row.body, row.trade_date)
+        verified_amount = (
+            raw_amount
+            if raw_amount is not None and row.code in VERIFIED_INDEX_AMOUNT_CNY_CODES
+            else None
+        )
+        result.append(
+            {
+                "code": row.code,
+                "trade_date": row.trade_date,
+                "close": row.close,
+                "pre_close": previous.get(row.code),
+                "fetched_at": row.seen_at,
+                "raw_amount_present": raw_amount is not None,
+                "amount": verified_amount,
+                "volume": None,
+                "is_suspended": False,
+            }
+        )
+    return result
 
 
 def _daily_rows(
