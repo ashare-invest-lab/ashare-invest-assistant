@@ -3,9 +3,8 @@
 
 口径：
 - 账户有流水（期初持仓 / 未作废成交）→ 用重放得到的 ``holdings``；没有流水 → 用最新有效持仓快照。
-- 现价来源依次为（R6 ②）：① 本人有效许可下该证券最近可见的合格日线收盘价（``market.daily_bars``，
-  ``adj_type=none``；只读已有数据，不触发取数）；② 最近一次持仓快照的 ``last_price_ref``；
-  ③ 都没有 → 该行按成本估算，``estimated=true``，``market_value``、``pnl``、``pnl_pct`` 为 null。
+- 估值优先取本人同证未复权当日终值，再取已证盘后快照、较早终值、同户券商参考价。
+  缺价时仅按已知成本估算，行内市值、盈亏仍为空。
 - 不在证券主数据中（``security_type=null``，主要是可转债）：无行情，同样按成本估算、
   ``estimated=true``（问题 63 / U3、v0.2.9 #1–#3）。
 - 现金以最近可核实的时点为准。所选账户缺余额或数量未核实时，不展示依赖它的总资产或仓位。
@@ -30,12 +29,13 @@ from typing import Annotated, Any, Final
 
 from fastapi import APIRouter, Header, Response
 from pydantic import BaseModel
-from sqlalchemy import Connection, func, select
+from sqlalchemy import Connection, func, literal, select
 
 from app.api.v1.accounts import owned_account, user_account_ids
 from app.api.v1.imports import ETAG_RESPONSES, etag_response
 from app.api.v1.trades import names_from_imports
 from app.auth.deps import AuthDep, EngineDep
+from app.common.errors import AppError, ErrorCode
 from app.db.read_snapshot import repeatable_read
 from app.db.tables.accounts import (
     broker_position_snapshot_items,
@@ -96,6 +96,12 @@ class Position(BaseModel):
 
 
 class Portfolio(BaseModel):
+    cash_as_of: str | None = None
+    cash_verified_through: str | None = None
+    cash_available: str | None = None
+    position_pct: str | None = None
+    pnl_day: str | None = None
+    marks: list[dict[str, str | None]] = []
     cash: str | None
     total_assets: str | None
     positions: list[Position]
@@ -113,6 +119,11 @@ class _Pos:
     cost_known: bool = True
     price: Decimal | None = None
     price_at: dt.datetime | None = None
+    valuation_source: str = "cost"
+
+    @property
+    def value(self) -> Decimal:
+        return self.qty * self.price if self.price is not None else self.cost_total
 
 
 @dataclass
@@ -123,7 +134,19 @@ class _Acc:
     gaps: list[dict[str, str]] = field(default_factory=list)
     cash_available: Decimal | None = None
     cash_available_basis: CashBasis | None = None
+    cash_absent: bool = False
     positions_verified: bool = True
+    cash_as_of: dt.datetime | None = None
+    cash_verified_through: dt.datetime | None = None
+    pnl_day: Decimal | None = None
+
+    @property
+    def total(self) -> Decimal | None:
+        if self.cash is None or not self.positions_verified or any(
+            p.price is None and not p.cost_known for p in self.positions.values()
+        ):
+            return None
+        return sum((p.value for p in self.positions.values()), self.cash)
 
 
 def _s(v: Decimal | None, q: Decimal = MONEY_DP) -> str | None:
@@ -251,6 +274,17 @@ def _account(
             .order_by(func.coalesce(s.as_of, s.created_at).desc())
         )
     snap = conn.execute(snapshots.order_by(s.version_no.desc()).limit(1)).first()
+    if snap is None and valuation_at is not None:
+        # Legacy unbatched statements can describe quantities, never a cash receipt.
+        snap = conn.execute(
+            select(broker_position_snapshots, literal(True).label("assumed_time"))
+            .where(
+                s.account_id == account_id, s.import_batch_id.is_(None),
+                func.coalesce(s.as_of, s.created_at) <= valuation_at, s.created_at <= valuation_at,
+            )
+            .order_by(func.coalesce(s.as_of, s.created_at).desc(), s.version_no.desc())
+            .limit(1)
+        ).first()
     items: dict[str, Any] = {}
     snap_day: dt.date | None = None
     snap_at: dt.datetime | None = None
@@ -355,6 +389,8 @@ def _account(
         evidence = read_cash(conn, account_id, snap, valuation_at)
         acc.cash, acc.cash_available = evidence.balance, evidence.available
         acc.cash_available_basis = evidence.basis
+        acc.cash_absent = evidence.absent
+        acc.cash_as_of = evidence.as_of
         if evidence.missing:
             acc.gaps.append(
                 {"key": "cash", "reason": "user_input_missing", "message": evidence.missing}
@@ -364,7 +400,7 @@ def _account(
                 {
                     "key": "account.cash_available",
                     "reason": "user_input_missing",
-                    "message": "当前凭据仅确认余额，先前的券商可用资金已过时。",
+                    "message": "当前凭据仅提供现金余额，券商可用资金未录入。",
                 }
             )
         if snap is not None and not positions_match(
@@ -408,22 +444,40 @@ def build_portfolio(
     conn: Connection, account_ids: list[uuid.UUID], *, owner: uuid.UUID | None = None
 ) -> dict[str, Any]:
     now = dt.datetime.now(BEIJING)
+    from app.aggregates.account_valuation import totals, value_account
+    from app.aggregates.calendar import market_clock
+    from app.config import get_settings
+
+    calendar_missing = False
     today = now.date()
+    if account_ids:
+        try:
+            today = market_clock(conn, now, get_settings().business.market_rules).trade_date
+        except AppError as exc:
+            if exc.code != ErrorCode.CALENDAR_NOT_COVERED:
+                raise
+            calendar_missing = True
     by_code: dict[str, list[_Pos]] = {}
     gaps: list[dict[str, str]] = []
-    cash = ZERO
-    positions_verified = True
-    cash_missing = not account_ids
+    group = []
     for aid in account_ids:
-        acc = _account(conn, aid, today, valuation_at=now)
-        positions_verified &= acc.positions_verified
+        if owner is None:
+            from app.db.tables.accounts import accounts
+
+            owner = conn.scalar(select(accounts.c.user_id).where(accounts.c.id == aid))
+        if owner is None:
+            raise ValueError("missing account owner")
+        acc = value_account(conn, owner, aid, today, now)
+        if calendar_missing:
+            acc.pnl_day = None
+            acc.gaps.append({
+                "key": "account.calendar", "reason": "no_source",
+                "message": "交易日历未覆盖当前日期，无法确认最新收盘日。",
+            })
+        group.append(acc)
         for item in acc.gaps:
-            if item["key"] != "account.cash_available" and item not in gaps:
+            if item not in gaps:
                 gaps.append(item)
-        if acc.cash is None:
-            cash_missing = True
-        else:
-            cash += acc.cash
         for code, p in acc.positions.items():
             by_code.setdefault(code, []).append(p)
     codes = set(by_code)
@@ -440,17 +494,11 @@ def build_portfolio(
                 names[code] = name
         for code, name in names_from_imports(conn, account_ids, codes - names.keys()).items():
             names.setdefault(code, name)
-    # A daily close has to pass the same licence and finality checks as the quote API.
-    # Import here because daily_snapshot also depends on the aggregate views.
     from app.marketdata.daily_snapshot import active_licence_id
-    from app.marketdata.quotes_read import _daily_closes
 
     licence = active_licence_id(conn, owner, now) if owner and types else None
-    closes = _daily_closes(conn, tuple(sorted(types)), licence, now) if licence else {}
-
+    summary = totals(group)
     rows: list[dict[str, Any]] = []
-    total_value = ZERO
-    value_missing = False
     no_price = cb = unknown = no_cost = False
     price_times: list[dt.datetime] = []
     for code, parts in sorted(by_code.items()):
@@ -463,23 +511,11 @@ def build_portfolio(
         no_cost |= not cost_known
         value = ZERO
         estimated = False
-        bar = closes.get(code)
-        # An owner-visible market close applies to all selected accounts. A broker
-        # reference is only evidence for the specific account that supplied it.
         for part in parts:
-            if bar is not None and bar.close > 0:
-                price = bar.close
-                stamp: dt.datetime | None = dt.datetime.combine(bar.trade_date, CLOSE_TIME, BEIJING)
-            else:
-                price, stamp = (part.price, part.price_at) if stype else (None, None)
-            if price is not None and price > 0:
-                value += price * part.qty
-                if stamp is not None:
-                    price_times.append(stamp)
-            else:
-                estimated = True
-                value += part.cost_total
-                value_missing |= not part.cost_known
+            value += part.value
+            estimated |= part.price is None
+            if part.price_at:
+                price_times.append(part.price_at)
         if estimated:
             kind = instrument_kind(code, stype)
             if kind == "convertible_bond":
@@ -491,7 +527,6 @@ def build_portfolio(
         mv = None if estimated else value
         pnl = mv - cost if mv is not None and cost_known else None
         pnl_pct = pnl / cost * 100 if pnl is not None and cost else None
-        total_value += value
         rows.append(
             {
                 "security_code": code,
@@ -510,7 +545,7 @@ def build_portfolio(
                 "_value": value,
             }
         )
-    total = None if cash_missing or not positions_verified or value_missing else cash + total_value
+    total = sum((a.total or ZERO for a in group), ZERO) if summary["total_assets"] else None
     for r in rows:
         v = r.pop("_value")
         if total is not None and total > 0:
@@ -574,9 +609,16 @@ def build_portfolio(
             }
         )
     # #31 ②：exposure.sector 缺口不单独降级；估算行（cb / unknown / no_price）都已列缺口
-    if any(g["key"] != "exposure.sector" for g in gaps) or any(r["estimated"] for r in rows):
+    informational = {"exposure.sector", "account.calendar"}
+    if len(group) == 1 and rows and all(m["source"] == "broker" for m in summary["marks"]):
+        # A broker reference alone does not establish day PnL or spendable cash.
+        informational.update(("account.cash_available", "account.pnl_day"))
+    if calendar_missing and price_times and not any(r["estimated"] for r in rows):
+        # A quoted snapshot cannot be certified as current across a calendar hole.
+        status = DataStatus.STALE
+    elif any(g["key"] not in informational for g in gaps) or any(r["estimated"] for r in rows):
         status = DataStatus.PARTIAL
-    elif price_times and min(price_times) < latest_close_at(conn, now):
+    elif calendar_missing or (price_times and min(price_times) < latest_close_at(conn, now)):
         status = DataStatus.STALE
     else:
         status = DataStatus.FRESH
@@ -586,8 +628,7 @@ def build_portfolio(
         else _ledger_as_of(conn, account_ids) or dt.datetime.combine(today, dt.time(), BEIJING)
     )
     return {
-        "cash": _s(None if cash_missing else cash),
-        "total_assets": _s(total),
+        **summary,
         "positions": rows,
         "exposure": {"sector": []},
         "data_status": status.value,

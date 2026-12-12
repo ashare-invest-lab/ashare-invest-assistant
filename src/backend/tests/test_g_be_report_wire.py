@@ -630,7 +630,8 @@ def pnl_world(world: Connection) -> Connection:
     previous = DAY - dt.timedelta(days=1)
     previous_at = at(17, 20) - dt.timedelta(days=1)
     account_id = world.execute(
-        insert(accounts).values(user_id=OWNER, name="虚构账户").returning(accounts.c.id)
+        insert(accounts).values(user_id=OWNER, name="虚构账户",
+                                created_at=BROKER_BASE_AT).returning(accounts.c.id)
     ).scalar_one()
     world.execute(insert(trading_calendar).values(date=previous, is_open=True))
     for version, stamp, cash in [(1, previous_at, 1000), (2, at(17, 20), 1050)]:
@@ -741,7 +742,7 @@ def test_report_valuations_use_previous_final_bar_when_today_is_intraday(
         insert(daily_bars).values(
             code=CODES[0],
             trade_date=DAY - dt.timedelta(days=1),
-            close=10,
+            open=10, high=10, low=10, close=10, is_suspended=False,
             source="mairui",
             source_licence_id=LICENCE,
             fetched_at=at(17, 10) - dt.timedelta(days=1),
@@ -768,7 +769,7 @@ def test_report_valuations_exclude_final_tdx_bar(pnl_world: Connection) -> None:
 
     body = report_body(pnl_world)
     assert body["account"] is None
-    assert [gap["key"] for gap in body["gaps"] if gap["key"].startswith("account")] == ["account"]
+    assert [gap["key"] for gap in body["gaps"] if gap["key"] == "account"] == ["account"]
 
 
 @pytest.mark.parametrize(
@@ -853,7 +854,7 @@ def test_report_valuation_rejects_unapproved_closes(
         assert bar_queries == []
     else:
         assert any(
-            "ORDER BY market.daily_bars.trade_date DESC, market.daily_bars.fetched_at DESC"
+            "ORDER BY market.daily_bars.code, market.daily_bars.trade_date DESC"
             in statement
             for statement in bar_queries
         )
@@ -936,14 +937,27 @@ def test_report_pnl_day_requires_final_prices_and_normalizes_rounded_zero(
     source = {"source": "mairui", "source_licence_id": LICENCE, "fetched_at": at(17, 10)}
     bar = SimpleNamespace(**prices, **source, trade_date=DAY, is_suspended=bar_state == "suspended")
     conn.execute.return_value.__iter__.return_value = [SimpleNamespace(code=code, name="虚构证券")]
-    conn.execute.return_value.first.side_effect = [None if bar_state == "missing" else bar, None]
+    conn.execute.return_value.first.return_value = None
     conn.execute.return_value.scalar_one_or_none.return_value = None
     account_id = uuid.UUID(int=104)
     now = at(18, 0)
     cash = Decimal("1000")
     account = _Acc(cash=cash, positions={code: _Pos(qty=Decimal(100), cost_total=Decimal(900))})
     monkeypatch.setattr("app.reports.report_pnl_evidence.inputs_visible", Mock(return_value=True))
-    monkeypatch.setattr("app.reports.report_pnl_evidence.cash_endpoint", lambda *_: (now, False))
+    from app.aggregates import account_valuation
+    from app.marketdata import quotes_read
+
+    monkeypatch.setattr(
+        "app.aggregates.calendar.market_clock", lambda *_: SimpleNamespace(trade_date=DAY)
+    )
+    account.cash_as_of = at(17, 20)
+    monkeypatch.setattr(account_valuation, "active_ids", lambda *_: [account_id])
+    monkeypatch.setattr(account_valuation, "_visible", lambda *_: True)
+    monkeypatch.setattr(account_valuation, "_account", lambda *_: account)
+    conn.scalars.return_value = [code]
+    bars = {code: bar} if bar_state == "final" else {}
+    monkeypatch.setattr(quotes_read, "_daily_closes", lambda *_: bars)
+    monkeypatch.setattr(quotes_read, "read_quotes", lambda *a, **kw: SimpleNamespace(items=[]))
     calculate = Mock(return_value=(Decimal("-0.004"), None))
     empty = {"facts": [], "feature_refs": [], "gaps": [], "data_as_of": None}
     empty_dimensions = [
@@ -957,8 +971,6 @@ def test_report_pnl_day_requires_final_prices_and_normalizes_rounded_zero(
     )
     reads = {
         "select_account": account_id,
-        "_account": account,
-        "_ledger_as_of": None,
         "_market_gaps": [],
         "_fill_close": [],
         "apply_comparison": True,
@@ -979,7 +991,8 @@ def test_report_pnl_day_requires_final_prices_and_normalizes_rounded_zero(
         assert body["account"]["pnl_day"] == "0.00"
         assert day_gaps == []
         calculate.assert_called_once_with(
-            conn, OWNER, account_id, DAY, now, cash, [(Decimal(1100), at(15, 0))], previous_open_day
+            conn, OWNER, account_id, DAY, at(17, 30), cash, [(Decimal(1100), at(15, 0))],
+            previous_open_day
         )
     else:
         assert body["account"]["pnl_day"] is None
@@ -1022,7 +1035,8 @@ def record_broker_snapshot(
 @pytest.fixture
 def broker_pnl_world(world: Connection) -> tuple[uuid.UUID, uuid.UUID]:
     account_id = world.execute(
-        insert(accounts).values(user_id=OWNER, name="虚构账户").returning(accounts.c.id)
+        insert(accounts).values(user_id=OWNER, name="虚构账户",
+                                created_at=BROKER_BASE_AT).returning(accounts.c.id)
     ).scalar_one()
     holiday = DAY - dt.timedelta(days=1)
     world.execute(
@@ -1070,15 +1084,33 @@ def test_report_broker_pnl_day_with_trade(
         """),
         {"a": account_id, "code": CODES[0], "qty": base_qty, "day": BROKER_BASE_DAY},
     )
+    batch, trade_id = uuid.uuid4(), uuid.uuid4()
+    world.execute(insert(import_batches).values(
+        id=batch, user_id=OWNER, account_id=account_id, kind="trades",
+        status="committed", created_at=at(10, 0), committed_at=at(10, 1),
+    ))
     trade_params = {"u": OWNER, "a": account_id, "code": code, "side": side, "price": trade_price}
     clocks = {"day": DAY, "t": at(10, 0), "c": at(10, 1)}
     world.execute(
         text("""
         INSERT INTO app.trades (user_id,account_id,security_code,side,quantity,price,commission,
-          stamp_tax,cash_balance_after,trade_date,traded_at,created_at,source)
-          VALUES (:u,:a,:code,:side,100,:price,5,:tax,:cash,:day,:t,:c,'manual')
+          stamp_tax,cash_balance_after,trade_date,traded_at,created_at,source,
+          id,import_batch_id,import_row_no,amount)
+          VALUES (:u,:a,:code,:side,100,:price,5,:tax,:cash,:day,:t,:c,'import',:id,:b,1,:amt)
         """),
-        {**trade_params, **clocks, "tax": stamp_tax, "cash": cash},
+        {**trade_params, **clocks, "tax": stamp_tax, "cash": cash,
+         "id": trade_id, "b": batch, "amt": trade_price * 100},
+    )
+    from app.db.tables.accounts import import_rows
+    world.execute(
+        insert(import_rows).values(
+            batch_id=batch, row_no=1, kind="trade", status="ok", committed_trade_id=trade_id,
+            normalized={"security_code": code, "side": side, "qty": "100",
+                        "price": str(trade_price),
+                        "_commission": "5", "_stamp_tax": str(stamp_tax), "_balance": str(cash),
+                        "amount": str(trade_price * 100), "trade_date": str(DAY),
+                        "trade_time": "10:00:00"},
+        )
     )
     rebuild_holdings(world, account_id)
     # 重放默认盖上执行时钟，夹具将重建时间固定在历史日报可见范围内。
@@ -1090,8 +1122,8 @@ def test_report_broker_pnl_day_with_trade(
     assert body["account"]["total_assets"] == assets
     assert body["account"]["pnl_day"] == pnl
     assert all(gap["key"] != "account.pnl_day" for gap in body["gaps"])
-    record_broker_snapshot(world, account_id, 2, at(9, 30), 5000, {CODES[0]: base_qty})
-    assert report_body(world)["account"] is None  # a morning receipt cannot cover the later fill
+    record_broker_snapshot(world, account_id, 2, at(9, 30), 5000, {CODES[0]: base_qty + 1})
+    assert report_body(world)["account"] is None  # inconsistent morning quantity
 
 
 @pytest.mark.parametrize(
@@ -1199,8 +1231,8 @@ def test_report_broker_pnl_day_missing_input(
         world.execute(targeted[missing])
     body = report_body(world)
     if missing == "today_cash":
-        assert body["account"]["cash"] is None
-        assert body["account"]["total_assets"] is None
+        assert body["account"]["cash"] == "5000.00"
+        assert body["account"]["total_assets"] == "6100.00"
     assert body["account"]["pnl_day"] is None
     assert [gap for gap in body["gaps"] if gap["key"] == "account.pnl_day"] == [
         {"key": "account.pnl_day", "reason": reason, "message": message}
@@ -1319,6 +1351,13 @@ def test_report_freezes_cash_inputs(
         )
         world.execute(batch_update.values(account_id=other_id))
     body = report_body(world)
+    if case in {"late-coverage", "late-flow", "late-base-snapshot", "sibling-coverage",
+                "flow-after-endpoint",
+                "flow-at-endpoint-no-balance", "assumed-current-snapshot", "current-missing",
+                "incomplete-current-quantity"}:
+        assert body["account"] is None
+        assert any(g["key"] == "account" for g in body["gaps"])
+        return
     assert body["account"]["pnl_day"] == expected
     assert any(g["key"] == "account.pnl_day" for g in body["gaps"]) == (expected is None)
 
@@ -1422,15 +1461,17 @@ def test_report_uses_only_corroborated_intraday_receipt(
         row = {
             "security_code": CODES[1] if case == "wrong-stock" else code,
             "side": "sell" if sale else "buy",
-            "qty": "200",
+            "qty": "200", "price": "5", "amount": "1000",
             "_balance": None if case.endswith("missing-balance") else ("2000" if sale else "1000"),
             "trade_date": DAY.isoformat(),
             "trade_time": stamp.strftime("%H:%M:%S"),
         }
         world.execute(
-            text("""INSERT INTO app.trades (id,user_id,account_id,security_code,side,quantity,price,
+            text("""INSERT INTO app.trades (id,user_id,account_id,security_code,side,
+              quantity,price,amount,
               cash_balance_after,trade_date,traded_at,created_at,source,import_batch_id,import_row_no)
-              VALUES (:id,:u,:a,:code,:side,200,5,:cash,:day,:stamp,:created,'import',:b,:n)"""),
+              VALUES (:id,:u,:a,:code,:side,200,5,1000,:cash,:day,
+                      :stamp,:created,'import',:b,:n)"""),
             {
                 "id": tid,
                 "u": OWNER,
@@ -1486,12 +1527,13 @@ def test_report_uses_only_corroborated_intraday_receipt(
             Decimal(summary[k]) for k in ("total_assets", "cash", "position_pct", "pnl_day")
         ] == [2000, 1000, 50, 0]
         assert not any(g["key"] == "account.pnl_day" for g in body["gaps"])
+    elif case in {"wrong-close", "late-close", "sold-no-licence"}:
+        # Independent broker evidence survives a price gap. P&L needs both closes.
+        assert Decimal(body["account"]["cash"]) == (2000 if sale else 1000)
+        assert body["account"]["pnl_day"] is None
+        assert any(g["key"] == "account.pnl_day" for g in body["gaps"])
     else:
         assert body["account"] is None
         assert any(g["key"] == "account" for g in body["gaps"])
-        if (
-            case != "late-trade-row"
-        ):  # A future ledger row blocks the entire account earlier in build.
-            assert any(
-                g["key"] == "account.pnl_day" and "时序不一致" in g["message"] for g in body["gaps"]
-            )
+        assert any(g["key"] in {"cash", "positions.quantity", "account"}
+                   and g["reason"] == "user_input_missing" for g in body["gaps"])

@@ -132,7 +132,7 @@ function PositionsTab({ accountId }: { accountId: string }) {
   const gaps = p.gaps.map(g => g.key === 'positions.cost' && g.message.includes('按 0 输出')
     ? { ...g, message: '部分持仓缺少成本，摊薄成本和浮动盈亏暂无法核实。' }
     : g);
-  const reasons = [...new Set(gaps.filter(g => ['cash', 'positions.quantity', 'positions.cost', 'positions.weight_pct'].includes(g.key)).map(g => g.message))];
+  const reasons = [...new Set(gaps.filter(g => ['account', 'cash', 'positions.quantity', 'positions.cost', 'positions.weight_pct'].includes(g.key)).map(g => g.message))];
   const estLabel = (r: PortfolioPosition) => (r.security_type === null ? '不在主数据·估算' : '估算');
   const dashCell = <span className="mono muted">—</span>;
   const estTag = <Tag className="est-tag" style={{ marginInlineStart: 4, marginInlineEnd: 0 }}>估算</Tag>;
@@ -145,6 +145,11 @@ function PositionsTab({ accountId }: { accountId: string }) {
       <Space size={24} className="kv-line">
         <span>总资产 <b className="mono">{fmtAmount(p.total_assets)}</b>{hasEst && p.total_assets != null ? <span data-testid="total-est">{estTag}</span> : null}</span>
         <span>现金余额 <b className="mono">{fmtAmount(p.cash)}</b></span>
+        {p.cash_as_of && <span>最新已证余额 {fmtTime(p.cash_as_of)}</span>}
+        {p.cash_verified_through && <span>已核至 {fmtTime(p.cash_verified_through)}</span>}
+        {p.cash_available !== undefined && <span>券商可用资金 {fmtAmount(p.cash_available)}</span>}
+        {p.position_pct !== undefined && <span>总仓位 {p.position_pct == null ? '—' : fmtNum(p.position_pct, 1) + '%'}</span>}
+        {p.pnl_day !== undefined && <span>当日盈亏 {p.pnl_day == null ? '—（缺少计算基准）' : signed(p.pnl_day)}</span>}
         <DataStatusTag status={p.data_status} asOf={p.data_as_of} gaps={gaps} />
         <Radio.Group size="small" value={scope} onChange={(e) => setScope(e.target.value as 'account' | 'all')} optionType="button" data-testid="portfolio-scope"
           options={[{ value: 'account', label: '当前账户' }, { value: 'all', label: '合并全部账户' }]} />
