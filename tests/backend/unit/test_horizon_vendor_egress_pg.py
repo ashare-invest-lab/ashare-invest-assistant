@@ -3,7 +3,7 @@
 # ruff: noqa: F811 - imported pytest fixtures
 from contextlib import ExitStack
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from http.client import IncompleteRead
 from types import SimpleNamespace
 from typing import Any
@@ -20,6 +20,7 @@ from app.db.tables.research import watchlist_items
 from app.ingest import adjustment_sources, daily_lists, egress
 from app.ingest import egress_limiter as pacing
 from app.ingest import horizon_vendor_batch as batch
+from app.ingest import horizon_vendor_schedule as schedule
 from app.ingest.core import Call, IngestCore
 from app.ingest.state import Priority
 from sqlalchemy import Connection, Engine, delete, insert, select, text, update
@@ -86,7 +87,9 @@ def wire(world: Engine, monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Wire:
         getaddrinfo=Mock(return_value=[(2, 1, 0, "", ("192.0.2.1", 443))]),
     )
     monkeypatch.setattr(egress, "socket", socket)
-    monkeypatch.setattr(egress, "ssl", SimpleNamespace(create_default_context=Mock()))
+    monkeypatch.setattr(
+        egress, "ssl", SimpleNamespace(create_default_context=Mock(), SSLSocket=object),
+    )
     monkeypatch.setattr(egress.http.client, "HTTPSConnection", Mock(return_value=https))
     monkeypatch.setattr(egress, "get_settings", lambda: SimpleNamespace(redis_url=None))
     monkeypatch.setattr(daily_lists, "credential", Mock(return_value="fixture-only"))
@@ -571,3 +574,346 @@ def test_slow_success_crossing_settlement_cutoff_cannot_write(world: Engine, wir
         _lease_released(peer)
     wire.send.assert_called_once()
     assert wire.refunds == [False]
+
+
+# Only the disposable migrated PG fixture below receives synthetic daily bars.
+# No live transport, business account or production daily-bar writer is used.
+@pytest.fixture
+def scheduled(wire: Wire, monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Settings:
+    import json
+
+    from tests.backend.unit.test_daily_bars_grant_and_trade_date_t_t73b import _forge_root_readonly
+
+    monkeypatch.delenv("MAIRUI_MODE", raising=False)
+    monkeypatch.setattr(schedule, "ROOT", tmp_path)
+    monkeypatch.setattr(schedule, "SESSIONS", 2)
+    receipt = tmp_path / f"s2-adjustment-{D2}.json"
+    receipt.write_text(json.dumps({
+        "kind": schedule.STEP, "endpoint": schedule.SCOPE,
+        "user_id": str(OWNER), "licence_id": str(LICENCE),
+        "not_before": batch._at(D2, 15, 30).isoformat(),
+        "expires_at": stamp(D2, 30).isoformat(),
+        "quota_basis": "rate_only", "quota_reference": "fixture",
+        "max_calls_per_licence_day": 90,
+    }))
+    _forge_root_readonly(monkeypatch, receipt)
+    wire.now = stamp(D2, 21)
+    return Settings(_env_file=None, daily_bars_source="mairui", vendor_adjustment_enabled=True)
+
+
+def _tick(world: Engine, wire: Wire, settings: Settings) -> batch.BatchResult | None:
+    return schedule.tick(world, wire.core, settings, clock=wire.clock, pause=wire.wait)
+
+
+def _claims(world: Engine) -> list[dict[str, Any]]:
+    with world.connect() as conn:
+        return list(conn.scalars(select(pipeline_runs.c.stats).where(
+            pipeline_runs.c.step == schedule.STEP,
+        ).order_by(pipeline_runs.c.started_at)))
+
+
+def _r1_done(conn: Connection) -> None:
+    ident = _enqueue(conn, "done")
+    run = conn.scalar(select(outbox.c.pipeline_run_id).where(outbox.c.id == ident))
+    conn.execute(update(outbox).where(outbox.c.id == ident).values(
+        batch_seq=0, idempotency_key=f"{OWNER}:{D2}:None:daily:0", finished_at=stamp(D2, 16),
+    ))
+    conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == run).values(
+        status="partial", started_at=stamp(D2, 15), finished_at=stamp(D2, 16),
+    ))
+
+
+def test_s2_schedule_b1_handoff_race_and_restart(
+    world: Engine, wire: Wire, scheduled: Settings,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    _persist_zero(world, ())
+    bars = daily_bars.c
+    with world.begin() as conn:
+        _r1_done(conn)
+        conn.execute(update(pipeline_runs).where(pipeline_runs.c.step == "daily_bars.fetch").values(
+            stats={"user_id": str(OWNER), "issues": [f"daily_bars_missing:{CODE}"]},
+        ))
+        conn.execute(delete(daily_bars).where(bars.trade_date == D2))
+        ident = _inflight_b1(conn)
+    assert _tick(world, wire, scheduled) is None
+    wire.send.assert_not_called()
+    assert _claims(world) == [] and not wire.refunds
+    with world.begin() as conn:
+        conn.execute(insert(daily_bars).values(
+            code=CODE, trade_date=D2, adj_type="none", source="mairui",
+            source_licence_id=LICENCE, fetched_at=stamp(D2, 20), is_suspended=False,
+            open=21, high=22, low=19, close=20,
+        ))
+        run = conn.scalar(select(outbox.c.pipeline_run_id).where(outbox.c.id == ident))
+        conn.execute(update(outbox).where(outbox.c.id == ident).values(
+            status="done", finished_at=stamp(D2, 20),
+        ))
+        conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == run).values(
+            status="ok", finished_at=stamp(D2, 20), stats=pipeline_runs.c.stats.concat({"settled": 1}),
+        ))
+    wire.now -= timedelta(microseconds=1)
+    assert _tick(world, wire, scheduled) is None
+    wire.send.assert_not_called()
+    wire.now = stamp(D2, 21)
+    wire.response.return_value.read.return_value = _json([_bar(day) for day in DAYS])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: _tick(world, wire, scheduled), range(2)))
+    assert [r.passed for r in results if r] == [1], results
+    wire.core = IngestCore(scheduled.business.ingest.licences, engine=world)
+    assert _tick(world, wire, scheduled) is None
+    wire.send.assert_called_once()
+    claim, = _claims(world)
+    assert claim["requests"] == claim["answered"] == 1
+    with world.connect() as conn:
+        assert len(_versions(conn, "adjust_factor")) == 1
+        _lease_released(conn)
+
+
+@pytest.mark.parametrize("block", [
+    "off", "absent", "offline", "early", "index", "sector", "late", "unknown", "other",
+    "partial", "foreign", "stale", "pending", "no_routine", "no_outbox", "unsettled",
+])
+def test_s2_schedule_waits_without_claim(
+    world: Engine, wire: Wire, scheduled: Settings, monkeypatch: pytest.MonkeyPatch, block: str,
+) -> None:
+    # 会让它失败的错误实现：只查当前证域，或在 B1 未决、部分窗、错窗时先领取再判定。
+    from app.ingest import benchmark_close, sector_close
+
+    _persist_zero(world, ())
+    with world.begin() as conn:
+        if block == "no_outbox":
+            _ready(conn)
+        elif block != "no_routine":
+            _r1_done(conn)
+        if block == "unsettled":
+            item = _inflight_b1(conn)
+            run = conn.scalar(select(outbox.c.pipeline_run_id).where(outbox.c.id == item))
+            conn.execute(update(outbox).where(outbox.c.id == item).values(
+                status="done", finished_at=stamp(D2, 20),
+            ))
+            conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == run).values(
+                status="partial", finished_at=stamp(D2, 20),
+            ))
+        if block in {"unknown", "other", "pending"}:
+            ident = _inflight_b1(conn, attempted=block != "pending", reserved=int(block != "pending"))
+            if block == "other":
+                conn.execute(update(outbox).where(outbox.c.id == ident).values(
+                    source_licence_id=uuid4(),
+                ))
+        if block == "partial":
+            conn.execute(delete(daily_bars).where(daily_bars.c.trade_date == PREV))
+        if block == "foreign":
+            conn.execute(update(daily_bars).where(daily_bars.c.trade_date == D1).values(
+                source_licence_id=uuid4(),
+            ))
+        if block == "stale":
+            conn.execute(update(daily_bars).where(daily_bars.c.trade_date == D2).values(
+                fetched_at=stamp(D2, 9),
+            ))
+    if block == "off":
+        scheduled = Settings(_env_file=None, daily_bars_source="mairui")
+    if block == "absent":
+        monkeypatch.setattr(schedule, "ROOT", schedule.ROOT / "empty")
+    if block == "offline":
+        monkeypatch.setenv("MAIRUI_MODE", "replay")
+    if block == "early":
+        wire.now = batch._at(D2, 15, 34, 59)
+    if block == "late":
+        wire.now = batch._at(D2, 17, 28, 30)
+    if block == "index":
+        wire.now = batch._at(D2, 17, 28, 35)
+        assert benchmark_close._pre_report_deadlines(wire.now)
+    if block == "sector":
+        wire.now = stamp(D2, 45)
+        assert wire.now.time() == sector_close.COLLECT_AFTER
+    assert _tick(world, wire, scheduled) is None
+    wire.connect.assert_not_called()
+    wire.send.assert_not_called()
+    assert not wire.refunds and _claims(world) == []
+    with world.connect() as conn:
+        assert not _versions(conn, "adjust_factor")
+        _lease_released(conn)
+
+
+@pytest.mark.parametrize(
+    "intervene", ["pause", "deadline", "slow_read", "settlement", "b1", "withdraw"],
+)
+def test_s2_schedule_last_gate_and_settlement(
+    world: Engine, wire: Wire, scheduled: Settings, intervene: str,
+) -> None:
+    # 会让它失败的错误实现：预约后不再核闩、退款已送未明请求、或过硬截点仍写版本。
+    _persist_zero(world, ())
+    with world.begin() as conn:
+        _r1_done(conn)
+    wire.now = batch._at(D2, 17, 28, 29)
+    wire.response.return_value.read.return_value = _json([_bar(d) for d in DAYS])
+
+    def after_charge() -> None:
+        assert _claims(world)[0]["requests"] == 1
+        if intervene == "pause":
+            with world.begin() as conn:
+                conn.execute(update(mairui_egress_limits).where(PROVIDER.scope == pacing.PROVIDER)
+                             .values(paused_until=stamp(D2, 31)))
+        if intervene == "b1":
+            with world.begin() as conn:
+                _inflight_b1(conn)
+        if intervene == "withdraw":
+            (schedule.ROOT / f"s2-adjustment-{D2}.json").write_text("{}")
+        if intervene == "deadline":
+            wire.wait(1)
+
+    def after_send() -> Mock:
+        if intervene == "slow_read":
+            sock = egress.http.client.HTTPSConnection.return_value.sock
+            assert isinstance(sock, egress._DeadlineSocket)
+            wire.now = batch._at(D2, 17, 28, 55)
+            sock.recv(1)
+        if intervene == "settlement":
+            wire.now = stamp(D2, 30)
+        return wire.response.return_value
+
+    wire.after_charge.side_effect = after_charge
+    wire.response.side_effect = after_send
+    result = _tick(world, wire, scheduled)
+    assert result and not result.passed
+    assert _tick(world, wire, scheduled) is None
+    claim, = _claims(world)
+    sent = intervene in {"slow_read", "settlement"}
+    assert claim["requests"] == result.requests == int(sent)
+    assert claim["cancelled"] == int(not sent)
+    assert claim["answered"] == int(intervene == "settlement")
+    assert wire.refunds == [not sent]
+    if sent:
+        wire.send.assert_called_once()
+    else:
+        wire.send.assert_not_called()
+    with world.connect() as conn:
+        _lease_released(conn)
+        assert not _versions(conn, "adjust_factor")
+        assert conn.scalar(select(PROVIDER.http_attempts).where(
+            PROVIDER.scope == pacing.PROVIDER,
+        )) == int(sent)
+
+
+def test_s2_schedule_prefetch_and_close_share_receipt(
+    world: Engine, wire: Wire, scheduled: Settings,
+) -> None:
+    wire.now = batch._at(D2, 15, 35).astimezone(UTC)
+    result = _tick(world, wire, scheduled)
+    assert result and result.passed == result.requests == 1, result
+    wire.send.assert_called_once()
+    assert _tick(world, wire, scheduled) is None
+    wire.now = batch._at(D2, 17, 0)
+    assert _tick(world, wire, scheduled) is None
+    wire.send.assert_called_once()
+    with world.begin() as conn:
+        _r1_done(conn)
+    wire.now = stamp(D2, 21)
+    wire.response.return_value.read.return_value = _json([_bar(d) for d in DAYS])
+    result = _tick(world, wire, scheduled)
+    assert result and result.passed == result.requests == 1, result
+    assert wire.send.call_count == 2
+    assert [(s["phase"], s["requests"], s["answered"]) for s in _claims(world)] == [
+        ("prefetch", 1, 1), ("close", 1, 1),
+    ]
+
+
+def test_s2_schedule_budget_across_process_handles(
+    world: Engine, wire: Wire, scheduled: Settings,
+) -> None:
+    grant = schedule._grant(wire.now)
+    assert grant and grant.cap == 90
+    for phase, count in [("prefetch", 30), ("close", 60)]:
+        ledger = schedule._Ledger(world, grant, D2, phase)
+        with world.begin() as conn:
+            assert ledger.claim(conn, wire.now)
+        if phase == "close":
+            smaller = schedule.Grant(OWNER, LICENCE, 30, grant.digest)
+            with pytest.raises(egress.EgressDenied):
+                schedule._Ledger(world, smaller, D2, phase).reserve()
+            assert ledger.charged() == 0
+        for _ in range(count):
+            ledger.reserve()
+            ledger.observe("response", {})
+        peer = schedule._Ledger(world, grant, D2, phase)
+        with pytest.raises(egress.EgressDenied):
+            peer.reserve()
+        assert peer.charged() == count
+        with world.begin() as conn:
+            if phase == "prefetch":
+                assert not schedule._Ledger(world, grant, D2, "close").claim(conn, wire.now)
+            conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == ledger.key(phase)).values(
+                status="ok", finished_at=wire.now,
+            ))
+    assert sum(row["requests"] for row in _claims(world)) == 90
+    wire.send.assert_not_called()
+
+
+def test_s2_schedule_full_history_and_old_anchor_cannot_replace_today(
+    world: Engine, wire: Wire, scheduled: Settings, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 会让它失败的错误实现：只验两日，或在当日时钟下允许旧锚点重发和覆盖已发布头。
+    from app.db.tables.market import trading_calendar
+
+    from tests.backend.unit.test_daily_adjustment_s1_pg import START
+
+    monkeypatch.setattr(schedule, "SESSIONS", 120)
+    with world.begin() as conn:
+        _r1_done(conn)
+    assert _tick(world, wire, scheduled) is None
+    wire.send.assert_not_called()
+    assert _claims(world) == []
+    extra = [START - timedelta(days=i) for i in range(1, 150)]
+    with world.begin() as conn:
+        conn.execute(insert(trading_calendar), [
+            {"date": d, "is_open": d.weekday() < 5, "source": "reference"} for d in extra
+        ])
+        conn.execute(insert(daily_bars), [
+            {"code": CODE, "trade_date": d, "source": "mairui", "source_licence_id": LICENCE,
+             "is_suspended": False, "open": 21, "high": 22, "low": 19, "close": 20,
+             "fetched_at": stamp(d, 15)} for d in extra if d.weekday() < 5
+        ])
+        days = list(reversed(conn.scalars(select(daily_bars.c.trade_date).where(
+            daily_bars.c.code == CODE, daily_bars.c.trade_date <= D2,
+        ).order_by(daily_bars.c.trade_date.desc()).limit(121)).all()))
+    _persist_zero(world, ())
+    wire.response.return_value.read.return_value = _json([_bar(d) for d in days])
+    result = _tick(world, wire, scheduled)
+    assert result and result.passed == 1, result
+    wire.send.assert_called_once()
+    with world.connect() as conn:
+        current, = _versions(conn, "adjust_factor")
+        assert current.data_date == D2
+        assert current.payload["coverage_start"] == days[1].isoformat()
+    late = batch.run_vendor_adjustment_batch(
+        world, wire.core, owner=OWNER, start=PREV, anchor=D1, phase="close",
+        clock=wire.clock, enabled=lambda: True, pause=wire.wait,
+    )
+    assert late.status == "failed" and late.requests == 0
+    wire.send.assert_called_once()
+    with world.connect() as conn:
+        assert [row.id for row in _versions(conn, "adjust_factor")] == [current.id]
+        candidates, _ = publication.report_selection(conn, OWNER, LICENCE, {CODE}, D2, stamp(D2, 30))
+        assert [item.row.id for item in candidates] == [current.id]
+
+
+def test_s2_schedule_unknown_prefetch_keeps_charge_without_close_replay(
+    world: Engine, wire: Wire, scheduled: Settings,
+) -> None:
+    # 会让它失败的错误实现：网络结果不明退回次数，或重启后以收盘补证再次发送。
+    wire.now = batch._at(D2, 15, 36)
+    wire.response.side_effect = TimeoutError()
+    result = _tick(world, wire, scheduled)
+    assert result and result.requests == 1 and not result.passed
+    wire.send.assert_called_once()
+    wire.now = stamp(D2, 21)
+    with world.begin() as conn:
+        _r1_done(conn)
+    wire.core = IngestCore(scheduled.business.ingest.licences, engine=world)
+    wire.send.reset_mock()
+    assert _tick(world, wire, scheduled) is None
+    wire.send.assert_not_called()
+    claim, = _claims(world)
+    assert claim["requests"] == 1 and claim["answered"] == claim["cancelled"] == 0

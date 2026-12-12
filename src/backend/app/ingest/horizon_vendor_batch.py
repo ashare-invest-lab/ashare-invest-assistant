@@ -198,6 +198,7 @@ class PhaseContext:
     source_factory: Callable[..., adjustment_sources.MairuiAdjustmentSource]
     budget: RequestBudget
     stopped: str | None = None
+    recheck: Callable[[Connection, datetime, str], None] | None = None
 
     def _authorize(self, code: str, *, wire: bool) -> None:
         require(self.enabled(), "adjustment_disabled")
@@ -218,13 +219,17 @@ class PhaseContext:
                 adjustment_sources.require_wire_licence(conn, self.owner, self.licence, now)
                 if close_pending:
                     raise _RoutineClosePendingError()
-                if self.phase == "close" and not daily_bars_ready(conn, self.owner, self.anchor)[0]:
+                if self.phase == "close" and not daily_bars_ready(
+                    conn, self.owner, self.anchor, now=now,
+                )[0]:
                     raise egress.EgressDenied("higher_priority_pending")
             else:
                 require(
                     active_licence_id(conn, self.owner, now, include_paused=True) == self.licence,
                     "licence_unavailable",
                 )
+            if self.recheck is not None:
+                self.recheck(conn, now, code)
             require(code in daily_universe(conn, self.owner, self.anchor), "owned_scope_required")
 
     def _pause_for_retry(self, waits: int) -> bool:
@@ -479,6 +484,9 @@ def run_vendor_adjustment_batch(
     floor: date | None = None,
     cap: int = DAILY_ADJUST_MAIRUI_CAP,
     request_cap: int = DAILY_ADJUST_REQUEST_CAP,
+    expected_licence: UUID | None = None,
+    charged: Callable[[], int] | None = None,
+    recheck: Callable[[Connection, datetime, str], None] | None = None,
     clock: Callable[[], datetime] = _system_clock,
     pause: Callable[[float], None] = time.sleep,
     source_factory: Callable[..., adjustment_sources.MairuiAdjustmentSource] = (
@@ -517,7 +525,7 @@ def run_vendor_adjustment_batch(
         blocked = "window_calendar_incomplete"
     elif not earliest <= started < limit:
         blocked = "derivation_outside_cutoff"
-    elif licence is None:
+    elif licence is None or (expected_licence is not None and licence != expected_licence):
         blocked = "licence_unavailable"
     outcomes: dict[str, str] = {}
     if blocked is not None or licence is None:
@@ -549,6 +557,7 @@ def run_vendor_adjustment_batch(
         pause,
         source_factory,
         RequestBudget(request_cap),
+        recheck=recheck,
     )
     scheduled = 0
     for code in universe:
@@ -581,5 +590,5 @@ def run_vendor_adjustment_batch(
         clock(),
         len(universe),
         outcomes,
-        ctx.budget.used,
+        ctx.budget.used if charged is None else charged(),
     )
