@@ -960,3 +960,17 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 11:25 MST｜S2-A-XCHECK｜BLOCK｜ai.2 在同活跃证现存账对 9 格均未见已发或不明请求，ai.0 指逐页账保留窗及独立证据覆盖未明。未见记录不等于未发；暂放行 0 格。ai.0 仅只读补查历证、父链和 D1/SE1 元数据，ai.7 终审。｜done/8080-GAP1-1212/{s2-19bars-a-preflight-ai0,xcheck-s2-19bars-a-ai2}.md
 - 2026-12-12 11:25 MST｜ANN-EMPTY-AI4｜WIP｜3d73eef0 修公告三态，定点回归及密扫已过，ai.2 反证、ai.1 交验收脚本后接评审，已令无已知阻断时开 PR 并行跑 CI。
 - 2026-12-12 11:25 MST｜STRAT-911-AI3｜PASS｜限研究文档静态复核，非合入签注。#911 留 6 处仓外出处及固定自检未覆盖问题，ai.3 续查来源；正文缺 PRECHECK，未合、未启用。｜done/IDLE-FILL-1212/strat-911-ai3.md
+- 2026-12-12 11:31 MST｜SYNC-1212E-CLOSE｜PASS｜补记整件收尾，10:58:28 MST 直报编排者 8080@e879adf0 走查复跑通过，10:58:32 MST 复读输入已清，原文与回读 SHA-256 前缀同为 0b05217f94d9｜done/SYNC-1212E/walkthrough-ai3.md
+- 2026-12-12 11:31 MST｜LEAD-WORKSTYLE｜DONE｜两轮不过停办并只提一次决策卡，非作者意见一致后才派 ai.7，低优先限一席一轮，存量行保留；ai.7 于 11:27 MST 已确认停审｜orch/tmux-direction@8f075a25
+- 2026-12-12 11:31 MST｜AUTH-S2-19BARS｜BLOCK｜已接受重复风险并取消分批和历史核查，现役入口仅能排 9/19，未启动，累计实发 0，复权仍关｜done/8080-GAP1-1212/s2-19bars-auth-exec-ai0.md
+- 2026-12-12 11:31 MST｜S2-A-XCHECK-AI2-CORRECTION｜BLOCK｜已撤销同证现存账的局部 PASS，ai.2 仅负责日后整批验收｜done/8080-GAP1-1212/xcheck-s2-19bars-a-ai2.md
+- 2026-12-12 11:31 MST｜S2-19BARS-DECIDE｜DECIDE｜已一次提请受控整批入口或维持本地展示，仅处理当前程序限制，不重新提请重复风险｜docs/tmux/decisions/S2-19BARS-1212.md
+- 2026-12-12 11:31 MST｜ANN-EMPTY-AI4｜WIP｜公告修复 PR #984 已开，ai.6 盯同头 CI，ai.1、ai.2 审查，未送签｜ds/8080-ANN-EMPTY-AI4-1212@3d73eef0
+- 2026-12-12 11:31 MST｜ANN-EMPTY-XCHECK-AI2｜PASS｜三类公告空态边界反证通过，尚须同头 CI 与完整评审｜done/IDLE-FILL-1212/ann-xcheck-ai2.md
+- 2026-12-12 11:31 MST｜POSTCLOSE-PREP-AI1｜DONE｜12-14 日报和影子信号脚本首版自测 13/13，1c 由 ai.0 并行补齐｜done/IDLE-FILL-1212/postclose-ai1/selfcheck-ai1.md
+- 2026-12-12 11:31 MST｜POSTCLOSE-1214-XREVIEW-AI3｜PASS｜首版隔离重跑 13/13，正式验收须严格核可追溯信号，异常分支待补测｜done/IDLE-FILL-1212/postclose-xreview-ai3.md
+- 2026-12-12 11:31 MST｜STRAT-911-SOURCES-AI3｜WIP｜停止扩搜，六处外部出处中三处可映射、两处部分对应、一处未验证，未导入或启用｜done/IDLE-FILL-1212/strat-911-sources-ai3.md
+- 2026-12-12 11:33 MST｜DECIDE-S2-19BARS-B｜DECIDE｜按 cfa26b2a 选 B，否决新增入口，仅 ai.0 补正式准入 9 格，硬拒 10 格不动，保持复权关闭；ai.4 一席一轮只读查保护是否自然到期｜docs/tmux/decisions/S2-19BARS-1212.md
+- 2026-12-12 11:33 MST｜POSTCLOSE-1C-PREP-AI0｜PASS｜1c 只读验收脚本隔离自测 13/13，已交 ai.3 异席复验，未验实产｜done/IDLE-FILL-1212/postclose-1c-ai0/README.md
+- 2026-12-12 11:33 MST｜FOCUS-GAPS-XCHECK-AI2｜PASS｜已签 FIX1，休市页面重点关注 3 行，候选为空，交易日待验，初稿作废｜done/IDLE-FILL-1212/focus-gaps-xcheck-ai2.md
+- 2026-12-12 11:33 MST｜BOARD-LINT-AI6｜DONE｜工具 f8bdb355 已装入 tmux-board 专属 pre-push，复跑 25 项通过，只验新增行；旧记录未改｜docs/tmux/scripts/README.md
