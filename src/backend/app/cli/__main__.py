@@ -25,6 +25,7 @@ from app.cli.master_bootstrap import main as master_bootstrap_main
 from app.cli.minute_bars_backfill import main as minute_bars_backfill_main
 from app.cli.tdx_import import daily_main as tdx_daily_main
 from app.cli.tdx_import import intraday_main as tdx_intraday_main
+from app.cli.tdx_parquet import main as tdx_parquet_main
 
 COMMANDS: dict[str, Callable[[list[str]], int]] = {
     "delete-user-data": delete_user_data_main,
@@ -47,6 +48,7 @@ COMMANDS: dict[str, Callable[[list[str]], int]] = {
     "daily-g2-declare": daily_g2_declare_main,
     "daily-bars-import-tdx": tdx_daily_main,
     "intraday-bars-import-tdx": tdx_intraday_main,
+    "intraday-bars-convert-tdx": tdx_parquet_main,
 }
 
 
@@ -82,7 +84,9 @@ def main(argv: list[str] | None = None) -> int:
             "      python -m app.cli daily-bars-import-tdx --root <dir> --audit-dir <dir> "
             "--until YYYY-MM-DD [--from YYYY-MM-DD] [--apply]\n"
             "      python -m app.cli intraday-bars-import-tdx --kind lc1|lc5 --root <dir> "
-            "--audit-dir <dir> [--until YYYY-MM-DD] [--apply]",
+            "--audit-dir <dir> [--until YYYY-MM-DD] [--apply]\n"
+            "      python -m app.cli intraday-bars-convert-tdx --root <dir> --out <dir> "
+            "--catalog <file> [--from YYYY-MM-DD] [--until YYYY-MM-DD] [--apply]",
             file=sys.stderr,
         )
         return 2
