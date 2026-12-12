@@ -11,6 +11,8 @@ import uuid
 from collections.abc import Iterator
 from decimal import Decimal
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import psycopg
 import pytest
@@ -996,3 +998,44 @@ def test_g1_index_excludes_closed_days_early_and_bad_closes(isolated_pg: Engine)
         series = index_regime.read_benchmark_series(conn, lid, day, cutoff)
         assert series.open_days == tuple(days)
         assert list(series.closes) == [day]
+
+
+def test_incomplete_projection_refuses_partial_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
+    day = dt.date(2026, 6, 30)
+    cutoff = dt.datetime.combine(day, dt.time(17, 30), BEIJING)
+    owner, licence = uuid.uuid4(), uuid.uuid4()
+    conn = MagicMock(spec=Connection)
+    result = conn.execute.return_value
+    partial = SimpleNamespace(date=day)
+    result.all.return_value = [partial]
+    assert not index_regime.read_benchmark_series(conn, licence, day, cutoff).day_verified_open
+    assert not index_regime.verified_report_sessions(conn, day, cutoff, 1)
+    assert index_regime.read(conn, licence, day, cutoff).gap
+
+    calendar = SimpleNamespace(
+        date=day, is_open=True, source="mairui", first_seen_at=cutoff, fetched_at=cutoff,
+    )
+    result.all.return_value = [calendar]
+    assert index_regime.verified_report_sessions(conn, day, cutoff, 1) == (day,)
+    result.all.return_value = [calendar, SimpleNamespace(
+        date=day - dt.timedelta(days=2), is_open=True, source="mairui",
+        first_seen_at=cutoff, fetched_at=cutoff,
+    )]
+    assert not index_regime.verified_report_sessions(conn, day, cutoff, 2)
+    result.all.return_value = [SimpleNamespace(
+        date=day, is_open=True, source=None, first_seen_at=None, fetched_at=None,
+    )]
+    monkeypatch.setattr(index_regime, "_audited_calendar", lambda *_: None)
+    assert not index_regime.verified_report_sessions(conn, day, cutoff, 1)
+    result.all.side_effect = [[calendar], [SimpleNamespace(trade_date=day)]]
+    series = index_regime.read_benchmark_series(conn, licence, day, cutoff)
+    assert series.day_verified_open and not series.closes
+
+    monkeypatch.setattr("app.marketdata.daily_snapshot.active_licence_id", lambda *_: licence)
+    days = tuple(_open_days(21, day))
+    full = index_regime.BenchmarkSeries(True, days, cutoff, {}, {})
+    monkeypatch.setattr(index_regime, "read_benchmark_series", lambda *_: full)
+    result.all.side_effect = [[], [SimpleNamespace(code=SH_CODES[0])]]
+    refused = market_regime.read(conn, owner, licence, day, cutoff)
+    assert refused.regime is None
+    assert "证据字段不完整" in (refused.gap_message or "")

@@ -7,12 +7,14 @@ import hashlib
 import json
 import uuid
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import cache
 from pathlib import Path
+from typing import Any
 
-from sqlalchemy import Connection, func, select
+from sqlalchemy import Connection, Row, Select, func, select
 
 from app.config import get_settings
 from app.db.tables.market import index_daily_bar_versions, raw_payloads, trading_calendar
@@ -100,6 +102,24 @@ class BenchmarkSeries:
     calendar_stamps: dict[dt.date, dt.datetime]
 
 
+class IncompleteProjectionError(Exception):
+    """A result row lacks a requested evidence column."""
+
+
+def projection_rows(
+    conn: Connection, statement: Select[Any], *, require_complete: bool = False,
+) -> Sequence[Row[Any]]:
+    """Never treat an omitted column as SQL NULL or a partial pool as complete."""
+    rows = conn.execute(statement).all()
+    columns = statement.selected_columns.keys()
+    for row in rows:
+        if any(not hasattr(row, key) for key in columns):
+            if require_complete:
+                raise IncompleteProjectionError
+            return ()
+    return rows
+
+
 def read_benchmark_series(
     conn: Connection,
     licence: uuid.UUID,
@@ -114,7 +134,8 @@ def read_benchmark_series(
     visibility semantics of F50 without exposing F50's regime classification.
     """
     calendar = trading_calendar.c
-    cal_rows = conn.execute(
+    cal_rows = projection_rows(
+        conn,
         select(
             calendar.date,
             calendar.is_open,
@@ -125,7 +146,7 @@ def read_benchmark_series(
         .where(calendar.date <= day)
         .order_by(calendar.date.desc())
         .limit(max_calendar_days)
-    ).all()
+    )
     if not cal_rows or cal_rows[0].date != day or not cal_rows[0].is_open:
         return BenchmarkSeries(False, (), None, {}, {})
 
@@ -192,7 +213,8 @@ def read_benchmark_series(
         )
         .subquery()
     )
-    bar_rows = conn.execute(
+    bar_rows = projection_rows(
+        conn,
         select(
             ranked.c.trade_date,
             ranked.c.close,
@@ -202,7 +224,7 @@ def read_benchmark_series(
         )
         .where(ranked.c.position == 1)
         .order_by(ranked.c.trade_date)
-    ).all()
+    )
     closes: dict[dt.date, BenchmarkPoint] = {}
     for row in bar_rows:
         if row.trade_date not in open_set:
@@ -296,24 +318,26 @@ def verified_report_sessions(
         select(cal.date).where(cal.date <= day, cal.is_open)
         .order_by(cal.date.desc()).offset(required - 1).limit(1).scalar_subquery()
     )
-    rows = conn.execute(
-        select(trading_calendar).where(cal.date.between(earliest, day)).order_by(cal.date.desc())
-    ).mappings().all()
-    if not rows or rows[0]["date"] != day or not rows[0]["is_open"]:
+    rows = projection_rows(
+        conn,
+        select(cal.date, cal.is_open, cal.source, cal.first_seen_at, cal.fetched_at)
+        .where(cal.date.between(earliest, day)).order_by(cal.date.desc())
+    )
+    if not rows or rows[0].date != day or not rows[0].is_open:
         return ()
-    if len(rows) != (day - rows[-1]["date"]).days + 1:
+    if len(rows) != (day - rows[-1].date).days + 1:
         return ()
     audit = None
-    if any(row["source"] is None for row in rows):
+    if any(row.source is None for row in rows):
         audit = _audited_calendar(get_settings().config_dir)
     for row in rows:
         if _calendar_available(
-            day=row["date"], is_open=row["is_open"], source=row["source"],
-            first_seen_at=row["first_seen_at"], fetched_at=row["fetched_at"],
+            day=row.date, is_open=row.is_open, source=row.source,
+            first_seen_at=row.first_seen_at, fetched_at=row.fetched_at,
             cutoff=cutoff, audit=audit,
         ) is None:
             return ()
-    return tuple(row["date"] for row in rows if row["is_open"])
+    return tuple(row.date for row in rows if row.is_open)
 
 
 def raw_regime(prices: deque[Decimal]) -> MarketRegime:
@@ -375,7 +399,8 @@ def read(
         .subquery()
     )
     calendar = trading_calendar.c
-    rows = conn.execute(
+    rows = projection_rows(
+        conn,
         select(
             calendar.date,
             calendar.is_open,
@@ -391,7 +416,7 @@ def read(
         .outerjoin(ranked, (ranked.c.trade_date == calendar.date) & (ranked.c.position == 1))
         .where(calendar.date.between(first, day))
         .order_by(calendar.date)
-    ).all()
+    )
     if not rows or rows[-1].date != day or not rows[-1].is_open:
         return IndexRegime(gap="沪深300指数趋势缺少当日可核的开市及日线证据")
 

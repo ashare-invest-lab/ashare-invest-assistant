@@ -307,7 +307,8 @@ def _listed_sh_sz_universes(
         return {}
     min_day, max_day = min(days), max(days)
     s = securities.c
-    stock_rows = conn.execute(
+    stock_rows = index_regime.projection_rows(
+        conn,
         select(
             s.code,
             s.exchange,
@@ -316,15 +317,18 @@ def _listed_sh_sz_universes(
             s.listing_status,
             s.updated_at,
             s.master_as_of,
-        ).where(s.type == "stock", s.exchange.in_(("SH", "SZ")))
-    ).all()
+        ).where(s.type == "stock", s.exchange.in_(("SH", "SZ"))),
+        require_complete=True,
+    )
     h = security_listing_status_history.c
-    hist_rows = conn.execute(
+    hist_rows = index_regime.projection_rows(
+        conn,
         select(h.code, h.listing_status, h.valid_from, h.valid_until, h.recorded_at).where(
             h.valid_from <= max_day,
             h.valid_until.is_(None) | (h.valid_until > min_day),
-        )
-    ).all()
+        ),
+        require_complete=True,
+    )
     hist_by_code: dict[str, list[Any]] = {}
     for hr in hist_rows:
         hist_by_code.setdefault(hr.code, []).append(hr)
@@ -390,7 +394,8 @@ def _breadth_from_history_batch(
     if not days:
         return {}, set()
     b = daily_bars.c
-    rows = conn.execute(
+    rows = index_regime.projection_rows(
+        conn,
         select(b.trade_date, b.code, b.close, b.pre_close, b.volume, b.is_suspended, b.fetched_at)
         .where(
             b.trade_date.in_(days),
@@ -400,8 +405,9 @@ def _breadth_from_history_batch(
             b.fetched_at <= cutoff,
             final_history_bar_clause(b.trade_date, b.fetched_at),
         )
-        .order_by(b.trade_date.asc(), b.code.asc(), b.fetched_at.desc())
-    ).all()
+        .order_by(b.trade_date.asc(), b.code.asc(), b.fetched_at.desc()),
+        require_complete=True,
+    )
     rows_by_day: dict[dt.date, list[Any]] = {d: [] for d in days}
     for r in rows:
         rows_by_day[r.trade_date].append(r)
@@ -476,7 +482,8 @@ def _breadth_from_snapshot(
     close_start = dt.datetime.combine(day, _SNAPSHOT_CLOSE_TIME, BEIJING)
     close_mark = dt.datetime.combine(day, _MARKET_CLOSE_TIME, BEIJING)
     next_day_start = dt.datetime.combine(day + dt.timedelta(days=1), dt.time.min, BEIJING)
-    receipts = conn.execute(
+    receipts = index_regime.projection_rows(
+        conn,
         select(log.id, log.requested_at, log.finished_at)
         .where(
             log.licence_id == licence,
@@ -489,13 +496,15 @@ def _breadth_from_snapshot(
             log.finished_at >= log.requested_at,
             log.finished_at <= cutoff,
         )
-        .order_by(log.requested_at.asc(), log.finished_at.asc(), log.id.asc())
-    ).all()
+        .order_by(log.requested_at.asc(), log.finished_at.asc(), log.id.asc()),
+        require_complete=True,
+    )
     q = quotes_snapshot.c
     selected_batch = None
     selected_rows: list[Any] = []
     for receipt in receipts:
-        rows = conn.execute(
+        rows = index_regime.projection_rows(
+            conn,
             select(
                 q.code, q.price, q.pct_change, q.volume, q.amount,
                 q.is_suspended, q.ts, q.fetched_at, q.payload,
@@ -503,8 +512,9 @@ def _breadth_from_snapshot(
                 q.source == "mairui",
                 q.source_licence_id == licence,
                 q.batch_id == receipt.id,
-            )
-        ).all()
+            ),
+            require_complete=True,
+        )
         if not rows:
             continue
         # Whole-batch visibility and receive-window integrity.
@@ -820,6 +830,18 @@ def read(
             {"calendar_available_at": _iso_utc(series.calendar_available_at)},
         )
 
+    try:
+        return _read_breadth(conn, licence, day, cutoff, series)
+    except index_regime.IncompleteProjectionError:
+        return _fail_result(
+            day, "incomplete_projection", f"大盘环境（{DISPLAY_NOTICE}）：市场宽度证据字段不完整",
+        )
+
+
+def _read_breadth(
+    conn: Connection, licence: uuid.UUID, day: dt.date, cutoff: dt.datetime,
+    series: index_regime.BenchmarkSeries,
+) -> MarketRegimeResult:
     open_days = series.open_days
     if len(open_days) < BREADTH_WINDOW + 1:
         msg = (
