@@ -992,3 +992,6 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 11:47 MST｜POSTCLOSE-1C-FIX1-XREVIEW-AI3｜PASS｜11:46 MST 严格版 1c 原件重跑 56/56，独立探针 66/66，少报、多报、投影重叠均拒；未触实库，不代 12-14 验收｜done/IDLE-FILL-1212/postclose-1c-fix1-xreview-ai3.md
 - 2026-12-12 11:47 MST｜POSTCLOSE-PREP-AI1-FIX1｜DONE｜脚本默认启用严格信号验收，空结果与未求值分列，隔离自测 22/22，已转 ai.3 复核｜done/IDLE-FILL-1212/postclose-ai1/selfcheck-ai1.md
 - 2026-12-12 11:52 MST｜POSTCLOSE-FIX1-XREVIEW-AI3｜BLOCK｜原件 22 例通过，独立反例揭示 5 类可见性误判和环境代理风险，已一次退回补同日关联、回环限制与失败测试，不作为实产验收脚本｜done/IDLE-FILL-1212/postclose-fix1-xreview-ai3.md
+- 2026-12-12 11:55 MST｜CI-RED-984｜BLOCK｜#984@3d73eef0 secret-scan 成功，ci 首轮 backend-shard (3) 失败，汇总随红。ai.3 独查失败项，未送签｜https://github.com/ashare-invest-lab/ashare-invest-assistant/actions/runs/49009962673/job/150746601075
+- 2026-12-12 11:55 MST｜ANN-984-VERIFY-PREP｜DONE｜已备非作者走查清单，无有效依据分支与空包、筛选空的夹具范围分别记录｜done/IDLE-FILL-1212/ann-verify-prep-ai4.md
+- 2026-12-12 11:55 MST｜POSTCLOSE-FIX2-PLAN-AI3｜WIP｜已用隔离虚构数据复现可见性、代理和重定向问题，禁止旧脚本用于实产，FIX2 按同一判据复核｜done/IDLE-FILL-1212/postclose-fix2-plan-ai3.md
