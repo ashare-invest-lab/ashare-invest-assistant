@@ -923,3 +923,5 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 10:48 MST｜S2-19BARS-XCHECK-AI2-1212 核正｜PREP-PASS｜ai.2 已按 ea9a9c2b 重核预备门，补逐页回执、实发记账和有效终值检查，原稿错误基准已纠正，正式反证另记。｜错题 #81
 - 2026-12-12 10:49 MST｜8080-GAP1-S2-19BARS-PLAN-AI1-1212｜DONE｜ai.1 离线卡 61 行，SHA-256 前缀 1c8db0321e15，ai.2 已进入正式反证。此结论限方案成稿，尚未放行实发、启用或签卡。｜done/8080-GAP1-1212/s2-19bars-plan-ai1.md
 - 2026-12-12 10:50 MST｜SYNC-1212E-APPLY-AI0-1212｜PASS｜10:49:30 MST 完成 8080@e879adf01ab62d0be7f0c9259a5a359baa254c36（main ea9a9c2b、树 15ce7680、0062），备份水位一致，8/8 健康、9/9 HTTP 200、外呼增量 0、busy=0。ai.4 已收非登录核验令，登录仍冻结。｜done/SYNC-1212E/result.md
+- 2026-12-12 10:51 MST｜8080-XCHECK-SYNC1212E-CUTOVER-AI4-1212｜PASS｜10:50:37 MST 非登录探针核 8080@e879adf0、双亲、镜像、0062 权限与双触发器、回执 4/4 通过，切换与探针外呼增量均 0。随后放行 ai.3 E FIX2，ai.1 待核脱敏走查结论。｜done/SYNC-1212E/xcheck-cutover-ai4.md
+- 2026-12-12 10:51 MST｜S2-19BARS-READINESS-AI0／IDXUNIT-SZ2-XCHECK-AI4-1212｜WIP｜ai.0 只做 S2 执行条件离线核对，ai.4 仅在 ai.3 提交两指数报告后离线复核，均不动运行树、不开关、不外呼。
