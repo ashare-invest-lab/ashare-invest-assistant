@@ -1075,10 +1075,9 @@ def process(
                 outcome = "pending"
             if held is not None:
                 prior = item["stats"]
-                if "replaced" in prior or "replaced" in stats:
-                    stats["replaced"] = prior.get("replaced", 0) + cast(
-                        int, stats.get("replaced", 0)
-                    )
+                for key in ("replaced", "final_confirmed", "final_revised"):
+                    if key in prior or key in stats:
+                        stats[key] = prior.get(key, 0) + cast(int, stats.get(key, 0))
                 for key in ("inserted", "unchanged", "conflicts", "missing"):
                     stats[key] = prior.get(key, 0) + cast(int, stats[key])
                 stats["codes"] = max(prior.get("codes", 0), stats["codes"])
@@ -1178,6 +1177,7 @@ def process(
                     stop_path=stop,
                     halt_path=halt,
                     run_recorder=record,
+                    pipeline_run_id=item["pipeline_run_id"], outbox_id=item_id,
                     page_days=page_days,
                     code_ready=lambda code: code_ready(conn, code),
                     yield_after_page=segmented,
