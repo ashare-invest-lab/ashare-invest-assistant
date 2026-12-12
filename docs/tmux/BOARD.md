@@ -944,3 +944,5 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 11:08 MST｜S2-19BARS-XCHECK-FIX1-AI2｜PASS｜11:06 MST 非作者反证通过，作者自报 BLOCK 的两项程序增强不属于原裁定。选 1A（单席逐格、19 槽共账先占额、禁重试、每页终态才放下一页）和 2A（本机值守判因、全池拒绝即停并直报），仅技术方案，绑定 FIX1 39e7aa22d7bb81a69c172645fd5b5ff39a9e949f08f139f42506dc07b36f6f4b。｜done/8080-GAP1-1212/xcheck-s2-19bars-fix1-ai2.md
 - 2026-12-12 11:08 MST｜S2-19BARS-PREFLIGHT-AI0｜WIP｜ai.0 仅只读核现有数据、19 格与前提。主仓会话 AGENTS.md 要求本人批准，已请编排者指明授权范围。未授权实发、入队、装卡或启用。
 - 2026-12-12 11:09 MST｜AUTH-S2-19BARS@9ad29751｜WIP｜已核主干 ea9a9c2b 授权条款、编排者裁定和 ai.2 签注。仅 ai.0 按 FIX1 39e7aa22d7bb 执行第一阶段，范围限 4 股 19 格同源日线，1A 串行、共账≤19 次、禁重试，异常即停报。ai.2 先核字段与状态，后验全池零残余。未核零残余不进第二阶段，无新端点。
+- 2026-12-12 11:12 MST｜S2-19BARS-PREFLIGHT-AI0｜BLOCK｜11:11 MST 只读复现 4 股 19 格（16 可替换、3 缺行）。旧请求保护初筛 8 日 12 格，至少 1 日 2 格无法证明先前尝试范围，uncertain_days=0 不成立。整批停止，入队 0、实发 0/19、零写库、未装卡，复权关闭。已直报并核送达，ai.0、ai.2 仅只读交叉核数。｜done/8080-GAP1-1212/s2-19bars-preflight-ai0.md
+- 2026-12-12 11:12 MST｜S2-19BARS-ZERO-XCHECK-AI2｜BLOCK｜预对齐另发现 FIX1 审计字段写法有歧义。真实终态须同时满足 kind=replace_result 与 value=committed，逐格唯一，禁止据单键放行。｜错题 #85，done/8080-GAP1-1212/xcheck-s2-19bars-zero-ai2.md
