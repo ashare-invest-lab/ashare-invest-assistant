@@ -146,6 +146,11 @@ class OwnedAnnouncementsReader:
                     sources=[{"provider": "mairui", "endpoint": announcement_raw.ENDPOINT,
                               "fetched_at": stamp}],
                 )
+            else:
+                result["gaps"][0]["message"] = (
+                    "已核验的采集结果未返回公告标题，不能据此判断是否有其他公告。"
+                    if receipts else "尚无可核验的公告采集记录，无法判断是否有公告。"
+                )
         return result
 
 
@@ -227,7 +232,12 @@ def window(
         if body["data_status"] not in {"pending", "unavailable"}:
             body["data_status"] = "unavailable"
             body["gaps"] = [
-                {"key": "announcements", "reason": "no_source", "message": "请求区间无公告数据"}
+                {
+                    "key": "announcements",
+                    "reason": "no_source",
+                    "message": "已采集的公告中没有符合本次查询条件的记录。",
+                },
+                *body["gaps"],
             ]
     return body
 

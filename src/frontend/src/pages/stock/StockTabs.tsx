@@ -220,12 +220,14 @@ export function AnnouncementsTab({ code }: { code: string }) {
       {q.isPending ? <Loading /> : !q.first ? <ErrorBox error={q.error} /> : (
         <>
           <TabHead status={<DataStatusTag status={q.first.data_status} asOf={q.first.data_as_of} gaps={q.first.gaps} />}>
-            最近 {q.items.length} 条
+            {q.items.length ? `最近 ${q.items.length} 条` : '公告记录'}
           </TabHead>
           <GapNote status={q.first.data_status} gaps={q.first.gaps} asOf={q.first.data_as_of} />
-          {isNotApplicable(q.first.gaps) && q.items.length === 0 ? <div className="loading-box" data-testid="ann-empty">{NOT_APPLICABLE_TEXT}</div> : (
+          {q.items.length > 0 ? (
             <Table className="dense-table static" size="small" rowKey="id" pagination={false} columns={cols} dataSource={q.items} />
-          )}
+          ) : isNotApplicable(q.first.gaps) ? (
+            <div className="loading-box" data-testid="ann-empty">{NOT_APPLICABLE_TEXT}</div>
+          ) : null}
           {/* T-F21：§1.2 游标“加载更多”取更早的公告 */}
           <CursorPager query={q} loaded={q.items.length} testId="ann-pager" />
         </>
