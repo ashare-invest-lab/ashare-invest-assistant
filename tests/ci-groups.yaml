@@ -110,6 +110,7 @@ tests:
   - {"file": "tests/backend/unit/test_gdata_c2t_daily_bars.py", "group": "serial_pg", "keywords": ["world->pg_url", "docker", "Redis fake", "fake transport/mairui_get"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_auto_backfill.py", "group": "serial_pg", "keywords": ["world->pg_url", "fake transport and clock"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_first_batch_cap.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fictional watchlist and counted transport"], "unverified": false}
+  - {"file": "tests/backend/unit/test_owned_fund_flows_pg.py", "group": "serial_pg", "keywords": ["disposable PostgreSQL", "synthetic stock flow receipts", "no network"], "unverified": false}
   - {"file": "tests/backend/unit/test_fund_flow_raw_pg.py", "group": "serial_pg", "keywords": ["disposable PostgreSQL", "one authorised funding range", "fake wire"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_bj_capture_entry.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "synthetic BJ capture", "fake wire"], "unverified": false}
   - {"file": "tests/backend/unit/test_bj_price_write_0548.py", "group": "serial_pg", "keywords": ["world->pg_url", "synthetic BJ capture", "price-only upsert", "active licence"], "unverified": false}

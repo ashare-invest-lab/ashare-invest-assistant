@@ -71,6 +71,7 @@ export function DailyDimensions({ stock, evidence }: { stock: DailyReportStock; 
     return fact.text.startsWith(AMOUNT_FACT_PREFIX) ? fact.text + '（成交额证据归属待核）' : fact.text;
   };
   return <div onClick={(e) => e.stopPropagation()}>
+    {capital && <p role="note"><strong>资金流 · 单位、大单阈值与 15:40 定稿未验证｜仅供展示（复盘按 T-R106 次交易日 09:30 起用）</strong></p>}
     <details className="stc-sec" data-testid={`dimensions-${stock.security_code}`}>
       <summary>六维事实与缺口（不是策略结论）</summary>
       {dimensions == null ? <p className="muted" data-testid="dimensions-legacy">{stock.change_from_previous === 'removed' ? '已移出行没有本期六维分析' : '旧版日报未提供六维分析'}；不补造事实或快照。</p> : <>

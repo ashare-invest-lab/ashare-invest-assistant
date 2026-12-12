@@ -131,6 +131,7 @@ export function FundFlowTab({ code }: { code: string }) {
   ];
   return (
     <div data-testid="tab-fund-flow">
+      <p role="note"><strong>单位、大单阈值与 15:40 定稿未验证｜仅供展示（复盘按 T-R106 次交易日 09:30 起用）</strong></p>
       <TabHead status={<DataStatusTag status={d.data_status} asOf={d.data_as_of} gaps={d.gaps} />}>
         主力 = 超大单 + 大单；分档阈值以数据源口径为准；“—”为该档无数据 <SourcesNote sources={d.sources} />
       </TabHead>

@@ -473,9 +473,14 @@ def scalar(
         side = "涨停" if key == "f.is_limit_up_close" else "跌停"
         issue = f"当日收盘价与适用的{side}价尚未核对，无法确认收盘是否{side}"
         return None, None, None, [missing(key, issue)], {}
-    if key in {"f.main_net_20d", "f.ind_rs20", "f.sw_l1", "f.ann_risk_count_10d"}:
+    if key == "f.main_net_20d":
+        from app.reports.fund_flow_observation import report_flow
+
+        value, at, proof = report_flow(conn, data["owner"], data["code"], day, cutoff)
+        return value, "pending", at, [missing(key, str(proof["issue"]))], proof
+    if key in {"f.ind_rs20", "f.sw_l1", "f.ann_risk_count_10d"}:
         # These producers/identity/unit/frozen receipts are not supplied by a bare
-        # value; do not silently turn a raw scalar into a validated F21/F23 result.
+        # value; do not silently turn a raw scalar into a validated F23 result.
         return None, None, None, [missing(key, "unit_identity_or_frozen_producer_unverified")], {}
     entry = registry.get(key)
     candidates = []
@@ -759,6 +764,7 @@ def build_with_suspension(
     day: dt.date,
     now: dt.datetime,
     *,
+    fund_flow_summary: dict[str, Any] | None = None,
     index_signal: IndexRegime | None = None,
     limit_facts: dict[str, LimitObservation] | None = None,
     post_close_bar_recovery: bool = False,
@@ -842,6 +848,8 @@ def build_with_suspension(
         dimensions.append(result)
         evidence.extend(proof)
         bases[dimension] = basis
+        if dimension == "capital" and fund_flow_summary is not None and "f.main_net_20d" in basis:
+            fund_flow_summary[code] = basis["f.main_net_20d"]
     body = {
         "schema_version": SCHEMA,
         "mapping_version": "P2N-01/7.11.1",
