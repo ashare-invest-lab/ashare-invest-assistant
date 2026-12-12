@@ -270,13 +270,19 @@ export function dailyQfqUnavailable(res: BarsResponse | undefined): boolean {
 }
 
 /** qfq 与 none 使用独立缓存及游标；回落后只消费 none 窗口，不拼接两个价格口径。 */
-export function useBarsWindow(code: string | undefined, freq: Exclude<BarFreq, '1m'>, pageSize: number, opts: { keepPrevious?: boolean; enabled?: boolean } = {}) {
-  const qfq = useAdjustedBarsWindow(code, freq, 'qfq', pageSize, opts);
-  const fallbackToNone = freq === 'd' && !qfq.isPlaceholderData && !qfq.isError && dailyQfqUnavailable(qfq.first);
-  const none = useAdjustedBarsWindow(code, freq, 'none', pageSize, {
-    enabled: (opts.enabled ?? true) && fallbackToNone,
+export function useBarsWindow(code: string | undefined, freq: Exclude<BarFreq, '1m'>, pageSize: number, opts: { keepPrevious?: boolean; enabled?: boolean; adjust?: BarAdjust } = {}) {
+  const forceNone = opts.adjust === 'none';
+  const qfq = useAdjustedBarsWindow(code, freq, 'qfq', pageSize, {
+    ...opts,
+    enabled: !forceNone && (opts.enabled ?? true),
   });
-  return { ...(fallbackToNone ? none : qfq), fallbackToNone };
+  const fallbackToNone = !forceNone && freq === 'd' && !qfq.isPlaceholderData && !qfq.isError && dailyQfqUnavailable(qfq.first);
+  const none = useAdjustedBarsWindow(code, freq, 'none', pageSize, {
+    keepPrevious: opts.keepPrevious,
+    enabled: (opts.enabled ?? true) && (forceNone || fallbackToNone),
+  });
+  const useNone = forceNone || fallbackToNone;
+  return { ...(useNone ? none : qfq), fallbackToNone };
 }
 
 /** 契约 §7.3 /securities/{code}/bars；日/周默认前复权，1m 只能不复权 */
