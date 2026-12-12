@@ -49,7 +49,7 @@ def seed_world(conn, *, none_prices=NONE_5, hfq_prices=HFQ_5) -> None:
     for adj, series in (("none", none_prices), ("hfq", hfq_prices)):
         for d, price in series:
             conn.execute(insert(daily_bars).values(
-                code=CODE, trade_date=d, adj_type=adj, close=price,
+                code=CODE, trade_date=d, adj_type=adj, close=price, is_suspended=False,
                 source="mairui", source_licence_id=LIC_A, fetched_at=final_at(d),
             ))
     open_set = {d for d, _ in none_prices}

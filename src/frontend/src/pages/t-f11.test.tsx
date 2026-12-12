@@ -84,6 +84,7 @@ describe('F-11 四端点 data_as_of=null 不崩', { timeout: 25_000 }, () => {
     renderAt(`/stocks/${code}?tab=announcements`);
     const tab = await screen.findByTestId('tab-announcements', {}, { timeout: 10_000 });
     await waitFor(() => expect(within(tab).getByTestId('ann-disclaimer')).toBeInTheDocument(), { timeout: 8000 });
+    expect(within(tab).getByText(/参数未验证.*K-1 已知局限/)).toBeVisible();
     expectNoBadTime(tab);
     expect(document.querySelector('.error-box')).toBeNull();
   });

@@ -12,8 +12,8 @@ from typing import Any
 from sqlalchemy import Date, Select, Time, cast, func, or_, select
 from sqlalchemy.engine import Connection
 
-from app.db.tables.market import daily_bars, minute_bars, minute_opening_auctions, trading_calendar
-from app.marketdata.daily_finality import BEIJING, final_daily_bar_clause
+from app.db.tables.market import minute_bars, minute_opening_auctions, trading_calendar
+from app.marketdata.daily_finality import BEIJING, effective_daily_bars, final_daily_bar_clause
 from app.marketdata.minute_units import share_factor
 
 log = logging.getLogger(__name__)
@@ -27,8 +27,10 @@ def _at(day: dt.date, time: dt.time = dt.time()) -> dt.datetime:
     return dt.datetime.combine(day, time, BEIJING)
 
 
-def owned_suspensions(code: str, licence: uuid.UUID, now: dt.datetime) -> Select[tuple[dt.date]]:
-    bars = daily_bars.c
+def owned_suspensions(
+    conn: Connection, code: str, licence: uuid.UUID, now: dt.datetime,
+) -> Select[tuple[dt.date]]:
+    bars = effective_daily_bars(conn, now).c
     return select(bars.trade_date).where(
         bars.code == code, bars.adj_type == "none", bars.source == "mairui",
         bars.source_licence_id == licence, bars.fetched_at <= now, bars.is_suspended.is_(True),
@@ -49,6 +51,7 @@ def visible_minutes(
     cols = minute_bars.c
     local = cols.ts.op("AT TIME ZONE")(BEIJING.key)
     clock = cast(local, Time)
+    suspended = owned_suspensions(conn, code, licence, now)
     stmt = select(minute_bars).join(
         trading_calendar, trading_calendar.c.date == cast(local, Date),
     ).where(
@@ -58,8 +61,8 @@ def visible_minutes(
         cols.fetched_at <= now,
         cols.ts <= now,
         trading_calendar.c.is_open,
-        ~owned_suspensions(code, licence, now).where(
-            daily_bars.c.trade_date == trading_calendar.c.date,
+        ~suspended.where(
+            suspended.selected_columns.trade_date == trading_calendar.c.date,
         ).exists(),
     )
     if start is not None:
@@ -125,7 +128,7 @@ def opening_adjustments(
         regular = regular.having(func.sum(minutes.volume) == 0, func.sum(minutes.amount) == 0)
     totals = {day: (volume, amount) for day, volume, amount in conn.execute(regular)}
 
-    bars = daily_bars.c
+    bars = effective_daily_bars(conn, now).c
     daily = conn.execute(select(bars.trade_date, bars.volume, bars.amount).where(
         bars.code == code, bars.trade_date.in_(openings), bars.adj_type == "none",
         bars.source == "mairui", bars.source_licence_id == licence, bars.fetched_at <= now,

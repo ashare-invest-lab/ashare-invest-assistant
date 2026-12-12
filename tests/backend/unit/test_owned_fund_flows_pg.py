@@ -236,6 +236,41 @@ def test_maturity_and_receipt_cutoffs(pg_engine, pool, late):
         )
 
 
+def test_early_bar_revision_is_visible_only_at_receipt(pg_engine, pool):
+    # 会让它失败的错误实现：直读早到原行，或将晚到同证修订提前用于展示和日报。
+    from app.marketdata.daily_bars import DailyBar, DailyBarsResult, upsert_daily_bars
+    from app.marketdata.owned_fund_flows import load
+
+    owner, licence = pool
+    day = DAYS[19]
+    confirmed = at(DAY, 10, 0)
+    before = confirmed - dt.timedelta(microseconds=1)
+    with pg_engine.begin() as conn:
+        receipt(conn, pool, DAYS[:20], at(day))
+        conn.execute(
+            update(daily_bars)
+            .where(daily_bars.c.trade_date == day)
+            .values(fetched_at=at(day, 17, 9))
+        )
+        revised = DailyBar(CODE, day, "none", *(Decimal(1) for _ in range(6)), Decimal(200), False)
+        result = upsert_daily_bars(
+            conn, DailyBarsResult(bars=(revised,)), source="mairui",
+            licence_id=licence, fetched_at=confirmed,
+        )
+        assert result.final_revised == 1
+        assert day not in load(conn, owner, licence, CODE, [day], before)[1]
+        assert day not in load(conn, owner, uuid4(), CODE, [day], confirmed)[1]
+        for cutoff, count in ((before, 19), (confirmed, 20)):
+            observed = fund_flow_observation.observe(conn, owner, CODE, day, cutoff)
+            value, stamp, basis = report_flow(conn, owner, CODE, DAY, cutoff)
+            assert observed.complete_valid_days == basis["complete_valid_days"] == count
+            assert value == str(count * 4)
+        assert stamp == confirmed
+        assert load(conn, owner, licence, CODE, [day], confirmed)[1][day].amount == 200
+    (item,) = read(pg_engine, owner, day, day).items
+    assert item.amount == "200.0000" and item.main_net_pct == "2.00"
+
+
 def test_zero_missing_and_minimum_coverage(pg_engine, pool):
     with pg_engine.begin() as conn:
 

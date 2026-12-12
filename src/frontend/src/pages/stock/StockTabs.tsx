@@ -1,3 +1,4 @@
+import { ANNOUNCEMENT_NOTE } from '../../features/daily/gapFields';
 import { labelOf } from '../../lib/explanations';
 import { Alert, Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
@@ -214,6 +215,7 @@ export function AnnouncementsTab({ code }: { code: string }) {
   ];
   return (
     <div data-testid="tab-announcements">
+      <p className="muted small">{ANNOUNCEMENT_NOTE}</p>
       <Alert type="info" showIcon className="ann-alert" data-testid="ann-disclaimer" title={q.first?.disclaimer ?? ANNOUNCEMENT_DISCLAIMER} description="点击标题或“原文”在新窗口打开交易所/巨潮原文；本页不抓取、不转存公告内容。" />
       {q.isPending ? <Loading /> : !q.first ? <ErrorBox error={q.error} /> : (
         <>

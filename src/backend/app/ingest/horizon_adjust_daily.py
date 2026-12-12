@@ -6,7 +6,7 @@ from uuid import UUID
 
 from sqlalchemy import Connection, Engine, RowMapping, func, select
 
-from app.db.tables.market import daily_bars, trading_calendar
+from app.db.tables.market import trading_calendar
 from app.features import horizon_adjust_factors as af
 from app.ingest.gbbq import BareGbbqSnapshot
 from app.ingest.horizon_adjust_inputs import (
@@ -18,6 +18,7 @@ from app.ingest.horizon_adjust_inputs import (
     source_evidence,
 )
 from app.marketdata.daily_bars import daily_universe
+from app.marketdata.daily_finality import effective_daily_bars
 from app.marketdata.daily_snapshot import (
     ANALYZE_AS_OF,
     FINAL_AFTER,
@@ -61,6 +62,7 @@ def _window(conn: Connection, start: date, anchor: date, rights: list[RowMapping
 
 def _bars(conn: Connection, code: str, licence: UUID, required: set[date], now: datetime,
           ) -> dict[date, RowMapping]:
+    daily_bars = effective_daily_bars(conn, now)
     c = daily_bars.c
     rows = conn.execute(select(daily_bars).where(
         c.code == code, c.trade_date.in_(required), c.adj_type == "none",

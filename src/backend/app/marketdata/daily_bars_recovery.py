@@ -14,7 +14,7 @@ from sqlalchemy.engine import RowMapping
 from sqlalchemy.sql.elements import ColumnElement
 
 from app.db.tables.daily_bars import outbox
-from app.db.tables.market import daily_bars, trading_calendar
+from app.db.tables.market import trading_calendar
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.users import users
 from app.ingest.daily_bars import KIND, SH_SZ_CODE
@@ -22,6 +22,7 @@ from app.ingest.daily_bars_plan import BACKFILL_LATEST_START, BEIJING
 from app.ingest.daily_bars_routine import ITEMS, routine
 from app.marketdata.daily_bars import daily_universe
 from app.marketdata.daily_bars_outbox import codes_key
+from app.marketdata.daily_finality import effective_daily_bars, final_at
 from app.marketdata.daily_snapshot import active_licence_id
 
 DAY = dt.date(2026, 11, 30)
@@ -32,6 +33,7 @@ CAP_EXCEEDED = "daily_bars_recovery_cap_exceeded"
 BJ_HISTORY_STEP = "daily_bars.bj_history"
 UNFILLABLE_REASONS = {
     "suspension_unverified": "suspension_row_exists_unverified",
+    "early_not_final": "early_not_final",
     "business_row_unreadable": "business_row_unreadable",
     "licence_unavailable": "licence_unavailable",
 }
@@ -288,6 +290,7 @@ def _verified_suspension(
 ) -> bool:
     if row.volume not in (None, 0):  # Positive volume contradicts a suspension.
         return False
+    daily_bars = effective_daily_bars(conn, now)
     v = daily_bars.c
     prior = (
         select(v.code)
@@ -366,6 +369,18 @@ def bar_status(
     visible = (
         row.fetched_at and dt.datetime.combine(day, dt.time(15), BEIJING) <= row.fetched_at <= now
     )
+    if bound and row.fetched_at and row.fetched_at < final_at(day):
+        bars = effective_daily_bars(conn, now)
+        v = bars.c
+        final = conn.execute(select(bars).where(
+            v.code == row.code, v.trade_date == day, v.adj_type == "none",
+            v.source == "mairui", v.source_licence_id == row.source_licence_id,
+            v.fetched_at.between(final_at(day), now),
+        )).first()
+        if final is not None:
+            row, visible = final, True
+        elif visible and row.is_suspended is False:
+            return "early_not_final"
     if row.is_suspended is True and bound:
         if visible and _verified_suspension(conn, row, owner, now):
             return "suspended_verified"

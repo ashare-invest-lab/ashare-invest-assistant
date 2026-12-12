@@ -426,6 +426,20 @@ def test_market_keeps_snapshot_gaps_even_with_final_daily_bars(world: Connection
     assert all(gap["message"] in top[0]["message"] for gap in gaps.values())
 
 
+def _effective_bar_query(statement: str) -> tuple[str, str]:
+    """Match the effective daily-bar projection and inspect only its outer clauses."""
+    sql = " ".join(statement.replace('"', "").split())
+    projection = re.search(
+        r"\bmarket\.daily_bars\.fetched_at AS first_seen_at"
+        r"(?:, market\.daily_bar_final_evidence\.relation AS final_via)? "
+        r"FROM market\.daily_bars\b.*?\) AS (?P<alias>\w+) (?=WHERE\b)",
+        sql,
+        re.IGNORECASE,
+    )
+    assert projection is not None, statement
+    return projection["alias"], sql[projection.end():]
+
+
 def test_report_daily_bar_queries_stay_within_owned_universe(world: Connection) -> None:
     # world seeds this listed, unwatched code with a same-day 17:20 mairui bar.
     outside_code = CODES[2]
@@ -455,11 +469,12 @@ def test_report_daily_bar_queries_stay_within_owned_universe(world: Connection) 
     assert bar_queries  # The two watched codes still use the owned close query.
     bind = r"%\(\w+\)s(?:::\w+)?"
     for statement, parameters in bar_queries:
+        alias, outer = _effective_bar_query(statement)
         code_filter = re.search(
-            rf"\bWHERE\b.*?{bar_table}\s*\.\s*code\s*"
+            rf"^WHERE\b.*?\b{re.escape(alias)}\.code\s*"
             rf"(IN\s*\({bind}(?:,\s*{bind})*\)|=\s*{bind})",
-            statement,
-            re.IGNORECASE | re.DOTALL,
+            outer,
+            re.IGNORECASE,
         )
         assert code_filter is not None, statement
         code_parameters = re.findall(r"%\((\w+)\)s", code_filter[1])
@@ -854,9 +869,8 @@ def test_report_valuation_rejects_unapproved_closes(
         assert bar_queries == []
     else:
         assert any(
-            "ORDER BY market.daily_bars.code, market.daily_bars.trade_date DESC"
-            in statement
-            for statement in bar_queries
+            f"ORDER BY {alias}.code, {alias}.trade_date DESC" in outer
+            for alias, outer in map(_effective_bar_query, bar_queries)
         )
 
 

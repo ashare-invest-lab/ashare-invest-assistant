@@ -43,7 +43,7 @@ from app.ingest.horizon_adjust_evidence import (
     db_params_hash,
 )
 from app.marketdata.daily_bars import upsert_mairui_hfq_bar
-from app.marketdata.daily_finality import final_daily_bar_clause
+from app.marketdata.daily_finality import effective_daily_bars, final_daily_bar_clause
 
 raw = raw_payloads.c
 bars = daily_bars.c
@@ -471,6 +471,7 @@ def require_unadjusted(
     seen: datetime,
 ) -> None:
     refuse_foreign_bars(conn, licence, code, days)
+    bars = effective_daily_bars(conn, seen).c
     final = set(
         conn.scalars(
             select(bars.trade_date).where(

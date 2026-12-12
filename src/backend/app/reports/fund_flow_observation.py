@@ -11,9 +11,9 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import BaseModel, Field
 from sqlalchemy import Connection, Date, and_, case, cast, func, or_, select
 
-from app.db.tables.market import daily_bars, quotes_snapshot, trading_calendar
+from app.db.tables.market import quotes_snapshot, trading_calendar
 from app.db.tables.ops import ingest_request_log
-from app.marketdata.daily_finality import BEIJING, final_daily_bar_clause
+from app.marketdata.daily_finality import BEIJING, effective_daily_bars, final_daily_bar_clause
 from app.marketdata.owned_fund_flows import format_bounded, parse_bounded_decimal, safe_add
 
 if TYPE_CHECKING:
@@ -150,7 +150,7 @@ def observe(
     if receipt is None:
         result.status = "no_receipt"
         return result
-    b = daily_bars.c
+    b = effective_daily_bars(conn, now).c
     bars = {
         r.trade_date: r
         for r in conn.execute(

@@ -172,14 +172,16 @@ def prepare(
     for row in instrument["bars"]:
         if (
             row["trade_date"] <= day
-            and instant(row["first_seen_at"]) <= as_of
+            and instant(row.get("final_fetched_at", row["first_seen_at"])) <= as_of
             and row.get("is_final") is True
         ):
             if row["trade_date"] in bars:
                 raise ValueError("duplicate_daily_bar")
             bars[row["trade_date"]] = row
     observations = [instant(row["available_at"]) for row in known_factors]
-    observations.extend(instant(row["first_seen_at"]) for row in bars.values())
+    observations.extend(
+        instant(row.get("final_fetched_at", row["first_seen_at"])) for row in bars.values()
+    )
     gaps = {
         row["trade_date"]: row["reason"]
         for row in instrument.get("gaps", [])

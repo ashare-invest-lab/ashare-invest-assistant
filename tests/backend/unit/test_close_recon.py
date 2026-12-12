@@ -88,6 +88,7 @@ def add_bars(
         "high": 12,
         "low": 9,
         "close": 11,
+        "is_suspended": False,
         "source": "mairui",
         "source_licence_id": LICENCE,
         "fetched_at": fetched_at,
@@ -261,8 +262,9 @@ def test_close_cutoff_is_strict_and_check_time_is_inclusive(
         add_bars(world, [code], stamp)
     assert run(world) == 1
     (first,) = runs(world)
-    assert first.stats["missing"] == [*CODES[:2], CODES[4]]
-    assert first.stats["present"] == 2
+    assert first.stats["missing"] == [*CODES[:3], CODES[4]]
+    assert first.stats["early_not_final"] == list(CODES[1:3])
+    assert first.stats["present"] == 1
 
 
 def test_other_trade_dates_do_not_count(world: SimpleNamespace) -> None:
@@ -748,7 +750,9 @@ def test_close_recon_fails_closed_when_inputs_are_unavailable(
     def fail_coverage(
         conn: Connection, statement: Any, *args: Any, **kwargs: Any
     ) -> Any:
-        if statement.is_select and statement.get_final_froms() == [daily_bars]:
+        if statement.is_select and any(
+            table.is_derived_from(daily_bars) for table in statement.get_final_froms()
+        ):
             return execute(conn, text("SELECT 1 / 0"))
         return execute(conn, statement, *args, **kwargs)
 

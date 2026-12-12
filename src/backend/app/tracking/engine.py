@@ -269,7 +269,7 @@ def _evaluate(
         raw = {
             r["trade_date"]: r
             for r in instrument["bars"]
-            if dt.datetime.fromisoformat(r["first_seen_at"]) <= cutoff
+            if dt.datetime.fromisoformat(r.get("final_fetched_at", r["first_seen_at"])) <= cutoff
         }
         for date, key, field in [(entry_day, "entry_raw", "open"), (due, "exit_raw", "close")]:
             proof(key, raw.get(date.isoformat(), {}).get(field), close_at(date), "CNY/share")
@@ -290,7 +290,7 @@ def _evaluate(
             r["trade_date"]: r
             for r in benchmark["bars"]
             if r.get("is_final") is True
-            and dt.datetime.fromisoformat(r["first_seen_at"]) <= cutoff
+            and dt.datetime.fromisoformat(r.get("final_fetched_at", r["first_seen_at"])) <= cutoff
             and close_at(dt.date.fromisoformat(r["trade_date"])) <= cutoff
         }
         start, end = indices.get(entry_day.isoformat()), indices.get(due.isoformat())

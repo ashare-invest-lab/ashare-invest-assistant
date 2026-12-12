@@ -11,8 +11,7 @@ from typing import Any
 
 from sqlalchemy import Connection, select
 
-from app.db.tables.market import daily_bars
-from app.marketdata.daily_finality import BEIJING, final_daily_bar_clause
+from app.marketdata.daily_finality import BEIJING, effective_daily_bars, final_daily_bar_clause
 
 ENDPOINT = "/hsstock/history/transaction/{code}/"
 BANDS = ("td", "dd", "zd", "xd")
@@ -167,11 +166,12 @@ def load(
     """Keep first equal final, newest provisional and irreversible conflict per visible day."""
     from app.ingest.fund_flow_raw import owned_receipts
 
-    b = daily_bars.c
+    visible = effective_daily_bars(conn, cutoff)
+    b = visible.c
     bars = {
         r.trade_date: r
         for r in conn.execute(
-            select(daily_bars).where(
+            select(visible).where(
                 b.trade_date.in_(days),
                 b.code == code,
                 b.source == "mairui",

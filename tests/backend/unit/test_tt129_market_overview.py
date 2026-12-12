@@ -204,6 +204,7 @@ def test_http_basis_partial_batch_keeps_null_components(monkeypatch: pytest.Monk
     assert body["turnover_total"] is None
     assert body["data_status"] == "partial"
     assert {gap["key"] for gap in body["gaps"]} == {
+        f"market.indices.{state.indices[0]._mapping['code']}",
         "market.intraday_observation",
         "market.regime",
         "market.turnover_total",
@@ -244,7 +245,7 @@ def test_http_observed_stock_with_missing_amount_keeps_partial_semantics(
                 "name": "虚构000300.SH",
                 "price": "0.5",
                 "change_pct": "0.5",
-                "amount": "800.00",
+                "amount": None,
                 "t": "2026-11-13T02:00:00Z",
             }
         ],
@@ -269,6 +270,11 @@ def test_http_observed_stock_with_missing_amount_keeps_partial_semantics(
                 "key": "market.intraday_observation",
                 "reason": "no_source",
                 "message": "全市场报价停更，今日尚未收到可核实批次。个人股票实时报价另计。",
+            },
+            {
+                "key": f"market.indices.{state.indices[0]._mapping['code']}",
+                "reason": "no_source",
+                "message": "指数成交额原包字段缺失或异常。",
             },
             {
                 "key": "market.regime",

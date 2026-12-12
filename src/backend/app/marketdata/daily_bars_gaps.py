@@ -30,7 +30,13 @@ from app.db.tables.reviews import data_snapshots
 from app.db.tables.users import users
 from app.marketdata import daily_bars_recovery as recovery
 from app.marketdata.daily_bars import listed_sh_sz_codes
-from app.marketdata.daily_finality import BEIJING, FINAL_AFTER, final_at, final_daily_bar_clause
+from app.marketdata.daily_finality import (
+    BEIJING,
+    FINAL_AFTER,
+    effective_daily_bars,
+    final_at,
+    final_daily_bar_clause,
+)
 from app.marketdata.daily_finality import EARLY_FINAL as EARLY_FINAL
 from app.marketdata.daily_snapshot import ANALYZE_AS_OF, OWNED_VERSION
 
@@ -468,17 +474,20 @@ def _scan_day(
         replay, _ = _membership(conn, owner, day, replay_at, replay_at)
         owned_codes.update(owner.current | former)
         lookups.append((owner, former - owner.current, replay, snapshot))
-    bars = {row.code: row for row in conn.execute(select(
-        daily_bars,
-        and_(
-            d.source == "mairui", d.is_suspended.is_(False),
-            *(d[key].is_not(None) for key in ("open", "high", "low", "close")),
-        ).label("close_candidate"),
-        final_daily_bar_clause(d.trade_date, d.fetched_at).label("meets_finality"),
-    ).where(
-        d.trade_date == day, after_close, d.adj_type == "none", d.code.in_(sorted(owned_codes)),
-    ))} if owned_codes else {}
     for scope in (current, historical):
+        visible = effective_daily_bars(conn, cutoff if scope is historical else now)
+        bar = visible.c
+        bars = {row.code: row for row in conn.execute(select(
+            visible,
+            and_(
+                bar.source == "mairui", bar.is_suspended.is_(False),
+                *(bar[key].is_not(None) for key in ("open", "high", "low", "close")),
+            ).label("close_candidate"),
+            final_daily_bar_clause(bar.trade_date, bar.fetched_at).label("meets_finality"),
+        ).where(
+            bar.trade_date == day, bar.fetched_at >= _at(day, CLOSE),
+            bar.adj_type == "none", bar.code.in_(sorted(owned_codes)),
+        ))} if owned_codes else {}
         daily, minute = Coverage(), Coverage()
         historical_scope = scope is historical
         unknown_list_dates: set[str] = set()

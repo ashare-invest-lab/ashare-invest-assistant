@@ -13,7 +13,7 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import RowMapping
 
 from app.db.tables.daily_bars import outbox
-from app.db.tables.market import daily_bars, trading_calendar
+from app.db.tables.market import trading_calendar
 from app.db.tables.ops import ingest_request_log
 from app.db.tables.realtime import pipeline_runs as runs
 from app.ingest import daily_bars as fetcher
@@ -21,7 +21,7 @@ from app.ingest import daily_bars_multiday as multi
 from app.ingest.daily_bars_plan import BACKFILL_LATEST_START, BEIJING, DailyBarsPlanError
 from app.ingest.daily_bars_routine import ITEMS, routine
 from app.marketdata.daily_bars_outbox import valid_grant
-from app.marketdata.daily_finality import final_at
+from app.marketdata.daily_finality import effective_daily_bars, final_at
 
 STEP = "daily_bars.listed_close"
 BJ_PRICE_WORKFLOW = "separate_listed_prices"
@@ -47,7 +47,7 @@ def coverage(
     conn: Connection, pool: Sequence[str], day: dt.date, licence: uuid.UUID, now: dt.datetime
 ) -> dict[str, dict[str, int]]:
     """Count only the authorized licence's visible final prices or explicit suspensions."""
-    b = daily_bars.c
+    b = effective_daily_bars(conn, now).c
     complete = and_(
         *(b[name].is_not(None) for name in ("open", "high", "low", "close", "volume", "amount"))
     )

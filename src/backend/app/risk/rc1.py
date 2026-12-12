@@ -6,17 +6,20 @@ import datetime as dt
 import hashlib
 import json
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from decimal import Decimal
 from fractions import Fraction
+from functools import cache
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import Connection, select
+from sqlalchemy import Connection, Row, select
 
 from app.config import Settings
 from app.db.tables.accounts import opening_positions, trades
-from app.db.tables.market import daily_bars, quotes_snapshot, trading_calendar
+from app.db.tables.market import quotes_snapshot, trading_calendar
+from app.marketdata.daily_finality import effective_daily_bars, final_at
 from app.schemas.enums import RiskControl, RiskLevel
 from app.signals.models import Evidence, RiskFlag, Stops
 
@@ -73,12 +76,25 @@ def segment(
     return start if qty == quantity and quantity > 0 else None
 
 
+def _eligible_bar(row: Row[Any], licence: Callable[[], uuid.UUID | None]) -> bool:
+    # Retain the legacy unlabelled RC1 clock only for unbound pairs. Such rows
+    # never participate in owned valuation or the vendor evidence join.
+    if row.source is None:
+        return row.source_licence_id is None
+    return (
+        row.source == "mairui" and row.source_licence_id is not None
+        and row.source_licence_id == licence()
+        and row.is_suspended is False and row.fetched_at >= final_at(row.trade_date)
+    )
+
+
 def price_basis(
     conn: Connection,
     code: str,
     stops_at: dt.datetime,
     at: dt.datetime,
     calendar: dict[dt.date, bool],
+    licence: Callable[[], uuid.UUID | None],
 ) -> tuple[bool | None, list[Evidence]]:
     """Conservative PIT proof, NOT an inferred default of no corporate actions.
 
@@ -104,6 +120,7 @@ def price_basis(
         if calendar[cursor]:
             dates.append(cursor)
         cursor += dt.timedelta(days=1)
+    daily_bars = effective_daily_bars(conn, at)
     rows = {
         (r.trade_date, r.adj_type): r
         for r in conn.execute(
@@ -113,12 +130,13 @@ def price_basis(
                 daily_bars.c.adj_type.in_(["none", "qfq"]),
                 daily_bars.c.fetched_at <= at,
             )
-        )
+        ) if _eligible_bar(r, licence)
     }
     ratios, proof = [], []
     for day in dates:
         raw, adjusted = rows.get((day, "none")), rows.get((day, "qfq"))
-        if raw is None or adjusted is None:
+        if (raw is None or adjusted is None or raw.source != adjusted.source
+                or raw.source_licence_id != adjusted.source_licence_id):
             return None, []
         close = dt.datetime.combine(day, dt.time(15), SH)
         if at < close:
@@ -181,7 +199,15 @@ def load(
             for r in conn.execute(select(trading_calendar.c.date, trading_calendar.c.is_open))
         },
     )
-    facts.ex_rights, facts.basis_evidence = price_basis(conn, code, stops_at, at, facts.calendar)
+    @cache
+    def current_licence() -> uuid.UUID | None:
+        from app.marketdata.daily_snapshot import active_licence_id
+
+        return active_licence_id(conn, owner, at)
+
+    facts.ex_rights, facts.basis_evidence = price_basis(
+        conn, code, stops_at, at, facts.calendar, current_licence,
+    )
     if position_known and account is not None:
         # Caller already checked account ownership; recheck before ANY ledger query.
         from app.db.tables.accounts import accounts
@@ -233,6 +259,7 @@ def load(
 
     closing = dt.datetime.combine(today, dt.time(15), SH)
     if at >= closing:
+        daily_bars = effective_daily_bars(conn, at)
         facts.mode = "close"
         facts.endpoint = "market.daily_bars:adj_type=none"
         bar = conn.execute(
@@ -245,7 +272,7 @@ def load(
             )
         ).first()
         if (
-            bar is not None
+            bar is not None and _eligible_bar(bar, current_licence)
             and all(positive(bar._mapping[k]) for k in ["open", "high", "low", "close"])
             and bar.low <= min(bar.open, bar.close) <= max(bar.open, bar.close) <= bar.high
         ):
@@ -253,9 +280,7 @@ def load(
             facts.fetched_at = bar.fetched_at
     else:
         facts.endpoint = "market.quotes_snapshot:raw"
-        from app.marketdata.daily_snapshot import active_licence_id
-
-        licence = active_licence_id(conn, owner, at)  # contract §1.1: licence UUID, not user id
+        licence = current_licence()
         quote = conn.execute(
             select(quotes_snapshot)
             .where(

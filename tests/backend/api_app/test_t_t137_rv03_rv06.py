@@ -926,7 +926,10 @@ def test_rv05_http_rc1_price_stop_triggers_on_buy_day(
     bought_at = dt.datetime(2026, 1, 5, 9, 30, tzinfo=BEIJING)
     bar = {"open": Decimal(10), "close": Decimal(10), "high": Decimal(11), "low": Decimal(8)}
     raw, qfq = (
-        SimpleNamespace(**bar, _mapping=bar, trade_date=bought_at.date(), adj_type=adj, fetched_at=CUTOFF)
+        SimpleNamespace(
+            **bar, _mapping=bar, trade_date=bought_at.date(), adj_type=adj, fetched_at=CUTOFF,
+            source=None, source_licence_id=None,
+        )
         for adj in ("none", "qfq")
     )
     stored = []

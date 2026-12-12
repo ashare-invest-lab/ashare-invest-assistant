@@ -351,3 +351,116 @@ def test_simultaneous_different_observations(isolated_pg):
     with isolated_pg.connect() as conn:
         (final,) = visible(conn, licence, AT)
         assert final["high"] == (BAR if results[0].final_confirmed else REVISED).high
+
+
+def test_confirmed_gate_consistent_across_recovery_recon_and_readers(isolated_pg):
+    # 会让它失败的错误实现：用原行首次时间判断已补证行，或给历史截点和异证放行。
+    from app.ingest.daily_bars_plan import ready_for_window
+    from app.marketdata.close_recon import _coverage
+    from app.marketdata.daily_bars_recovery import bar_status
+    from app.marketdata.daily_finality import effective_daily_bars
+    from app.marketdata.quotes_read import _daily_closes
+    from app.tracking.service import instrument
+
+    owner, licence = uuid4(), uuid4()
+    with isolated_pg.begin() as conn:
+        with pytest.raises(ValueError, match="timezone-aware"):
+            effective_daily_bars(conn, AT.replace(tzinfo=None))
+        assert _coverage(conn, [], DAY, AT, licence) == (set(), set(), set())
+        write(conn, BAR, EARLY, licence)
+        original = conn.execute(select(daily_bars)).one()
+        assert write(conn, BAR, AT, licence).final_confirmed == 1
+        for at, ready in ((BEFORE, False), (AT, True)):
+            assert ready_for_window(conn, CODE, licence, [DAY], now=at) is ready
+            state = bar_status(conn, original, owner, str(licence), DAY, at)
+            assert state == ("readable" if ready else "early_not_final")
+            present, suspended, pending = _coverage(conn, [CODE], DAY, at, licence)
+            assert not suspended and (CODE in present) is ready and (CODE in pending) != ready
+            assert (CODE in _daily_closes(conn, (CODE,), licence, at)) is ready
+            (bar,) = instrument(conn, CODE, DAY, at, licence)["bars"]
+            assert bar["is_final"] is ready
+            assert dt.datetime.fromisoformat(bar["first_seen_at"]) == EARLY
+        assert not _daily_closes(conn, (CODE,), uuid4(), AT)
+        assert not instrument(conn, CODE, DAY, AT, uuid4())["bars"]
+
+
+@pytest.mark.parametrize("suspended", [True, False])
+def test_early_suspension_requires_visible_same_licence_final(isolated_pg, monkeypatch, suspended):
+    # 会让它失败的错误实现：先扣停牌再判终值，导致空占位行在无证时消除收盘缺口。
+    from app.db.tables.market import trading_calendar
+    from app.db.tables.realtime import pipeline_runs
+    from app.marketdata import close_recon
+    from app.marketdata.daily_bars_recovery import bar_status
+
+    owner, licence = uuid4(), uuid4()
+    monkeypatch.setattr(close_recon, "_approved_owners", lambda conn: [owner])
+    monkeypatch.setattr(close_recon, "daily_universe", lambda *args: [CODE])
+    monkeypatch.setattr(close_recon, "active_licence_id", lambda *args: licence)
+    empty = DailyBar(CODE, DAY, "none", *(None for _ in range(7)), True)
+    pending = (set(), set(), {CODE})
+    with isolated_pg.begin() as conn:
+        conn.execute(trading_calendar.insert().values(date=DAY, is_open=True))
+        assert write(conn, empty, EARLY, licence).inserted == 1
+        original = conn.execute(select(daily_bars)).one()
+        assert write(conn, empty, BEFORE, licence).unchanged == 1
+        assert write(conn, BAR, AT, uuid4()).conflicts == 1
+        assert bar_status(conn, original, owner, str(licence), DAY, AT) == "suspension_unverified"
+
+    assert close_recon.run_close_recon(isolated_pg, DAY, "17:40", AT + dt.timedelta(minutes=30)) == 1
+    with isolated_pg.begin() as conn:
+        first = conn.execute(select(pipeline_runs)).one()
+        assert first.status == "partial"
+        assert first.stats["missing"] == first.stats["early_not_final"] == [CODE]
+        assert first.stats["suspended"] == [] and first.stats["present"] == 0
+        received = AT if suspended else AT + dt.timedelta(hours=1)
+        result = write(conn, empty if suspended else BAR, received, licence)
+        assert (result.final_confirmed if suspended else result.final_revised) == 1
+        before = received - dt.timedelta(microseconds=1)
+        assert close_recon._coverage(conn, [CODE], DAY, before, licence) == pending
+        expected = (set(), {CODE}, set()) if suspended else ({CODE}, set(), set())
+        assert close_recon._coverage(conn, [CODE], DAY, received, licence) == expected
+        assert close_recon._coverage(conn, [CODE], DAY, received, uuid4()) == (set(), set(), set())
+
+    assert close_recon.run_close_recon(isolated_pg, DAY, "19:00", AT + dt.timedelta(minutes=110)) == 1
+    with isolated_pg.connect() as conn:
+        old, new = conn.execute(select(pipeline_runs).order_by(pipeline_runs.c.started_at)).all()
+        assert old == first and new.status == "ok"
+        assert new.stats["first_missing"] == [CODE] and not new.stats["missing"]
+        assert new.stats["suspended"] == ([CODE] if suspended else [])
+        assert new.stats["present"] == int(not suspended)
+
+
+def test_tracking_instrument_source_and_clock(isolated_pg, monkeypatch):
+    from app.marketdata import index_bars
+    from app.tracking import service
+
+    benchmark = "999992.SH"
+    monkeypatch.setattr(service, "BENCHMARK", benchmark)
+    licence = uuid4()
+    stamp = index_bars.final_at(DAY)
+    before = stamp - dt.timedelta(microseconds=1)
+    with isolated_pg.begin() as conn:
+        def seed(code, source, lid, when):
+            conn.execute(daily_bars.insert().values(
+                code=code, trade_date=DAY, adj_type="none", source=source, source_licence_id=lid,
+                open=BAR.open, high=BAR.high, low=BAR.low, close=BAR.close, fetched_at=when,
+            ))
+
+        def bars(code, lid, cutoff=AT):
+            return service.instrument(conn, code, DAY, cutoff, lid)["bars"]
+
+        seed(benchmark, "mairui_index", licence, stamp)
+        seed(CODE, "mairui", licence, stamp)
+        assert not bars(benchmark, licence, before)
+        assert bars(benchmark, licence, stamp)[0]["is_final"]
+        assert not bars(CODE, licence)[0]["is_final"]
+        assert not bars(benchmark, uuid4()) and not bars(benchmark, None)
+        assert not bars(CODE, None)
+        monkeypatch.setattr(service, "BENCHMARK", CODE)
+        assert not bars(CODE, licence) and not bars(benchmark, licence)
+        for code, source in (("999993.SH", None), ("999994.SH", "fake")):
+            seed(code, source, None, AT)
+            assert bars(code, None)[0]["is_final"]
+            assert not bars(code, licence)
+        seed("999995.SZ", None, licence, AT)
+        assert not bars("999995.SZ", None)
