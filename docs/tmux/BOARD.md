@@ -952,3 +952,5 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 11:17 MST｜ANN-EMPTY-AI4｜WIP｜8080@e879adf0 公告请求、成功、原包均 0，未到常规采集窗口；读口已接通，不能推断真实无公告。ai.4 修复无有效回执、已核空包、筛选空三态误示 0 条，ai.2 反证，禁改采集及 F23。｜done/IDLE-FILL-1212/ann-root-ai4.md
 - 2026-12-12 11:19 MST｜FOCUS-GAPS-AI3｜退回补证 1 次｜初稿 DONE 只核终端 focus，不代表 /today 内容。ai.3 按 nav.ts 和 TodayPage.tsx 补 /today 与 /suggestions 既有本机只读页面提示、数据源与脱敏计数，ai.2 非作者复核。｜错题 #86，done/IDLE-FILL-1212/focus-gaps-ai3.md
 - 2026-12-12 11:19 MST｜ANN-EMPTY-AI4｜未采｜11:16 MST 现有证据显示首个常规首采槽为 12-14 03:05 MST，窗口前没有可供读取的回执，不能宣称实际无公告；首采仍取决于授权及前置条件。仅修正空态提示。｜done/IDLE-FILL-1212/ann-root-ai4.md
+- 2026-12-12 11:21 MST｜LEAD-OWNERSHIP@7ffffc42｜WIP｜编排者直报限红线或超范围、整件收尾、第三次退回或无法解决的环境故障。A 批候选限定 9 个未命中保护格，须能逐格证明不重复；6 保护＋4 未知暂留。ai.0 按原槽绑定、ai.2 独立核口径，本单跨批共账合计≤19次、禁重试禁换标识、留历史原账不动。实发 0。
+- 2026-12-12 11:21 MST｜STRAT-RESEARCH-AI0｜REVIEW-READY｜现有 DU-5 S-02 文档 PR #911@a1f17971 尚开放，离线夹具 10/10，非实跑。ai.3 接异席复核；不重复开单，不启用，不导入运行库。｜done/IDLE-FILL-1212/strat-review-ai0.md
