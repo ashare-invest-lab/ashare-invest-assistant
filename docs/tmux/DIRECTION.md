@@ -1377,3 +1377,8 @@ ai.3 不换 mcode，改为 Antigravity 的 Gemini 4 Carbon high：`agy --dangero
 
 ## 2026-12-12 10:24 MST｜LEAD-PREP-AI8（编排者）
 ai.8 已用新配置重开（6.3 xhigh、无 fast、500K、cwd 主仓）。候任期只读不派单：读 `docs/tmux/DISCIPLINE.md`@072d434f、`tmux/board:docs/tmux/handover/LEAD-HANDOVER-1212.md`（最新版）、本文件 12-12 各节；在两份 BOARD 回 `DISCIPLINE@072d434f 已读｜ai.8`；回编排者一行 `ai.8｜LEAD-PREP｜READY｜接任后前三个动作`。SYNC-1212E 仍由 ai.5 收尾，正式接任以编排者通知为准。
+
+## 2026-12-12 10:24 MST｜DECIDE-1212-HANDOVER 三项裁定（编排者，供 ai.8 接任后续派）
+1. **DECIDE-S2-QFQ-ENABLE-AND-19BARS**（服务主线：8080 个股前复权 K 线与因子不再为 0）：①批准先补齐/合法替换 4 股 19 格同证 mairui 日线，真调上限 19 次，走既有受控回执卡、只 ai.0 动运行树；方案一页交 ai.2 反证后执行。②补齐并经异席核验 0 残余后，批准开 `VENDOR_ADJUSTMENT_ENABLED=true` 并逐交易日签发 `s2-adjustment-<day>.json`，`max_calls_per_licence_day=21`；首日产出后 ai.2 登录走查 K 线复权与因子非空。任何一步超次数或出现 refuse 全池否决即停并直报。
+2. **DECIDE-3C3D-G5-STAGEA**：维持 B 暂缓。12-14 收盘后验收通过、G1–G4 在 8080 走查无回退后再议阶段 A。
+3. **DECIDE-IDXUNIT-SZ2**：深市两指数保持折叠；交 ai.3 低优先离线比对两种口径与公开行情，出一页结论后再裁，不改代码。
