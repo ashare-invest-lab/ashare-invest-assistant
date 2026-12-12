@@ -244,6 +244,7 @@ tests:
   - {"file": "tests/backend/unit/test_to63_gate_missing_apply_t_t44.py", "group": "serial_pg", "keywords": ["subprocess psql/apply-roles", "PGHOST", "real PG", "shared template connections"], "unverified": false}
   - {"file": "tests/backend/unit/test_tt106_i2_isolation.py", "group": "serial_pg", "keywords": ["AIA_TEST_DATABASE_URL", "psycopg.connect", "CREATE DATABASE per test", "subprocess alembic"], "unverified": false}
   - {"file": "tests/backend/unit/test_tt107_i3_p0_plan.py", "group": "parallel", "keywords": ["只读/纯内存计划器", "socket 拒绝出网", "无 PG/Redis/Docker"], "unverified": false}
+  - {"file": "tests/backend/unit/test_tt1207_pgport_leak.py", "group": "parallel", "keywords": ["monkeypatch PGPORT", "fake container start and stop", "no PG/Redis/Docker"], "unverified": false}
   - {"file": "tests/backend/unit/test_tt62_o61_pg_guard_t_t62.py", "group": "parallel", "keywords": ["lookup_tcp_owner monkeypatched", "synthetic port numbers", "no actual PG/docker"], "unverified": false}
   - {"file": "tests/backend/unit/test_tt81_multi_source_contract.py", "group": "parallel", "keywords": ["offline_only autouse monkeypatch", "tmp_path", "mock SQL", "localcontext"], "unverified": false}
   - {"file": "tests/backend/unit/test_pg_drop_support.py", "group": "parallel", "keywords": ["pg_drop_support.py", "fake admin connection and sleep", "no real PostgreSQL"], "unverified": false}

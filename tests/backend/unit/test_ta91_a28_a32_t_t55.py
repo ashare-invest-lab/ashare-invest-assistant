@@ -806,12 +806,19 @@ def _docker_stop(pg_id: str, rd_id: str) -> None:
 
 @contextmanager
 def _tb90_containers() -> Iterator[tuple[str, str]]:
+    original_port = os.environ.get("PGPORT")
     os.environ["PGPORT"] = "5432"
-    ids = _docker_start_tb90()
     try:
-        yield ids
+        ids = _docker_start_tb90()
+        try:
+            yield ids
+        finally:
+            _docker_stop(*ids)
     finally:
-        _docker_stop(*ids)
+        if original_port is None:
+            os.environ.pop("PGPORT", None)
+        else:
+            os.environ["PGPORT"] = original_port
 
 
 def test_a32_existing_temp_second_batch_new_trade_day(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
