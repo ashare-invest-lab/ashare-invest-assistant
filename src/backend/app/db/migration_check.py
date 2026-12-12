@@ -245,6 +245,26 @@ def _require_empty_daily_final(conn: Connection | None) -> None:
         )
 
 
+def _require_empty_sw_l1(conn: Connection | None) -> None:
+    if conn is None or not conn.in_transaction():
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0062: online migration transaction required"
+        )
+    try:
+        conn.execute(text("LOCK TABLE market.sw_l1_membership_snapshots IN ACCESS EXCLUSIVE MODE"))
+        safe = conn.execute(text(
+            "SELECT current_setting('transaction_isolation') = 'read committed' "
+            "AND NOT row_security_active('market.sw_l1_membership_snapshots') "
+            "AND NOT EXISTS (SELECT 1 FROM market.sw_l1_membership_snapshots)"
+        )).scalar_one()
+    except SQLAlchemyError:
+        raise MigrationLineageError("UNSAFE_DOWNGRADE_0062: SW industry check failed") from None
+    if safe is not True:
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0062: SW industry table is not provably empty; keep 0062"
+        )
+
+
 def require_safe_downgrade(conn: Connection | None, steps: Iterable[MigrationStep]) -> None:
     """Guard the entire resolved plan before any DDL, even for a one-shot iterable."""
     removed = {
@@ -252,6 +272,8 @@ def require_safe_downgrade(conn: Connection | None, steps: Iterable[MigrationSte
         for step in steps if step.is_downgrade
         for revision in step.from_revisions_no_deps
     }
+    if "0062" in removed:
+        _require_empty_sw_l1(conn)
     if "0061" in removed:
         _require_empty_daily_final(conn)
     if "0057" in removed:

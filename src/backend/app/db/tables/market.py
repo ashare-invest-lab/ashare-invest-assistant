@@ -391,6 +391,37 @@ daily_bars = Table(
     comment="hypertable（trade_date，chunk 1 年）",
 )
 
+sw_l1_membership_snapshots = Table(
+    "sw_l1_membership_snapshots",
+    metadata,
+    pk_uuid(),
+    uuid_col("user_id", nullable=False),
+    uuid_col("source_licence_id", nullable=False),
+    txt("code", nullable=False),
+    uuid_col("batch_id", nullable=False),
+    integer("revision", nullable=False),
+    uuid_col("tree_raw_payload_id", nullable=False),
+    uuid_col("member_raw_payload_id", nullable=False),
+    txt("industry_code"),
+    txt("industry_name"),
+    txt("issue"),
+    ts("first_seen", nullable=False),
+    ts("fetched_at", nullable=False),
+    ts("effective_from", nullable=False),
+    txt("content_fingerprint", nullable=False),
+    UniqueConstraint("user_id", "source_licence_id", "code", "batch_id", "revision",
+                     name="uq_sw_l1_batch_revision"),
+    CheckConstraint(
+        "revision > 0 AND first_seen >= fetched_at AND effective_from > fetched_at "
+        "AND tree_raw_payload_id <> member_raw_payload_id "
+        "AND ((industry_code IS NOT NULL AND industry_name IS NOT NULL AND issue IS NULL) "
+        "OR (industry_code IS NULL AND industry_name IS NULL AND issue IS NOT NULL))",
+        name="sw_l1_binding",
+    ),
+    schema=MARKET,
+)
+
+
 daily_bar_final_evidence = Table(
     "daily_bar_final_evidence",
     metadata,

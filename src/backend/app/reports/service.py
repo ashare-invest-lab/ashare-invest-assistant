@@ -366,6 +366,7 @@ def build(
         conn, codes, licence, date, cutoff, roster_root=roster_root,
         **({"same_day_cutoff": bar_cutoff} if post_close_bar_recovery else {}),
     )
+    sw_l1_summary: dict[str, Any] = {}
     stocks: list[dict[str, Any]] = []
     for code in codes:
         suggestion = own.get(code)
@@ -375,7 +376,7 @@ def build(
             )
         snapshot, dimensions, dimension_evidence, suspended = build_with_suspension(
             conn, user_id, identifier, code, date, now, index_signal=index_signal,
-            limit_facts=limits.get(code),
+            limit_facts=limits.get(code), sw_l1_summary=sw_l1_summary,
             **({"post_close_bar_recovery": True} if post_close_bar_recovery else {}),
         )
         if suspended:
@@ -549,6 +550,7 @@ def build(
         body["evidence"].append(index_proof.model_dump(mode="json"))
     # Include owned holdings even when the public report cannot estimate their value.
     fingerprint = {
+        "sw_l1": sw_l1_summary,
         "account_valuation": extension,
         "analysis": own_analysis,
         "body": {k: v for k, v in body.items() if k != "generated_at"},
@@ -588,6 +590,7 @@ def build(
             status="building",
             summary={
                 "input_hash": digest,
+                "sw_l1": sw_l1_summary,
                 "account_valuation": extension,
                 "post_close_bar_recovery": post_close_bar_recovery,
                 "bar_cutoff": bar_cutoff.isoformat(),

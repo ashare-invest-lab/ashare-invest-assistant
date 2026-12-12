@@ -71,6 +71,7 @@ export function DailyDimensions({ stock, evidence }: { stock: DailyReportStock; 
     return fact.text.startsWith(AMOUNT_FACT_PREFIX) ? fact.text + '（成交额证据归属待核）' : fact.text;
   };
   return <div onClick={(e) => e.stopPropagation()}>
+    <p className="small" data-testid="sw-l1-notice">参数未验证｜仅供展示（申万周快照/PIT，不解除策略门禁）</p>
     <details className="stc-sec" data-testid={`dimensions-${stock.security_code}`}>
       <summary>六维事实与缺口（不是策略结论）</summary>
       {dimensions == null ? <p className="muted" data-testid="dimensions-legacy">{stock.change_from_previous === 'removed' ? '已移出行没有本期六维分析' : '旧版日报未提供六维分析'}；不补造事实或快照。</p> : <>

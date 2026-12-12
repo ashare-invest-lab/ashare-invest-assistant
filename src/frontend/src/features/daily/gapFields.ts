@@ -39,6 +39,10 @@ const GAP_ISSUE = {
   adjust_proof_missing: '证明缺失：麦蕊权息记录与后复权日线的双证未能互证',
   adjust_held: '按设计保留缺口',
   adjust_not_run: '功能或调度未做：当日未完成复权放行',
+  sw_l1_v9_pending: '申万行业来源字段尚待受控核验',
+  sw_l1_unavailable: '截点前无本人同证且已生效的申万周快照',
+  sw_l1_conflict: '申万行业归属不唯一或父链不完整',
+  sw_l1_proof_invalid: '申万周快照双原包、时间或日历证据不完整',
   source_unavailable: '未取得可用数据',
   missing_input_or_warmup: '缺少输入数据或历史数据不足',
   unit_identity_or_frozen_producer_unverified: '单位、数据对应关系或计算规则尚未核实',
@@ -66,7 +70,6 @@ export function dimensionGap(key: string, message: string, dimension?: string) {
 const PLANNED_UNVERIFIED_PRODUCER = new Set([
   'capital:f.main_net_20d',
   'sector_market:f.ind_rs20',
-  'sector_market:f.sw_l1',
   'news:f.ann_risk_count_10d',
 ]);
 
@@ -84,6 +87,7 @@ export function isPlannedFeatureGap(
 ): boolean {
   if (reason !== 'no_source' || dimension.includes(':')) return false;
   const issue = message.replace(/^六维事实缺口：/, '');
+  if (dimension === 'sector_market' && fieldKey === 'f.sw_l1' && issue === 'sw_l1_v9_pending') return true;
   const pair = `${dimension}:${fieldKey}`;
   if (issue === 'unit_identity_or_frozen_producer_unverified') {
     return PLANNED_UNVERIFIED_PRODUCER.has(pair);

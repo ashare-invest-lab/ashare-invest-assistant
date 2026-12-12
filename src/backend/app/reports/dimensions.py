@@ -473,7 +473,23 @@ def scalar(
         side = "涨停" if key == "f.is_limit_up_close" else "跌停"
         issue = f"当日收盘价与适用的{side}价尚未核对，无法确认收盘是否{side}"
         return None, None, None, [missing(key, issue)], {}
-    if key in {"f.main_net_20d", "f.ind_rs20", "f.sw_l1", "f.ann_risk_count_10d"}:
+    if key == "f.sw_l1":
+        from app.marketdata import sw_l1
+        from app.marketdata.daily_snapshot import report_bar_cutoff
+
+        try:
+            with conn.begin_nested():
+                industry = sw_l1.observation(
+                    conn, data["owner"], data["code"], data["now"],
+                    report_bar_cutoff(day, data["now"]),
+                )
+        except (KeyError, TypeError, ValueError, ArithmeticError, SQLAlchemyError):
+            industry = {"value": None, "gap": sw_l1.INVALID}
+        data["sw_l1"] = industry
+        if industry["value"] is None:
+            return None, None, None, [missing(key, industry["gap"])], industry
+        return industry["value"], "code", instant(industry["effective_from"]), [], industry
+    if key in {"f.main_net_20d", "f.ind_rs20", "f.ann_risk_count_10d"}:
         # These producers/identity/unit/frozen receipts are not supplied by a bare
         # value; do not silently turn a raw scalar into a validated F21/F23 result.
         return None, None, None, [missing(key, "unit_identity_or_frozen_producer_unverified")], {}
@@ -652,7 +668,10 @@ def collect(
                     "reports:verified-close-limits:" if limit_verified else "reports:cached-facts:"
                 ) + code,
                 data_as_of=at or assessment,
-                fetched_at=at or assessment,
+                fetched_at=(
+                    instant(basis["fetched_at"])
+                    if key == "f.sw_l1" and value is not None else at or assessment
+                ),
                 epistemic_type=(
                     EpistemicType.FACT if amount_verified or limit_verified else
                     EpistemicType.ESTIMATE if value is not None else EpistemicType.HYPOTHESIS
@@ -671,6 +690,8 @@ def collect(
         )
         if value is not None:
             reading = key + " = " + str(value)
+            if key == "f.sw_l1":
+                reading = f"申万一级行业：{basis['name']}（{value}）"
             if index_proof is not None and index_signal is not None:
                 reading = index_signal.text
             facts.append({"text": reading, "expr": None, "evidence_ids": [identifier]})
@@ -762,6 +783,7 @@ def build_with_suspension(
     index_signal: IndexRegime | None = None,
     limit_facts: dict[str, LimitObservation] | None = None,
     post_close_bar_recovery: bool = False,
+    sw_l1_summary: dict[str, Any] | None = None,
 ) -> tuple[uuid.UUID, list[dict[str, Any]], list[dict[str, Any]], bool]:
     """Also report whether the selected owned inputs confirm suspension for the day."""
     if (
@@ -796,11 +818,15 @@ def build_with_suspension(
             "sources": [],
         }
     data["limit_facts"] = limit_facts or {}
+    if sw_l1_summary is not None:
+        sw_l1_summary[code] = {"value": None, "gap": "sw_l1_proof_invalid"}
     dimensions, evidence, bases = [], [], {}
     for dimension in GROUPS:
         try:
             with conn.begin_nested():
                 result, proof, basis = collect(conn, data, dimension, index_signal=index_signal)
+            if dimension == "sector_market" and sw_l1_summary is not None and "sw_l1" in data:
+                sw_l1_summary[code] = data["sw_l1"]
         except (ValueError, KeyError, TypeError, ArithmeticError, SQLAlchemyError) as exc:
             result = {
                 "dimension": dimension,

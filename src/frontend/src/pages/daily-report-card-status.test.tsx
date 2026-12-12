@@ -346,7 +346,7 @@ it('G11 混合当日运行缺口与 已接入 3B 与 3C/3D 待接入特征占位
     // 3C (4 keys)
     stockGap('999991.SH', 'capital.f.main_net_20d', unverified),
     stockGap('999991.SH', 'sector_market.f.ind_rs20', unverified),
-    stockGap('999991.SH', 'sector_market.f.sw_l1', unverified),
+    stockGap('999991.SH', 'sector_market.f.sw_l1', '六维事实缺口：sw_l1_v9_pending'),
     stockGap('999991.SH', 'news.f.ann_risk_count_10d', unverified),
     // 3D (1 key) + second stock to verify multi-stock deduplication
     stockGap('999991.SH', 'sector_market.f.market_regime', unavailable),
@@ -440,7 +440,7 @@ it('禁止将运行故障或已接入特征误折入二级待接入折叠区', a
   ];
   const sentinelPlanned = stockGap(
     '999994.SH',
-    'sector_market.f.sw_l1',
+    'sector_market.f.ind_rs20',
     '六维事实缺口：unit_identity_or_frozen_producer_unverified',
   );
   await mount(report([stock()], { gaps: [...nonPlannedRuntimeGaps, sentinelPlanned] }));
@@ -458,4 +458,15 @@ it('禁止将运行故障或已接入特征误折入二级待接入折叠区', a
   }
   expect(plannedTier.getByText(sentinelPlanned.key)).toBeInTheDocument();
   expect(runtimeTier.queryByText(sentinelPlanned.key)).toBeNull();
+});
+
+it('申万周快照未验证提示在折叠区外，双包缺证进入运行缺口', async () => {
+  const gap = stockGap('999991.SH', 'sector_market.f.sw_l1', '六维事实缺口：sw_l1_proof_invalid');
+  await mount(report([stock()], { gaps: [gap, stockGap('999992.SH', 'sector_market.f.ind_rs20', '六维事实缺口：unit_identity_or_frozen_producer_unverified')] }));
+  const notice = screen.getByTestId('sw-l1-notice');
+  expect(notice).toBeVisible();
+  expect(notice.closest('details')).toBeNull();
+  expect(notice).toHaveTextContent('参数未验证｜仅供展示（申万周快照/PIT，不解除策略门禁）');
+  expect(screen.getByTestId('report-gap-runtime-summary')).toHaveTextContent('当日运行缺口 1 项');
+  expect(isPlannedFeatureGap('sector_market', 'f.sw_l1', 'no_source', '六维事实缺口：unit_identity_or_frozen_producer_unverified')).toBe(false);
 });
