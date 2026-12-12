@@ -191,7 +191,7 @@ def _seed_core(conn: Any, ctx: SimpleNamespace) -> None:
                 status="approved",
             )
         )
-        conn.execute(insert(accounts).values(id=acc_id, user_id=uid, name="合成账户"))
+        conn.execute(insert(accounts).values(id=acc_id, user_id=uid, name="合成账户", created_at=as_of))
         conn.execute(
             insert(import_batches).values(
                 id=batch_id,
@@ -199,6 +199,7 @@ def _seed_core(conn: Any, ctx: SimpleNamespace) -> None:
                 account_id=acc_id,
                 status="committed",
                 kind="positions",
+                created_at=as_of, committed_at=as_of, snapshot_as_of=as_of,
             )
         )
         conn.execute(
@@ -206,7 +207,7 @@ def _seed_core(conn: Any, ctx: SimpleNamespace) -> None:
                 id=snap_id,
                 account_id=acc_id,
                 import_batch_id=batch_id,
-                as_of=as_of,
+                as_of=as_of, created_at=as_of,
                 version_no=1,
             )
         )

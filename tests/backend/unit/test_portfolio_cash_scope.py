@@ -12,6 +12,7 @@ from app.db.tables.accounts import (
     broker_position_snapshots,
     holdings,
     import_batches,
+    import_rows,
     trades,
 )
 from app.db.tables.licences import user_data_licences
@@ -24,7 +25,7 @@ rows = fixture.rows
 db_engine = fixture.db_engine
 clock = fixture.clock
 block_upstream = fixture.block_upstream
-CODE = "689901.SH"
+CODE = "999991.SH"
 
 
 @pytest.fixture(autouse=True)
@@ -48,19 +49,38 @@ def read(rows, *ids):
         ("buy", None, 200, None, None),
     ],
 )
-def test_trade_and_aggregate(rows, side, remaining, qty, expected_assets, weight):
+@pytest.mark.parametrize("bad_fee", [False, True])
+def test_trade_and_aggregate(rows, side, remaining, qty, expected_assets, weight, bad_fee):
+    batch, trade = uuid4(), uuid4()
+    stamp = fixture.slice1.at(fixture.DAY, "14:40")
+    quantity = 100 if side == "buy" else 50
+    rows.conn.execute(insert(import_batches).values(
+        id=batch, account_id=rows.account, user_id=rows.owner, status="committed",
+        kind="trades", created_at=stamp, committed_at=stamp,
+    ))
     rows.conn.execute(
         insert(trades).values(
+            id=trade, import_batch_id=batch, import_row_no=1, amount=quantity * 11,
+            commission=1 if bad_fee else None,
             account_id=rows.account,
             user_id=rows.owner,
             security_code=CODE,
             side=side,
             quantity=100 if side == "buy" else 50,
             price=11,
-            source="manual",
+            source="import",
             trade_date=fixture.DAY,
             traded_at=fixture.slice1.at(fixture.DAY, "14:40"),
             cash_balance_after=remaining,
+        )
+    )
+    rows.conn.execute(
+        insert(import_rows).values(
+            batch_id=batch, committed_trade_id=trade, kind="trade", status="ok", row_no=1,
+            normalized={"trade_date": str(fixture.DAY), "trade_time": "14:40:00",
+                        "security_code": CODE, "side": side, "qty": str(quantity),
+                        "price": "11", "amount": str(quantity * 11),
+                        "_balance": str(remaining) if remaining is not None else None},
         )
     )
     rows.conn.execute(
@@ -68,7 +88,21 @@ def test_trade_and_aggregate(rows, side, remaining, qty, expected_assets, weight
         .where(holdings.c.account_id == rows.account)
         .values(quantity=qty)
     )
+    from tests.backend.unit.test_terminal_cash_clock import snapshot
+
+    # An older unrelated movement and a newer positions-only statement cannot
+    # invalidate an independently receipted final balance.
+    from app.db.tables.accounts import cash_movements
+    rows.conn.execute(insert(cash_movements).values(
+        account_id=rows.account, occurred_at=fixture.slice1.at(fixture.DAY, "12:10"),
+        kind="withdraw", amount=1,
+    ))
+    snapshot(rows, fixture.DAY, "15:10", 2, qty, None)
     value = read(rows, rows.account)
+    if bad_fee:
+        assert value["cash"] is value["total_assets"] is None
+        assert any(g["key"] == "cash" for g in value["gaps"])
+        return
     assert (value["cash"], value["total_assets"]) == (
         None if remaining is None else f"{remaining}.00",
         expected_assets,
@@ -76,7 +110,7 @@ def test_trade_and_aggregate(rows, side, remaining, qty, expected_assets, weight
     row = value["positions"][0]
     # Today's 16:00 bar is preliminary. Only the prior 17:10 close qualifies.
     assert (row["market_value"], row["weight_pct"]) == (f"{qty * 11}.00", weight)
-    assert (value["data_status"] == "partial") == (remaining is None)
+    assert value["data_status"] == "partial" and value["cash_available"] is None
     second = uuid4()
     rows.conn.execute(
         insert(accounts).values(id=second, user_id=rows.owner, name="合成副账户")
@@ -86,6 +120,13 @@ def test_trade_and_aggregate(rows, side, remaining, qty, expected_assets, weight
     assert mixed["positions"][0]["weight_pct"] is None
     assert mixed["positions"][0]["market_value"] == row["market_value"]
     assert any(g["key"] == "cash" and g["message"] for g in mixed["gaps"])
+    if remaining is not None:
+        assert value["cash_as_of"] and value["cash_verified_through"] is None
+        rows.conn.execute(insert(cash_movements).values(
+            account_id=rows.account, occurred_at=fixture.slice1.at(fixture.DAY, "15:30"),
+            kind="deposit", amount=1,
+        ))
+        assert read(rows, rows.account)["cash"] is None
 
 
 @pytest.mark.parametrize("reason", ["licence", "future_fetch", "suspended"])
@@ -151,7 +192,7 @@ def test_broker_references_stay_with_their_own_quantities(
                 user_id=rows.owner,
                 account_id=aid,
                 status="committed",
-                kind="positions",
+                kind="positions", created_at=fixture.QUERY_AT, committed_at=fixture.QUERY_AT,
             )
         )
         rows.conn.execute(
@@ -159,7 +200,7 @@ def test_broker_references_stay_with_their_own_quantities(
                 id=sid,
                 import_batch_id=batch,
                 account_id=aid,
-                version_no=2,
+                version_no=2, created_at=fixture.QUERY_AT,
                 as_of=fixture.slice1.at(fixture.DAY, stamp),
                 cash_balance=1000,
             )
@@ -183,7 +224,7 @@ def test_broker_references_stay_with_their_own_quantities(
     assert value["total_assets"] == total and row["qty"] == "300"
     assert row["market_value"] == mv and row["weight_pct"] == weight
     assert row["estimated"] == (mv is None) and (row["pnl"] is None) == (mv is None)
-    assert (value["data_status"] == "partial") == (mv is None)
+    assert value["data_status"] == "partial" and value["cash_available"] is None
 
 
 def test_route_pins_read_only_snapshot_before_owner_selection(db_engine, monkeypatch):
@@ -219,12 +260,12 @@ def test_missing_cost_does_not_erase_confirmed_value_or_borrow_another_accounts_
     )
     rows.conn.execute(
         insert(import_batches).values(
-            id=batch, account_id=second, user_id=rows.owner, status="committed", kind="positions"
+            id=batch, account_id=second, user_id=rows.owner, status="committed", kind="positions", created_at=fixture.QUERY_AT, committed_at=fixture.QUERY_AT,
         )
     )
     rows.conn.execute(
         insert(broker_position_snapshots).values(
-            id=sid, account_id=second, import_batch_id=batch, version_no=1,
+            id=sid, account_id=second, import_batch_id=batch, version_no=1, created_at=fixture.QUERY_AT,
             as_of=fixture.slice1.at(fixture.DAY, "15:00"), cash_balance=10000,
         )
     )
@@ -266,7 +307,7 @@ def test_missing_cost_does_not_erase_confirmed_value_or_borrow_another_accounts_
 def test_unknown_security_with_zero_cost_and_cash_has_no_weight(rows, monkeypatch):
     # The account is consistent but its security has no master record.
     account = uuid4()
-    monkeypatch.setattr(fixture, "CODE", "999991.SH")
+    monkeypatch.setattr(fixture, "CODE", "999995.SZ")
     monkeypatch.setattr(fixture, "CASH", Decimal(0))
     monkeypatch.setattr(fixture, "COST", Decimal(0))
     fixture.seed_account(rows.conn, rows.owner, account)

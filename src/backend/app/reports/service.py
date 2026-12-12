@@ -6,25 +6,23 @@ import datetime as dt
 import hashlib
 import json
 import uuid
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 from sqlalchemy import Connection, func, insert, or_, select, text, update
 
-from app.aggregates import market_overview, pnl_day
+from app.aggregates import market_overview
 from app.aggregates.service import select_account
-from app.api.v1.portfolio import _account, _ledger_as_of, previous_open_day
 from app.common.errors import AppError, ErrorCode
 from app.db.tables.market import daily_bars, securities, trading_calendar
 from app.db.tables.realtime import daily_report_items, daily_reports, pipeline_runs, suggestions
 from app.db.tables.research import watchlist_items
 from app.db.tables.signals import non_executable_reasons, plan_drafts
 from app.db.tables.strategy import strategy_instances
-from app.marketdata.daily_finality import final_daily_bar_clause
 from app.reports import close_limits, index_regime
 from app.reports.comparison import apply as apply_comparison
-from app.reports.models import Account, ArchivedReport
+from app.reports.models import ArchivedReport
 from app.schemas.enums import GapReason
 from app.suggestions.service import summary
 
@@ -178,15 +176,27 @@ def build(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:owner,74))"), {"owner": str(user_id)}
     )
     identifier = select_account(conn, user_id, None)
-    account = _account(conn, identifier, date) if identifier else None
-    account_ledger_at = _ledger_as_of(conn, [identifier]) if identifier else None
-    if account is not None and (
-        (account.price_at is not None and account.price_at > now)
-        or (account_ledger_at is not None and account_ledger_at > now)
-    ):
-        # Current projections cannot reconstruct an older account view. Refuse
-        # the whole account instead of leaking future quantities/cash into stocks.
-        account = None
+    from app.aggregates.account_valuation import active_ids, totals, value_account
+    from app.marketdata.daily_snapshot import report_bar_cutoff, same_day_bar_cutoff
+
+    cutoff = report_bar_cutoff(date, now)
+    bar_cutoff = same_day_bar_cutoff(date, now, post_close_bar_recovery=post_close_bar_recovery)
+    account_ids = active_ids(conn, user_id) if identifier else []
+    trade_day = date
+    # An archived open date needs no intraday session segment (older calendars
+    # predate session rules). Closed days use the same market clock as live reads.
+    if account_ids and not conn.scalar(select(trading_calendar.c.is_open).where(
+        trading_calendar.c.date == date
+    )):
+        from app.aggregates.calendar import market_clock
+        from app.config import get_settings
+
+        trade_day = market_clock(conn, cutoff, get_settings().business.market_rules).trade_date
+    group = {
+        aid: value_account(conn, user_id, aid, trade_day, cutoff, final_cut=bar_cutoff)
+        for aid in account_ids
+    }
+    account = group.get(identifier) if identifier else None
     positions = account.positions if account else {}
     watches = set(
         conn.execute(
@@ -213,13 +223,9 @@ def build(
     }
     from app.marketdata.daily_snapshot import (
         active_licence_id,
-        report_bar_cutoff,
-        same_day_bar_cutoff,
         visible_final_bar_times,
     )
 
-    cutoff = report_bar_cutoff(date, now)
-    bar_cutoff = same_day_bar_cutoff(date, now, post_close_bar_recovery=post_close_bar_recovery)
     gaps: list[dict[str, str]] = []
     # Both shared and per-user runs record their results under stats.users.
     owner_result = pipeline_runs.c.stats["users"][str(user_id)]
@@ -257,192 +263,33 @@ def build(
         )
     report_account = None
     used_times: list[dt.datetime] = []
-    if identifier is not None and account and (positions or account.cash is not None):
-        # Same daily-close > broker-reference > cost valuation as /portfolio,
-        # bounded by the immutable report's actual knowledge time.
-        licence_id = active_licence_id(conn, user_id, now) if positions else None
-        values: list[Decimal] = []
-        pnl_positions: list[tuple[Decimal, dt.datetime | None]] = []
-        account_times: list[dt.datetime] = []
-        from app.reports.report_pnl_evidence import cash_endpoint, inputs_visible, intraday_receipt
-
-        computable = True
-        used_cost_estimate = False
-        price: Decimal | None
-        price_at: dt.datetime | None
-        bars = daily_bars.c
-        visible_bar = bars.fetched_at <= now
-        if post_close_bar_recovery:
-            visible_bar = (
-                ((bars.trade_date == date) & (bars.fetched_at <= bar_cutoff))
-                | ((bars.trade_date < date) & (bars.fetched_at <= cutoff))
-            )
-        for code, position in positions.items():
-            bar = (
-                conn.execute(
-                    select(
-                        daily_bars.c.trade_date,
-                        daily_bars.c.close,
-                        daily_bars.c.is_suspended,
-                        daily_bars.c.open,
-                        daily_bars.c.high,
-                        daily_bars.c.low,
-                        daily_bars.c.fetched_at,
-                    )
-                    .where(
-                        daily_bars.c.code == code,
-                        daily_bars.c.adj_type == "none",
-                        daily_bars.c.trade_date <= date,
-                        visible_bar,
-                        final_daily_bar_clause(daily_bars.c.trade_date, daily_bars.c.fetched_at),
-                        daily_bars.c.source == "mairui",
-                        daily_bars.c.source_licence_id == licence_id,
-                        daily_bars.c.close > 0,
-                    )
-                    .order_by(daily_bars.c.trade_date.desc(), daily_bars.c.fetched_at.desc())
-                    .limit(1)
-                ).first()
-                if code in master and licence_id is not None
-                else None
-            )
-            close_at = (
-                dt.datetime.combine(bar.trade_date, dt.time(15), dt.timezone(dt.timedelta(hours=8)))
-                if bar
-                else None
-            )
-            is_final_close = False
-            if bar and close_at is not None and close_at <= now:
-                price, price_at = Decimal(bar.close), close_at
-                is_final_close = (
-                    bar.trade_date == date
-                    and bar.is_suspended is False
-                    and all(v is not None for v in (bar.open, bar.high, bar.low))
-                    and Decimal(bar.close).is_finite()
-                    and bar.fetched_at <= bar_cutoff
-                )
-            else:
-                price, price_at = position.price, position.price_at
-            if price_at is not None and price_at > now:
-                price = None
-            if price is not None and code in master:
-                position_value = position.qty * price
-                values.append(position_value)
-                if is_final_close:
-                    pnl_positions.append((position_value, price_at))
-                if price_at is not None:
-                    account_times.append(price_at)
-            elif position.cost_known:
-                used_cost_estimate = True
-                values.append(position.cost_total)
-                gaps.append(
-                    _gap("account." + code + ".price", "缺现价，按已知成本估值（非实时市值）。")
-                )
-            else:
-                computable = False
-        ledger_at = account_ledger_at
-        if ledger_at is not None and ledger_at > now:
-            computable = False
-        if account.price_at is not None and account.price_at > now:
-            computable = False
-        cash_at, mixed = (
-            cash_endpoint(conn, user_id, identifier, date, now)
-            if account.cash is not None
-            else (None, False)
-        )
-        cash = account.cash
-        if mixed and computable and len(pnl_positions) == len(positions):
-            receipt = intraday_receipt(
-                conn,
-                user_id,
-                identifier,
-                date,
-                now,
-                positions,
-                licence_id if positions else active_licence_id(conn, user_id, now),
-                bar_cutoff,
-            )
-            if receipt is not None:
-                cash, cash_at = receipt
-                mixed = False
-        if mixed:
-            gaps.append(_gap("account.pnl_day", "快照与后续已知持仓或现金记录时序不一致。"))
-        elif computable and (account.cash is None or cash_at is None):
-            report_account = dict.fromkeys(Account.model_fields)
-            msg = (
-                "缺少当前现金余额。"
-                if account.cash is None
-                else "成交、持仓与现金余额的业务时点无法核对。"
-            )
-            gaps.extend(
-                {"key": k, "reason": "user_input_missing", "message": msg}
-                for k in ("account", "account.pnl_day")
-            )
-        elif computable and cash is not None and cash_at is not None:
-            value = sum(values, Decimal(0))
-            total = value + cash
+    extension: dict[str, Any] = {"combined_account": totals(group.values())}
+    if account is not None:
+        valuation = totals([account])
+        gaps.extend(account.gaps)
+        extension["account"] = {
+            k: valuation[k]
+            for k in ("cash_as_of", "cash_verified_through", "cash_available", "marks")
+        }
+        # Preserve the legacy all-null archive shape for priced positions
+        # without any cash basis. GET continues to project this as no account.
+        if (account.cash_absent and account.positions_verified and positions
+                and all(p.price is not None for p in positions.values())):
+            report_account = dict.fromkeys((
+                "cash", "total_assets", "position_pct", "pnl_day",
+                "position_vs_regime", "data_as_of",
+            ))
+            gaps.append(_gap("account", "缺少可核的账户估值依据。"))
+        if account.total is not None:
+            used_times.extend(p.price_at for p in positions.values() if p.price_at)
+            if account.cash_as_of:
+                used_times.append(account.cash_as_of)
             report_account = {
-                "total_assets": format(
-                    total.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP), "f"
-                ),
-                "cash": format(cash.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP), "f"),
-                "position_pct": format(value / total * 100, "f") if total != 0 else None,
-                "pnl_day": None,
+                **{k: valuation[k] for k in ("total_assets", "cash", "position_pct", "pnl_day")},
                 "position_vs_regime": None,
+                "data_as_of": min(used_times).isoformat() if used_times else None,
             }
-            account_times.append(cash_at)
-            if used_cost_estimate:
-                estimate_at = account.price_at or ledger_at
-                if estimate_at is not None:
-                    account_times.append(estimate_at)
-            if not account_times and ledger_at is not None:
-                account_times.append(ledger_at)
-            report_account["data_as_of"] = min(account_times).isoformat() if account_times else None
-            used_times.extend(account_times)
-            if len(pnl_positions) != len(positions):
-                gaps.append(_gap("account.pnl_day", "部分持仓缺少当日收盘价，日盈亏不计算。"))
-            else:
-                day_pnl, day_gap = pnl_day.account_pnl_day(
-                    conn,
-                    user_id,
-                    identifier,
-                    date,
-                    now,
-                    cash,
-                    pnl_positions,
-                    previous_open_day,
-                )
-                if day_pnl is not None:
-                    base = previous_open_day(conn, date)
-                    if not inputs_visible(
-                        conn,
-                        user_id,
-                        identifier,
-                        base,
-                        date,
-                        now,
-                        cutoff,
-                        cash_at,
-                    ):
-                        gaps.append(
-                            _gap(
-                                "account.pnl_day", "归档时点缺少本人已确认且可核的估值或流水依据。"
-                            )
-                        )
-                        day_pnl = None
-                if day_pnl is not None:
-                    rounded = day_pnl.quantize(Decimal("0.01"))
-                    report_account["pnl_day"] = format(
-                        abs(rounded) if rounded == 0 else rounded, "f"
-                    )
-                if day_gap is not None:
-                    gaps.append(
-                        {
-                            "key": day_gap.key,
-                            "reason": day_gap.reason.value,
-                            "message": day_gap.message,
-                        }
-                    )
-    if report_account is None:
+    if report_account is None and not any(g["key"] == "account" for g in gaps):
         gaps.append(_gap("account", "无账户/持仓现金数据，或估值整体不可计算。"))
     from app.aggregates.reconciliation import read as read_reconciliation
 
@@ -702,6 +549,7 @@ def build(
         body["evidence"].append(index_proof.model_dump(mode="json"))
     # Include owned holdings even when the public report cannot estimate their value.
     fingerprint = {
+        "account_valuation": extension,
         "analysis": own_analysis,
         "body": {k: v for k, v in body.items() if k != "generated_at"},
         "positions": {
@@ -740,6 +588,7 @@ def build(
             status="building",
             summary={
                 "input_hash": digest,
+                "account_valuation": extension,
                 "post_close_bar_recovery": post_close_bar_recovery,
                 "bar_cutoff": bar_cutoff.isoformat(),
                 "daily_bars_complete": not any(

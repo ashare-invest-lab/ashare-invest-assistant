@@ -7,7 +7,7 @@ import { INSTANCE_LIST_INCOMPLETE, type InstanceSummary } from '../../lib/signal
 import { DataGrid, type DataColumn } from '../../components/DataGrid';
 import { ActionBadge, ConsensusBadge, DataStatusTag } from '../../components/common';
 import { DATA_STATUS, EXECUTABILITY, REGIME, RISK_LEVEL } from '../../i18n/labels';
-import { fmtAmount, fmtNum, fmtPrice, pctClass, signed } from '../../lib/format';
+import { fmtAmount, fmtNum, fmtPrice, fmtTime, pctClass, signed } from '../../lib/format';
 import { quoteClockText } from '../../lib/quoteDisplay';
 import { AFTER_HOURS_QUOTE, DAILY_CLOSE_PENDING, terminalQuoteDisplay } from './terminalQuoteDisplay';
 
@@ -21,14 +21,18 @@ export function AccountStrip({ account, gaps = [] }: { account: TerminalAccount 
   if (!account) return <div className="acct-strip muted small">未选择账户</div>;
   const r = account.regime_position_range;
   const cashBasis = account.cash_available_basis;
-  const messages = [...new Set(gaps.filter(g => ['cash', 'positions.quantity', 'account.cash_available', 'account.pnl_day'].includes(g.key)).map(g => g.message))];
+  const messages = [...new Set(gaps.filter(g => ['account', 'cash', 'positions.quantity', 'account.cash_available', 'account.pnl_day'].includes(g.key)).map(g => g.message))];
   return (
     <div className="acct-strip" data-testid="account-strip">
-      <div><label>总资产</label><b className="mono">{fmtNum(account.total_assets, 0)}</b>
-        {account.post_close_snapshot_holdings != null ? (
+      <div><label>总资产</label><b className="mono">{fmtNum(account.total_assets, 2)}</b>
+        {(account.post_close_snapshot_holdings ?? 0) > 0 ? (
           <span className="muted small">{account.post_close_snapshot_holdings} 只持仓按盘后快照估值</span>
         ) : null}
       </div>
+      {account.cash !== undefined && <div><label>本账户现金余额</label><b className="mono">{fmtNum(account.cash, 2)}</b>
+        {account.cash_as_of && <span className="muted small">最新已证余额 {fmtTime(account.cash_as_of)}</span>}
+        {account.cash_verified_through && <span className="muted small">已核至 {fmtTime(account.cash_verified_through)}</span>}
+      </div>}
       <div><label>可用资金</label><b className="mono">{fmtNum(account.cash_available, 0)}</b>
         {cashBasis === 'trade_balance' || cashBasis === 'snapshot_balance' ? (
           <span className="muted small">{cashBasis === 'trade_balance' ? '按成交末余额参考' : '按快照余额参考'}</span>
