@@ -1382,3 +1382,9 @@ ai.8 已用新配置重开（6.3 xhigh、无 fast、500K、cwd 主仓）。候�
 1. **DECIDE-S2-QFQ-ENABLE-AND-19BARS**（服务主线：8080 个股前复权 K 线与因子不再为 0）：①批准先补齐/合法替换 4 股 19 格同证 mairui 日线，真调上限 19 次，走既有受控回执卡、只 ai.0 动运行树；方案一页交 ai.2 反证后执行。②补齐并经异席核验 0 残余后，批准开 `VENDOR_ADJUSTMENT_ENABLED=true` 并逐交易日签发 `s2-adjustment-<day>.json`，`max_calls_per_licence_day=21`；首日产出后 ai.2 登录走查 K 线复权与因子非空。任何一步超次数或出现 refuse 全池否决即停并直报。
 2. **DECIDE-3C3D-G5-STAGEA**：维持 B 暂缓。12-14 收盘后验收通过、G1–G4 在 8080 走查无回退后再议阶段 A。
 3. **DECIDE-IDXUNIT-SZ2**：深市两指数保持折叠；交 ai.3 低优先离线比对两种口径与公开行情，出一页结论后再裁，不改代码。
+
+## 2026-12-12 10:34 MST｜LEAD-HANDOVER-1212-ADD（用户 t2586u）
+服务主线：换组长后调度经验不丢。ai.5 在等 CI/切树空档补两件，不影响 SYNC-1212E：
+1. 交接文件加一节「六、调度方法与经验」（≤40 行，只写验证有效的做法，每条带 BOARD 行号或错题号作证据）：流水线怎么排（预构建镜像、预备探针、切后即核）、各席位擅长/不宜派什么、派单写法、催办与防闲置、会话轮换（谁轮换、何时、交接文件怎么写）、试过无效的做法。
+2. 错题本进 Git：把 `cli-queue/done/MISTAKES-DIGEST-1210/digest.md`（#1–#79）整理成 `docs/tmux/MISTAKES.md` 推 tmux/board，过密扫；之后新错题只追加这一份。
+完成回一行 `ai.5｜LEAD-HANDOVER-1212-ADD｜DONE｜路径`。
