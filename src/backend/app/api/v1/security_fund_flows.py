@@ -14,8 +14,11 @@ from starlette.datastructures import QueryParams
 from app.api.v1.imports import etag_response
 from app.auth.deps import AuthDep, EngineDep
 from app.common.errors import AppError, ErrorCode
-from app.db.tables.market import trading_calendar
+from app.db.tables.market import securities, trading_calendar
+from app.marketdata import owned_fund_flows
+from app.marketdata.daily_finality import BEIJING
 from app.marketdata.datasets import empty_dataset
+from app.marketdata.owned_fund_flows import ENDPOINT
 from app.marketdata.subresource_read import (
     DecimalText,
     NamedResponse,
@@ -98,7 +101,7 @@ def validate_range(engine: Engine, query: FlowsQuery) -> None:
         raise invalid("to", "range exceeds 250 trading days")
 
 
-class PlaceholderFlowsReader:
+class OwnedFundFlowsReader:
     def __init__(self, engine: Engine) -> None:
         self.engine = engine
 
@@ -106,11 +109,63 @@ class PlaceholderFlowsReader:
         with self.engine.connect() as conn:
             result = empty_dataset(conn, owner, code, "fund-flows")
         validate_range(self.engine, query)
+        if self.engine.dialect.name != "postgresql":
+            return result
+        from app.marketdata.daily_snapshot import active_licence_id
+
+        cutoff = dt.datetime.now(BEIJING)
+        with self.engine.connect() as conn:
+            code = result["security_code"]
+            if conn.scalar(select(securities.c.type).where(securities.c.code == code)) != "stock":
+                return result
+            licence = active_licence_id(conn, owner, cutoff)
+            if licence is None:
+                return result
+            cal = trading_calendar.c
+            stmt = select(cal.date).where(cal.is_open, cal.date <= cutoff.date())
+            if query.start is not None:
+                stmt = stmt.where(cal.date.between(query.start, query.end))
+            dates = list(reversed(conn.scalars(
+                stmt.order_by(cal.date.desc()).limit(query.days or 250)
+            ).all()))
+            if not dates:
+                return result
+            flows, bars = owned_fund_flows.load(conn, owner, licence, code, dates, cutoff)
+        rows = []
+        stamps = []
+        expected = query.days or len(dates)
+        for day_key in dates:
+            bar = bars.get(day_key)
+            if bar and bar.is_suspended is True:
+                expected -= 1
+                continue
+            flow = flows.get(day_key)
+            if flow is None:
+                continue
+            amount = owned_fund_flows.number(bar.amount) if bar else None
+            rows.append(flow.display(day_key, amount))
+            stamps.append(flow.received_at)
+        if rows or flows:
+            partial = len(rows) < expected or any(
+                not row["is_final"] or row["main_net"] is None for row in rows
+            )
+            stamp = max(stamps).isoformat() if stamps else None
+            conflicts = sum(flow is None for flow in flows.values())
+            result.update(
+                items=rows, data_as_of=stamp,
+                sources=[{"provider": "mairui", "endpoint": ENDPOINT, "fetched_at": stamp}],
+                data_status=("partial" if partial else "fresh") if rows else "unavailable",
+                gaps=[{
+                    "key": "fund_flows", "reason": "no_source",
+                    "message": f"资金流覆盖 {len(rows)}/{expected} 日，冲突 {conflicts} 日，"
+                               "盘中或缺失字段未计为完整终值。",
+                }] if partial or not rows else [],
+            )
         return result
 
 
 def get_flows_reader(engine: EngineDep) -> ResourceReader[FlowsQuery]:
-    return PlaceholderFlowsReader(engine)
+    return OwnedFundFlowsReader(engine)
 
 
 ReaderDep = Annotated[ResourceReader[FlowsQuery], Depends(get_flows_reader)]

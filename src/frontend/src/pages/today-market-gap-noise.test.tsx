@@ -395,7 +395,7 @@ describe('TViewCell 常规 unavailable 行内降噪与非常规 reason 盒式保
   });
 });
 
-describe('/market 严格 F25/G-02 占位谓词与一级 GapNote 复用', () => {
+describe('/market G1 F25 一级直显、BJ 二级折叠与 /today /market 双未验证常显', () => {
   const indexA: MarketIndexQuote = {
     security_code: CODE_A, name: '虚构指数甲', price: '3100.00', change_pct: '0.50', amount: '10000',
     t: '2026-11-30T15:00:00+08:00',
@@ -424,18 +424,22 @@ describe('/market 严格 F25/G-02 占位谓词与一级 GapNote 复用', () => {
     expect(within(details).getByText(/本人池无北交所标的/)).not.toBeVisible();
   });
 
-  it('环境参数折叠仅接受 no_source + market.regime + F25/G-02 + 参数未批准', () => {
-    expect(isPlannedMarketGap(mkGap('market.regime', 'no_source', 'F25/G-02 参数未批准，未生成市场环境结论'))).toBe(true);
+  it('isPlannedMarketGap 移出 F25 market.regime 并保留 BJ 本人池无北交所标的折叠', () => {
+    expect(isPlannedMarketGap(mkGap('market.regime', 'no_source', 'F25/G-02 参数未批准，未生成市场环境结论'))).toBe(false);
+    expect(isPlannedMarketGap(mkGap('market.regime', 'no_source', '大盘环境（参数未验证｜仅供展示）：指数预热不足'))).toBe(false);
+    expect(isPlannedMarketGap(mkGap('market.breadth.bj_gate', 'no_source', 'BJ 门闩待 T-A172 §10 可信证据（本人池无北交所标的）'))).toBe(true);
+    expect(isPlannedMarketGap(mkGap('market.breadth.bj_gate', 'no_source', 'BJ 门闩待 T-A172 §10 可信证据'))).toBe(false);
+    expect(isPlannedMarketGap(mkGap('market.breadth.bj_gate', 'upstream_error', '本人池无北交所标的'))).toBe(false);
     expect(isPlannedMarketGap(mkGap('market.regime', 'no_source', '未生成市场环境结论（虚构夹具）'))).toBe(false);
     expect(isPlannedMarketGap(mkGap('market.regime', 'upstream_error', 'F25/G-02 参数未批准，上游异常'))).toBe(false);
     expect(isPlannedMarketGap(mkGap('market.breadth', 'no_source', 'F25/G-02 参数未批准'))).toBe(false);
   });
 
-  it('折叠 F25/G-02 占位与可见指数卡重述至默认闭合二级区，保留单一 role=note 且展开可读', async () => {
+  it('折叠 BJ 门闩与可见指数卡重述至默认闭合二级区，保留单一 role=note 且展开可读', async () => {
     const body: MarketOverview = {
       ...baseMarket,
       gaps: [
-        mkGap('market.regime', 'no_source', 'F25/G-02 参数未批准，未生成市场环境结论'),
+        mkGap('market.breadth.bj_gate', 'no_source', 'BJ 门闩待 T-A172 §10 可信证据（本人池无北交所标的）'),
         mkGap(`market.indices.${CODE_A}`, 'no_source', '指数卡缺口已就近展示'),
       ],
     };
@@ -446,25 +450,29 @@ describe('/market 严格 F25/G-02 占位谓词与一级 GapNote 复用', () => {
     expect(note).toHaveTextContent('市场主链行情正常，待接入参数或分卡说明已折叠');
     const details = within(note).getByTestId('market-gap-tier-planned') as HTMLDetailsElement;
     expect(details.open).toBe(false);
-    expect(within(details).getByText(/F25\/G-02 参数未批准/)).not.toBeVisible();
+    expect(within(details).getByText(/本人池无北交所标的/)).not.toBeVisible();
     await userEvent.click(within(details).getByText('待接入参数或分卡已展示说明（2 项）'));
     expect(details.open).toBe(true);
-    expect(within(details).getByText(/F25\/G-02 参数未批准/)).toBeVisible();
+    expect(within(details).getByText(/本人池无北交所标的/)).toBeVisible();
     expect(within(details).getByText(/指数卡缺口已就近展示/)).toBeVisible();
     expect(details.querySelectorAll('[data-reason="no_source"]')).toHaveLength(2);
+    const regimePanel = screen.getByTestId('regime-panel');
+    expect(within(regimePanel).getByText('参数未验证｜仅供展示')).toBeVisible();
+    expect(within(regimePanel).getByText('宽度阈值 0.50 / 0.40（参数未验证）')).toBeVisible();
+    expect(within(regimePanel).getByText('工程覆盖保护门槛（95%，参数未验证）')).toBeVisible();
   });
 
-  it('禁止折叠非参数未批准 regime、upstream_error、证书异常、breadth/turnover 与未展示指数缺口', async () => {
+  it('F25 market.regime 缺口一级直显不可折叠，同时保留 BJ 二级折叠', async () => {
     const body: MarketOverview = {
       ...baseMarket,
       gaps: [
         mkGap('market.regime', 'upstream_error', '上游环境服务超时，未生成市场环境结论'),
-        mkGap('market.regime', 'no_source', '未生成市场环境结论（仅普通缺源）'),
+        mkGap('market.regime', 'no_source', '大盘环境（参数未验证｜仅供展示）：沪深300指数预热不足（20日 5/20、60日 5/45）'),
         mkGap('market.breadth', 'no_source', '市场宽度缺源'),
         mkGap('market.turnover_total', 'no_source', '两市成交额缺源'),
         mkGap(`market.indices.${CODE_A}`, 'data_licence_unavailable', '指数甲缺少本人证书'),
         mkGap(`market.indices.${CODE_E}`, 'no_source', '未展示指数戊缺源'),
-        mkGap('market.regime', 'no_source', 'F25/G-02 参数未批准，未生成市场环境结论'),
+        mkGap('market.breadth.bj_gate', 'no_source', 'BJ 门闩待 T-A172 §10 可信证据（本人池无北交所标的）'),
       ],
     };
     server.use(http.get('/api/v1/market/overview', () => HttpResponse.json(body)));
@@ -473,15 +481,42 @@ describe('/market 严格 F25/G-02 占位谓词与一级 GapNote 复用', () => {
     const details = within(note).getByTestId('market-gap-tier-planned') as HTMLDetailsElement;
     expect(details.open).toBe(false);
 
-    // 确认 6 条真实运行/证书/未展示指数缺口均在一级直显可见，而非藏在闭合 <details> 中
+    // 确认 F25 market.regime 与真实运行/证书/未展示指数缺口均在一级直显可见，而非藏在闭合 <details> 中
     expect(within(note).getByText(/上游环境服务超时，未生成市场环境结论/)).toBeVisible();
-    expect(within(note).getByText(/未生成市场环境结论（仅普通缺源）/)).toBeVisible();
+    expect(within(note).getByText(/沪深300指数预热不足/)).toBeVisible();
     expect(within(note).getByText(/市场宽度缺源/)).toBeVisible();
     expect(within(note).getByText(/两市成交额缺源/)).toBeVisible();
     expect(within(note).getByText(/指数甲缺少本人证书/)).toBeVisible();
     expect(within(note).getByText(/未展示指数戊缺源/)).toBeVisible();
     expect(within(note).getByTestId('gap-licence-link')).toBeVisible();
     expect(within(details).getByText('待接入参数或分卡已展示说明（1 项）')).toBeVisible();
-    expect(within(details).getByText(/F25\/G-02 参数未批准/)).not.toBeVisible();
+    expect(within(details).getByText(/本人池无北交所标的/)).not.toBeVisible();
+  });
+
+  it('/today 在大盘环境未知与已知态均常显双未验证提示，空值保持未知不补算', async () => {
+    server.use(
+      http.get('/api/v1/today', () => HttpResponse.json(mkToday())),
+      http.get('/api/v1/daily-reports/:date', () => HttpResponse.json(todayViewReport(DATE, [], ACCOUNT))),
+    );
+    const v1 = mountPage('/today');
+    const regNull = await screen.findByTestId('today-regime');
+    expect(regNull).toHaveTextContent('大盘环境：未知');
+    expect(within(regNull).getByText('参数未验证｜仅供展示')).toBeVisible();
+    expect(within(regNull).getByText('宽度阈值 0.50 / 0.40（参数未验证）')).toBeVisible();
+    expect(within(regNull).getByText('工程覆盖保护门槛（95%，参数未验证）')).toBeVisible();
+    v1.unmount();
+
+    server.use(
+      http.get('/api/v1/today', () => HttpResponse.json(mkToday({
+        market: { regime: 'uptrend', regime_position_range: { min_pct: '60', max_pct: '90' }, data_status: 'fresh' },
+      }))),
+    );
+    mountPage('/today');
+    const regKnown = await screen.findByTestId('today-regime');
+    expect(regKnown).toHaveTextContent('大盘环境：上行');
+    expect(regKnown).toHaveTextContent('参考仓位区间 60–90%');
+    expect(within(regKnown).getByText('参数未验证｜仅供展示')).toBeVisible();
+    expect(within(regKnown).getByText('宽度阈值 0.50 / 0.40（参数未验证）')).toBeVisible();
+    expect(within(regKnown).getByText('工程覆盖保护门槛（95%，参数未验证）')).toBeVisible();
   });
 });

@@ -55,6 +55,12 @@ const GAP_ISSUE = {
   financial_versions_unreadable: '无法读取财报版本',
   no_current_session_value: '缺少当日数据',
   upstream_null_reason: '上游标明该值为空',
+  fund_flow_calendar_gap: '资金流窗口交易日历不完整，无法核实次日可用时点',
+  fund_flow_window_incomplete: '已到复盘时点的资金流窗口不足 20 个交易日',
+  fund_flow_conflict: '同日资金流原件重复或终值冲突',
+  fund_flow_insufficient_valid_days: '资金流窗口内完整成交日不足 15 天',
+  traded_days_missing_flow: '成交日缺少已到复盘时点的资金流终值',
+  data_licence_unavailable: '本人数据许可不可用',
   source_verification_pending: '数据来源待核实',
   upstream_marked_stale: '上游已标记数据过期',
 };
@@ -73,14 +79,7 @@ export function dimensionGap(key: string, message: string, dimension?: string) {
 }
 
 const PLANNED_UNVERIFIED_PRODUCER = new Set([
-  'capital:f.main_net_20d',
   'sector_market:f.ind_rs20',
-]);
-
-// Keys without a live producer yet. Any PR wiring a live producer for one
-// of these keys must remove it here (or emit a runtime issue code) in the same PR.
-const PLANNED_NO_PRODUCER = new Set([
-  'sector_market:f.market_regime',
 ]);
 
 export function isPlannedFeatureGap(
@@ -96,18 +95,14 @@ export function isPlannedFeatureGap(
   if (issue === 'unit_identity_or_frozen_producer_unverified') {
     return PLANNED_UNVERIFIED_PRODUCER.has(pair);
   }
-  if (issue === 'source_unavailable') {
-    return PLANNED_NO_PRODUCER.has(pair);
-  }
   return false;
 }
 
 // Only a confirmed absence from the personal pool makes the BJ gate secondary.
+// market.regime (F25/G-02) has been removed per 8080-3C3D-G1.
 export function isPlannedMarketGap(gap: Gap): boolean {
-  if (gap.reason !== 'no_source') return false;
-  if (gap.key === 'market.breadth.bj_gate') return gap.message.includes('本人池无北交所标的');
-  return gap.key === 'market.regime'
-    && gap.message.includes('F25/G-02')
-    && gap.message.includes('参数未批准');
+  return gap.reason === 'no_source'
+    && gap.key === 'market.breadth.bj_gate'
+    && gap.message.includes('本人池无北交所标的');
 }
 export const ANNOUNCEMENT_NOTE = '参数未验证｜仅供展示（仅匹配标题 v3 词表，类别/排除/否定窗及 K-1/方向未知保守命中未完成实盘验证，不解除策略门禁）。K-1 已知局限：同一标题同时出现不减持承诺和另一方减持时，可能漏报。';

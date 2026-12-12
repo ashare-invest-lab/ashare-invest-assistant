@@ -72,6 +72,7 @@ export function DailyDimensions({ stock, evidence }: { stock: DailyReportStock; 
   };
   return <div onClick={(e) => e.stopPropagation()}>
     <p className="small" data-testid="sw-l1-notice">参数未验证｜仅供展示（申万周快照/PIT，不解除策略门禁）</p>
+    {capital && <p role="note"><strong>资金流 · 单位、大单阈值与 15:40 定稿未验证｜仅供展示（复盘按 T-R106 次交易日 09:30 起用）</strong></p>}
     {dimensions?.some((d) => d.dimension === "news") && <p className="muted small">公告风险 · {ANNOUNCEMENT_NOTE}</p>}
     <details className="stc-sec" data-testid={`dimensions-${stock.security_code}`}>
       <summary>六维事实与缺口（不是策略结论）</summary>

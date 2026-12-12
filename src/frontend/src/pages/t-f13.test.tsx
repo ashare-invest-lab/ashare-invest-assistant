@@ -57,6 +57,8 @@ describe('T-F13 盘后日报', () => {
     expect(acct.textContent).toContain('对账于');
     expect(within(acct).getByRole('link', { name: '查看对账 ›' }).getAttribute('href')).toBe(`/portfolio?tab=reconciliation&account_id=${cur.account_id}`);
     expect(acct.textContent).toContain('（模板参数，不是指令）');
+    expect(within(acct).getByText('参数未验证｜仅供展示')).toBeVisible();
+    expect(within(acct).getByText('工程覆盖保护门槛（95%，参数未验证）')).toBeVisible();
     expect(within(acct).getByRole('img').getAttribute('aria-label')).toMatch(/^当前仓位 [\d.]+%，参考区间 40–60%$/);
   });
 
@@ -116,6 +118,9 @@ describe('T-F13 盘后日报', () => {
     const none = await screen.findByTestId('report-no-account');
     expect(none.textContent).toContain('尚未导入交割单');
     expect(within(none).getByRole('link').getAttribute('href')).toBe('/portfolio/import');
+    const noAcctRegime = screen.getByTestId('report-market-regime');
+    expect(within(noAcctRegime).getByText('参数未验证｜仅供展示')).toBeVisible();
+    expect(within(noAcctRegime).getByText('工程覆盖保护门槛（95%，参数未验证）')).toBeVisible();
     expect(screen.getByTestId('report-rec').textContent).toBe('未导入');
     expect(screen.getByTestId('report-no-breadth')).toBeInTheDocument();
     expect(screen.queryByText(/盘后观察（沪深）/)).toBeNull();

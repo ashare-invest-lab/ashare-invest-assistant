@@ -103,6 +103,7 @@ tests:
   - {"file": "tests/backend/unit/test_post_close_strategy_eval_a2a_pg.py", "group": "serial_pg", "keywords": ["isolated tb70_ Unix PostgreSQL and Redis", "fictional post-close evaluation", "atomic replay and active version set"], "unverified": false}
   - {"file": "tests/backend/unit/test_shadow_strategy_eval_pg.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL", "shadow research strategy instances and guards"], "unverified": false}
   - {"file": "tests/backend/unit/test_r3a_risk_and_amount_pg.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL", "synthetic daily lists and report amount"], "unverified": false}
+  - {"file": "tests/backend/unit/test_market_regime_g1_pg.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL", "F24 F25 market regime breadth and two-day confirmation"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_multiday.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL and Redis", "synthetic history"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_market_close_pg.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL and Redis", "natural listed close"], "unverified": false}
   - {"file": "tests/backend/unit/test_bj_market_close_pg.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL and Redis", "natural BJ prices and manual replay protection"], "unverified": false}
@@ -114,6 +115,7 @@ tests:
   - {"file": "tests/backend/unit/test_gdata_c2t_daily_bars.py", "group": "serial_pg", "keywords": ["world->pg_url", "docker", "Redis fake", "fake transport/mairui_get"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_auto_backfill.py", "group": "serial_pg", "keywords": ["world->pg_url", "fake transport and clock"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_first_batch_cap.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "fictional watchlist and counted transport"], "unverified": false}
+  - {"file": "tests/backend/unit/test_owned_fund_flows_pg.py", "group": "serial_pg", "keywords": ["disposable PostgreSQL", "synthetic stock flow receipts", "no network"], "unverified": false}
   - {"file": "tests/backend/unit/test_fund_flow_raw_pg.py", "group": "serial_pg", "keywords": ["disposable PostgreSQL", "one authorised funding range", "fake wire"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_bj_capture_entry.py", "group": "serial_pg", "keywords": ["world->pg_url", "disposable PG", "synthetic BJ capture", "fake wire"], "unverified": false}
   - {"file": "tests/backend/unit/test_bj_price_write_0548.py", "group": "serial_pg", "keywords": ["world->pg_url", "synthetic BJ capture", "price-only upsert", "active licence"], "unverified": false}

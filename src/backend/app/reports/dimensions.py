@@ -39,6 +39,8 @@ from app.reports import adjustment_gaps
 from app.reports.close_limits import LimitObservation
 from app.reports.index_regime import FEATURE as INDEX_REGIME
 from app.reports.index_regime import IndexRegime
+from app.reports.market_regime import FEATURE as MARKET_REGIME
+from app.reports.market_regime import MarketRegimeResult
 from app.reports.models import DailyDimensionAnalysis
 from app.schemas.enums import (
     DataProvider,
@@ -491,15 +493,18 @@ def scalar(
         if industry["value"] is None:
             return None, None, None, [missing(key, industry["gap"])], industry
         return industry["value"], "code", instant(industry["effective_from"]), [], industry
+    if key == "f.main_net_20d":
+        from app.reports.fund_flow_observation import report_flow
+
+        value, at, proof = report_flow(conn, data["owner"], data["code"], day, cutoff)
+        return value, "pending", at, [missing(key, str(proof["issue"]))], proof
     if key == ANNOUNCEMENT_RISK:
         from app.marketdata.owned_announcements import observation as announcement_observation
 
         receipt = announcement_observation(conn, data["owner"], data["code"], day, cutoff)
         issues = [missing(key, receipt["gap"])] if "gap" in receipt else []
         return receipt["count"], "条", instant(receipt["cutoff"]), issues, receipt
-    if key in {"f.main_net_20d", "f.ind_rs20"}:
-        # These producers/identity/unit/frozen receipts are not supplied by a bare
-        # value; do not silently turn a raw scalar into a validated F21 result.
+    if key == "f.ind_rs20":
         return None, None, None, [missing(key, "unit_identity_or_frozen_producer_unverified")], {}
     entry = registry.get(key)
     candidates = []
@@ -619,7 +624,9 @@ def reported_profits(
 
 def collect(
     conn: Connection, data: dict[str, Any], dimension: str,
-    *, index_signal: IndexRegime | None = None,
+    *,
+    index_signal: IndexRegime | None = None,
+    regime_signal: MarketRegimeResult | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     code, day = data["code"], data["day"]
     evidence, facts, refs, gaps, basis_by_key, stamps = [], [], [], [], {}, []
@@ -628,12 +635,21 @@ def collect(
         unit: str | None
         amount_verified = False
         index_proof = None
+        regime_proof = None
         if key == INDEX_REGIME and index_signal is not None:
             value, unit, at = index_signal.value, "enum", index_signal.available_at
             basis = index_signal.basis()
             local_gaps = [missing(key, index_signal.gap)] if index_signal.gap else []
             if value is not None:
                 index_proof = index_signal.evidence(code + ":dimension")
+        elif key == MARKET_REGIME and regime_signal is not None:
+            value, unit, at = regime_signal.regime, "enum", regime_signal.available_at
+            basis = regime_signal.dimension_basis()
+            local_gaps = (
+                [missing(key, regime_signal.gap_message)] if regime_signal.gap_message else []
+            )
+            if value is not None:
+                regime_proof = regime_signal.evidence(code + ":dimension")
         elif key in {"f.close_qfq", "f.high_qfq", "f.low_qfq", "f.rsi14", "f.amount"}:
             if data["frame_error"]:
                 raise ValueError("daily_frame_invalid")
@@ -663,7 +679,11 @@ def collect(
         else:
             value, unit, at, local_gaps, basis = scalar(conn, data, key)
         limit_verified = value is not None and key in data.get("limit_facts", {})
-        if index_proof is None:
+        if index_proof is not None:
+            proof = index_proof
+        elif regime_proof is not None:
+            proof = regime_proof
+        else:
             # Null evidence describes a missing-source assessment.
             assessment = dt.datetime.combine(day, dt.time.min, BEIJING)
             proof = Evidence(
@@ -685,8 +705,6 @@ def collect(
                     EpistemicType.ESTIMATE if value is not None else EpistemicType.HYPOTHESIS
                 ),
             )
-        else:
-            proof = index_proof
         identifier = proof.id
         evidence.append(proof.model_dump(mode="json"))
         refs.append(
@@ -702,6 +720,8 @@ def collect(
                 reading = f"申万一级行业：{basis['name']}（{value}）"
             if index_proof is not None and index_signal is not None:
                 reading = index_signal.text
+            elif regime_proof is not None and regime_signal is not None:
+                reading = regime_signal.text
             facts.append({"text": reading, "expr": None, "evidence_ids": [identifier]})
             if at is not None:
                 stamps.append(at)
@@ -788,7 +808,9 @@ def build_with_suspension(
     day: dt.date,
     now: dt.datetime,
     *,
+    fund_flow_summary: dict[str, Any] | None = None,
     index_signal: IndexRegime | None = None,
+    regime_signal: MarketRegimeResult | None = None,
     limit_facts: dict[str, LimitObservation] | None = None,
     post_close_bar_recovery: bool = False,
     sw_l1_summary: dict[str, Any] | None = None,
@@ -833,7 +855,10 @@ def build_with_suspension(
     for dimension in GROUPS:
         try:
             with conn.begin_nested():
-                result, proof, basis = collect(conn, data, dimension, index_signal=index_signal)
+                result, proof, basis = collect(
+                    conn, data, dimension,
+                    index_signal=index_signal, regime_signal=regime_signal,
+                )
             if dimension == "sector_market" and sw_l1_summary is not None and "sw_l1" in data:
                 sw_l1_summary[code] = data["sw_l1"]
         except (ValueError, KeyError, TypeError, ArithmeticError, SQLAlchemyError) as exc:
@@ -877,6 +902,8 @@ def build_with_suspension(
         dimensions.append(result)
         evidence.extend(proof)
         bases[dimension] = basis
+        if dimension == "capital" and fund_flow_summary is not None and "f.main_net_20d" in basis:
+            fund_flow_summary[code] = basis["f.main_net_20d"]
         if announcements is not None and dimension == "news":
             announcements[code] = basis.get(
                 ANNOUNCEMENT_RISK, {"count": None, "gap": "announcement_source_error"}

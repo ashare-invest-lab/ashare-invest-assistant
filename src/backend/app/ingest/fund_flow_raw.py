@@ -14,24 +14,45 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from sqlalchemy import Connection, Engine, and_, delete, func, insert, select, update
+from sqlalchemy.engine import RowMapping
+from sqlalchemy.sql.selectable import Join
 
-from app.db.tables.market import raw_payloads, securities
+from app.db.tables.market import raw_payloads, securities, trading_calendar
 from app.db.tables.ops import ingest_request_log
 from app.ingest import daily_bars, daily_lists, egress
 from app.ingest.core import IngestCore
-from app.ingest.daily_bars_bj import open_days
+from app.ingest.daily_bars_bj import BjRefusedError, open_days
 from app.ingest.state import Priority
 from app.ingest.upstream import Signal
 from app.marketdata.daily_bars import _approved_owners
 from app.marketdata.daily_snapshot import BEIJING, active_licence_id
+from app.marketdata.owned_fund_flows import (
+    ENDPOINT,
+    OPTIONAL_AMOUNT_KEYS,
+    PRIMARY_AMOUNT_KEYS,
+    format_bounded,
+    parse_bounded_decimal,
+    safe_add,
+    safe_main_net_pct,
+    safe_sub,
+)
 
-ENDPOINT = "/hsstock/history/transaction/{code}/"
 DATASET = "stock_fund_flow"
 KEY = "mairui.stock_fund_flow.history"
 KIND = "mairui_stock_fund_flow"
 AUTHORIZATION = Path("/run/aia/receipts/mairui-stock-fund-flow.json")
 HALT = Path("/run/aia/state/halt/mairui-fund-flow.HALTED")
 CODE = re.compile(r"[0-9]{6}\.(SH|SZ)")
+__all__ = [
+    "ENDPOINT",
+    "OPTIONAL_AMOUNT_KEYS",
+    "PRIMARY_AMOUNT_KEYS",
+    "format_bounded",
+    "parse_bounded_decimal",
+    "safe_add",
+    "safe_main_net_pct",
+    "safe_sub",
+]
 
 
 class FundFlowError(ValueError):
@@ -98,7 +119,8 @@ def read_scope(path: Path, kind: str, *, calls_per_code: int) -> Scope:
             or len(set(s.codes)) != len(s.codes)
             or type(s.max_calls) is not int
             or not 1 <= s.max_calls <= len(s.codes) * calls_per_code
-            or not 0 <= (s.end - s.start).days < 365
+            or s.end < s.start
+            or (kind != KIND and (s.end - s.start).days >= 365)
             or s.not_before.tzinfo is None
             or s.expires_at.tzinfo is None
             or s.not_before >= s.expires_at
@@ -152,15 +174,10 @@ def read_receipt(conn: Connection, grant: Scope, code: str, now: dt.datetime) ->
     return read_window(conn, grant.user_id, grant.licence_id, code, grant.start, grant.end, now)
 
 
-def read_window(
-    conn: Connection, owner: uuid.UUID, licence: uuid.UUID, code: str, start: dt.date,
-    end: dt.date, now: dt.datetime,
-) -> Receipt | None:
-    """Read one owner/licence window. Callers bind the authenticated report or installed scope."""
-    identity = _identity(owner, licence, code, start, end)
+def _transport(licence: uuid.UUID, now: dt.datetime) -> Join:
     r, q = raw_payloads.c, ingest_request_log.c
     # Keep the raw marker visible if its transport evidence is absent or contradictory.
-    source = raw_payloads.outerjoin(
+    return raw_payloads.outerjoin(
         ingest_request_log,
         and_(
             q.id == r.request_id,
@@ -178,28 +195,98 @@ def read_window(
             q.finished_at <= now,
         ),
     )
+
+
+def read_window(
+    conn: Connection, owner: uuid.UUID, licence: uuid.UUID, code: str, start: dt.date,
+    end: dt.date, now: dt.datetime,
+) -> Receipt | None:
+    """Read one owner/licence window. Callers bind the authenticated report or installed scope."""
+    identity = _identity(owner, licence, code, start, end)
+    r, q = raw_payloads.c, ingest_request_log.c
     row = conn.execute(
         select(r.id, r.fetched_at, r.status, r.body, r.body_hash, q.requested_at)
-        .select_from(source)
+        .select_from(_transport(licence, now))
         .where(r.endpoint == ENDPOINT, r.params_hash == _key(identity))
     ).one_or_none()
     if row is None:
         return None
+    return _validate(conn, row._mapping, identity, code, start, end)
+
+
+def _validate(
+    conn: Connection, row: RowMapping, identity: dict[str, str],
+    code: str, start: dt.date, end: dt.date,
+    *, strict_numbers: bool = True,
+) -> Receipt:
     if (
-        row.status != "ok"
-        or row.body.get("request") != identity
-        or row.requested_at is None
-        or row.requested_at != dt.datetime.fromisoformat(row.body["requested_at"])
+        row["status"] != "ok"
+        or row["body"].get("request") != identity
+        or row["requested_at"] is None
+        or row["requested_at"] != dt.datetime.fromisoformat(row["body"]["requested_at"])
     ):
         raise FundFlowError("fund_flow_existing_attempt_requires_review")
-    raw = base64.b64decode(row.body["content_base64"], validate=True)
-    if hashlib.sha256(raw).hexdigest() != row.body_hash:
+    raw = base64.b64decode(row["body"]["content_base64"], validate=True)
+    if hashlib.sha256(raw).hexdigest() != row["body_hash"]:
         raise FundFlowError("fund_flow_raw_hash_mismatch")
-    if not _matches(json.loads(raw), code, open_days(conn, start, end)):
+    days = open_days(conn, start, end)
+    if not _window(days, start, end) or not _matches(
+        json.loads(raw, parse_float=str), code, days, strict_numbers=strict_numbers,
+    ):
         raise FundFlowError("fund_flow_raw_identity_mismatch")
     return Receipt(
-        row.id, row.body["request"], row.requested_at, row.fetched_at, row.body_hash, raw
+        row["id"], row["body"]["request"], row["requested_at"],
+        row["fetched_at"], row["body_hash"], raw
     )
+
+
+def _window(days: tuple[dt.date, ...], start: dt.date, end: dt.date) -> bool:
+    return 1 <= len(days) <= 250 and (days[0], days[-1]) == (start, end)
+
+
+def owned_receipts(
+    conn: Connection, owner: uuid.UUID, licence: uuid.UUID, code: str,
+    start: dt.date, end: dt.date, cutoff: dt.datetime,
+) -> list[Receipt]:
+    """All overlapping, independently authenticated attempts, including identical windows."""
+    r, q = raw_payloads.c, ingest_request_log.c
+    req = r.body["request"]
+    result = []
+    for row in conn.execute(
+        select(r.id, r.fetched_at, r.status, r.body, r.body_hash, r.params_hash, q.requested_at)
+        .select_from(_transport(licence, cutoff))
+        .where(
+            r.endpoint == ENDPOINT, r.status == "ok", q.requested_at.is_not(None),
+            req["owner"].astext == str(owner), req["licence"].astext == str(licence),
+            req["code"].astext == code, req["start"].astext <= str(end),
+            req["end"].astext >= str(start),
+        )
+    ):
+        try:
+            request = row.body["request"]
+            lo = dt.date.fromisoformat(request["start"])
+            hi = dt.date.fromisoformat(request["end"])
+            identity = _identity(owner, licence, code, lo, hi)
+            if row.params_hash == _key(identity):
+                result.append(
+                    _validate(conn, row._mapping, identity, code, lo, hi, strict_numbers=False)
+                )
+        except (BjRefusedError, KeyError, TypeError, ValueError, OverflowError, ArithmeticError):
+            continue
+    return result
+
+
+def _check_wire(engine: Engine, now: dt.datetime) -> None:
+    from app.ingest.benchmark_close import PROTECTED_END, PROTECTED_START
+
+    _check_halt()
+    egress.check_operator_pause()
+    local = now.astimezone(BEIJING)
+    if PROTECTED_START <= local.time() < PROTECTED_END:
+        with engine.connect() as conn:
+            cal = trading_calendar.c
+            if conn.scalar(select(cal.is_open).where(cal.date == local.date())) is not False:
+                raise FundFlowError("fund_flow_protected_close")
 
 
 def _check_halt() -> None:
@@ -212,7 +299,9 @@ def _check_halt() -> None:
         raise FundFlowError("fund_flow_halted")
 
 
-def _matches(body: object, code: str, days: tuple[dt.date, ...]) -> bool:
+def _matches(
+    body: object, code: str, days: tuple[dt.date, ...], *, strict_numbers: bool = True
+) -> bool:
     if not isinstance(body, list):
         return False
     for row in body:
@@ -222,7 +311,13 @@ def _matches(body: object, code: str, days: tuple[dt.date, ...]) -> bool:
             t = dt.datetime.fromisoformat(row["t"])
         except ValueError:
             return False
-        if not row.keys() & {"zmbtdcje", "zmbddcje", "zmstdcje", "zmsddcje"}:
+        if not set(PRIMARY_AMOUNT_KEYS) <= row.keys():
+            return False
+        if strict_numbers and any(
+            row[k] is not None and parse_bounded_decimal(row[k]) is None
+            for k in (*PRIMARY_AMOUNT_KEYS, *OPTIONAL_AMOUNT_KEYS)
+            if k in row
+        ):
             return False
         if any(str(row[k]).upper() != code[-2:] for k in ("jys", "exchange") if k in row):
             return False
@@ -253,7 +348,7 @@ def fetch_fund_flow(
         old = read_receipt(conn, grant, code, clock())
     if old is not None:
         return old
-    _check_halt()
+    _check_wire(engine, clock())
     with egress.single_egress(engine) as lease:
         if lease is None:
             raise FundFlowError("fund_flow_shared_egress_busy")
@@ -271,8 +366,8 @@ def fetch_fund_flow(
             if matching != [(code, code[-2:])]:
                 raise FundFlowError("fund_flow_stock_identity_unconfirmed")
             days = open_days(conn, grant.start, grant.end)
-        if len(days) != 20 or (days[0], days[-1]) != (grant.start, grant.end):
-            raise FundFlowError("fund_flow_requires_twenty_open_sessions")
+        if not _window(days, grant.start, grant.end):
+            raise FundFlowError("fund_flow_window_invalid")
         identity = _identity(grant.user_id, grant.licence_id, code, grant.start, grant.end)
         key = _key(identity)
         marker, attempt = uuid.uuid4(), uuid.uuid4()
@@ -283,7 +378,7 @@ def fetch_fund_flow(
 
         def ready() -> None:
             now = clock()
-            _check_halt()
+            _check_wire(engine, now)
             if (
                 scope() != grant
                 or not grant.not_before <= now < grant.expires_at
