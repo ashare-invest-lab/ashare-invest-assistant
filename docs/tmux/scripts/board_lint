@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""board_lint — tmux/board BOARD.md 五列格式机器检查（只查新增行）。
+
+格式（DIRECTION@8f075a25 2026-12-12 11:30 MST）：
+  - YYYY-MM-DD HH:MM MST｜单号｜DONE/BLOCK/WIP/PASS/DECIDE｜一句结论｜路径
+
+严格模式：每个新增行都必须满足五列（新增空白行也拒）。
+用法：
+  python3 docs/tmux/scripts/board_lint < added_lines.txt
+  python3 docs/tmux/scripts/board_lint --git-diff <OLD_SHA> <NEW_SHA> [--path docs/tmux/BOARD.md]
+
+退出码：0=全部合格；1=有不合格行；2=用法/git 错误。
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import subprocess
+import sys
+from datetime import datetime
+
+STATUSES = ("DONE", "BLOCK", "WIP", "PASS", "DECIDE")
+PREFIX = "- "
+SEP = "｜"
+TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2} MST$")
+ZERO = "0" * 40
+
+
+def validate(line: str) -> list[str]:
+    s = line.rstrip("\r\n")
+    if not s.strip():
+        return ["新增空白行不允许（每行须五列）"]
+    if not s.startswith(PREFIX):
+        return ["缺少 '- ' 前缀"]
+    parts = s[len(PREFIX):].split(SEP)
+    if len(parts) != 5:
+        return [f"列数={len(parts)}，须为 5 列"]
+    ts, order, status, summary, path = parts
+    errs: list[str] = []
+    for name, val in (("时间", ts), ("单号", order), ("结论词", status), ("结论内容", summary), ("路径", path)):
+        if not val.strip():
+            errs.append(f"{name}为空")
+        elif val != val.strip():
+            errs.append(f"{name}首尾含空白")
+    if ts.strip():
+        if not TS_RE.match(ts):
+            errs.append("首列须为 'YYYY-MM-DD HH:MM MST'")
+        else:
+            try:
+                datetime.strptime(ts[:-4], "%Y-%m-%d %H:%M")
+            except ValueError:
+                errs.append("首列日期/分钟不是真实值")
+    if status.strip() and status not in STATUSES:
+        errs.append("结论词只许 DONE/BLOCK/WIP/PASS/DECIDE")
+    return errs
+
+
+def added_lines(old: str, new: str, path: str):
+    """按 hunk 内 '+' 取新增内容；hunk 内以 ++ 开头的内容不得当文件头略过。"""
+    if old == ZERO or new == ZERO:
+        raise RuntimeError("OLD/NEW SHA 不能为全零；新分支请先确定上游")
+    p = subprocess.run(
+        ["git", "diff", "--unified=0", "--no-color", "--no-ext-diff", old, new, "--", path],
+        text=True,
+        capture_output=True,
+    )
+    if p.returncode != 0:
+        raise RuntimeError(p.stderr.strip() or "git diff 失败")
+    in_hunk = False
+    for line in p.stdout.splitlines():
+        if not in_hunk:
+            if line.startswith("diff --git ") or line.startswith("--- ") or line.startswith("+++ "):
+                continue
+            if line.startswith("@@"):
+                in_hunk = True
+            continue
+        if line.startswith("@@"):
+            continue
+        if line.startswith("+"):
+            yield line[1:]
+        # 空上下文/删除行/“\ No newline”标记均忽略；--unified=0 下通常只有 +/-。
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="tmux/board BOARD.md 新增行五列检查")
+    parser.add_argument("--git-diff", nargs=2, metavar=("OLD", "NEW"), help="只检查 OLD..NEW 间新增行")
+    parser.add_argument("--path", default="docs/tmux/BOARD.md", help="diff 路径（默认 docs/tmux/BOARD.md）")
+    parser.add_argument("--quiet", action="store_true", help="合格时不打印摘要")
+    args = parser.parse_args(argv)
+
+    try:
+        if args.git_diff:
+            old, new = args.git_diff
+            lines = list(added_lines(old, new, args.path))
+            source = f"{old[:12]}..{new[:12]}:{args.path}"
+        else:
+            lines = sys.stdin.read().splitlines()
+            source = "stdin"
+    except RuntimeError as exc:
+        print(f"board_lint: {exc}", file=sys.stderr)
+        return 2
+
+    bad = 0
+    for idx, line in enumerate(lines, 1):
+        errs = validate(line)
+        if errs:
+            bad += 1
+            print(f"{source}: 新增第 {idx} 行不合格：{line}", file=sys.stderr)
+            for err in errs:
+                print(f"  - {err}", file=sys.stderr)
+    if bad:
+        print(f"board_lint: FAIL（{bad} 行不合格）", file=sys.stderr)
+        return 1
+    if not args.quiet:
+        print(f"board_lint: PASS（{len(lines)} 行新增）")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

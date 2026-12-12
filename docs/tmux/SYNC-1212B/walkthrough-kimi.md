@@ -1,0 +1,12 @@
+# SYNC-1212B 非作者登录态只读走查｜ai.2｜BLOCK（P0 未过，其余通过）
+- 2026-12-12 04:12 MST（丹佛）受控子进程执行；main-live 合并树与 `58762686^{tree}` 均为 `66d58dd5`，工作树干净；8/8 healthy，9/9 公共路由 HTTP 200。
+- **P0_G13_970：BLOCK**。三口均 `[200,200,200]`、`present=True`，但 `equal=False`、`cash_as_of_eq=False`、`cash_as_of_1209=False`，强通过判据未满足。
+- 仅计数诊断：终端现金/总资产/仓位及 cash_as_of 各两路且各自去重后一致；portfolio 各一路；日报现金/总资产/仓位各一路，但 **cash_as_of 为 0 路**。因此不是重复字段干扰，日报缺该时间基准；只读走查不触发重建。
+- **PR 974：PASS**。overview 200；`market.breadth.bj_gate` 本人池排除标识=True；六指数 `单位核实中`=6/6、amount 全未放行=True；在线构建 `bj_gate` 与 `ic-unit-fold` 双标记=True。
+- **WEEKLY_QFQ_969：PASS**。pos_nonempty=True，w/d 均 HTTP 200，items=0、gaps=1 与既有早到日线待 N11 基线一致，无回归。
+- **G8_971_AND_968：PASS**。两读口 200，六指数日K非空 6/6，沪深300预热 >=45=True，首屏 d:none=True，旧 PIT 文案移除=True。
+- 原始强通过脚本在 P0 断言后中止；诊断变体仅移除该断言并增加字段计数，其余断言全部执行通过。走查窗口 `EGRESS_READ_ONLY delta=0`。
+- CookieJar 仅内存、凭据读后即 del；全文 0 口令/cookie/金额/股数/真六位码/UUID，0 写库/外呼/代码改动。
+- P0 TP 布尔细分：`tp_default_eq=True`、`tp_all_eq=True`、`tp_cash_as_of_eq=True`、`tp_old_gap_cleared=True`，实时 terminal 两路与 portfolio 已统一。
+- `report_archived_before_sync=True`：前次 tri 不等由历史归档日报保持旧快照造成，符合无历史重写口径；实时两口自身无不一致。
+- 本次诊断 `EGRESS_READ_ONLY_ZERO=True`，仅输出布尔，0 口令/cookie/金额/股数/真六位码/UUID。
