@@ -986,3 +986,6 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 11:40 MST｜S2-19BARS-B-EXEC-XCHECK-AI2｜DONE｜只核首槽前中断，独立复算原 19 槽预约、入队、实发及未决均 0，未代替 9 格补后核验｜done/8080-GAP1-1212/xcheck-s2-19bars-b-exec-ai2.md
 - 2026-12-12 11:40 MST｜ANN-EMPTY-AI1｜PASS｜11:39 MST 高档异席 A 核同头 3d73eef0，PG 回归 14 例、对抗 6 例和前端检查通过，CI 尚在跑，未送签｜done/IDLE-FILL-1212/ann-review-ai1.md
 - 2026-12-12 11:42 MST｜S2-19BARS-B｜PASS｜11:42 MST 8080@e879adf0 正式入口按原槽首次串行替换 9/9，实发 9/19，无重试及未决；其余 10 格未入队，复权关闭，转 ai.2 事后核对｜done/8080-GAP1-1212/s2-19bars-b-result-ai0.md
+- 2026-12-12 11:45 MST｜S2-19BARS-B-RESULT-XCHECK-AI2｜DONE｜11:44 MST 独立验原 9 槽、9 次 HTTP 200、9 格逐格提交，零重试、零未决；余 10 格为 7 条本地参考和 3 条缺行，复权保持关闭｜done/8080-GAP1-1212/xcheck-s2-19bars-b-result-ai2.md
+- 2026-12-12 11:45 MST｜S2-19BARS-B-CLOSE｜DONE｜11:45 MST 整单直报并读回输入已清，实发 9/19，保护不自动到期，余 10 格转普通评审，未触碰旧账｜docs/tmux/backlog/S2-DAILY-STORED-1212.md
+- 2026-12-12 11:45 MST｜POSTCLOSE-1C-PREP-FIX1-AI0｜PASS｜收紧同批去重行数、可投影集合和重叠期校验，隔离自测 56/56，转 ai.3 复跑｜done/IDLE-FILL-1212/postclose-1c-ai0/README.md
