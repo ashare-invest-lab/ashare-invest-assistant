@@ -18,7 +18,6 @@ from app.aggregates.market_limits import close_limit_counts
 from app.config_files import MarketRulesConfig
 from app.db.tables.accounts import accounts
 from app.db.tables.market import (
-    daily_bars,
     index_daily_bar_versions,
     quotes_snapshot,
     raw_payloads,
@@ -30,13 +29,25 @@ from app.db.tables.ops import ingest_request_log
 from app.db.tables.research import watchlist_items
 from app.marketdata.change_pct import RATIO_QUANTUM, change_pct_text, daily_change_pct
 from app.marketdata.daily_finality import FINAL_AFTER as FINAL_AFTER
-from app.marketdata.daily_finality import final_daily_bar_clause
+from app.marketdata.daily_finality import effective_daily_bars, final_daily_bar_clause
 from app.marketdata.index_bars import DATASET, ENDPOINT, ENDPOINT_KEY
 from app.schemas.enums import DataStatus, GapReason, MarketRegime, MarketSession
 
 BEIJING = ZoneInfo("Asia/Shanghai")
 _change_pct_text = change_pct_text
 FULL_MARKET_ENDPOINT = "mairui.ssjy_all"
+# IDXUNIT 阶段 B（DIRECTION@b4739f63 04:35 裁定，ai.0 + ai.7 双席离线复核）：
+# 仅放行 2026-12-11 公开表原精度 <= 0.5 ULP 下唯一命中倍率 1（元）的四只沪市指数；
+# 399001.SZ（亚元尾差逾 0.5 ULP）与 399006.SZ（公开表双口径未验证）继续保持折叠。
+VERIFIED_INDEX_AMOUNT_CNY_CODES: frozenset[str] = frozenset({
+    "000001.SH",
+    "000300.SH",
+    "000905.SH",
+    "000688.SH",
+})
+_INDEX_AMOUNT_MAX_ADJUSTED = 16
+_INDEX_AMOUNT_MAX_SCALE = 6
+_INDEX_AMOUNT_MAX_LEN = 40
 
 
 class Breadth(m.Model):
@@ -410,19 +421,33 @@ def _pool_excludes_bj(conn: Connection, user_id: uuid.UUID, at: dt.datetime) -> 
     )
 
 
-def _raw_amount_present(body: object, day: dt.date) -> bool:
+def _raw_amount_value(body: object, day: dt.date) -> Decimal | None:
     if not isinstance(body, list):
-        return False
+        return None
     dates = {day.isoformat(), day.strftime("%Y%m%d"), f"{day} 00:00:00"}
     matches = [
         item.get("a") for item in body
         if isinstance(item, dict) and str(item.get("t")).strip() in dates
     ]
-    if len(matches) != 1:
-        return False
+    if len(matches) != 1 or isinstance(matches[0], bool) or matches[0] is None:
+        return None
     value = str(matches[0]).strip()
     decimal_pattern = r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
-    return bool(re.fullmatch(decimal_pattern, value)) and _positive(_decimal(value))
+    if len(value) > _INDEX_AMOUNT_MAX_LEN or not re.fullmatch(decimal_pattern, value):
+        return None
+    parsed = _decimal(value)
+    if parsed is None or parsed <= 0:
+        return None
+    exp = parsed.as_tuple().exponent
+    if (
+        isinstance(exp, str)
+        or exp < -_INDEX_AMOUNT_MAX_SCALE
+        or exp > _INDEX_AMOUNT_MAX_ADJUSTED
+        or parsed.adjusted() < -_INDEX_AMOUNT_MAX_SCALE
+        or parsed.adjusted() > _INDEX_AMOUNT_MAX_ADJUSTED
+    ):
+        return None
+    return parsed
 
 
 def _index_daily_rows(
@@ -473,15 +498,28 @@ def _index_daily_rows(
                 .order_by(v.code, v.seen_at.desc())
             ).all()
         }
-    return [
-        {
-            "code": row.code, "trade_date": row.trade_date, "close": row.close,
-            "pre_close": previous.get(row.code), "fetched_at": row.seen_at,
-            "raw_amount_present": _raw_amount_present(row.body, row.trade_date),
-            "amount": None, "volume": None, "is_suspended": False,
-        }
-        for row in rows
-    ]
+    result: list[dict[str, object]] = []
+    for row in rows:
+        raw_amount = _raw_amount_value(row.body, row.trade_date)
+        verified_amount = (
+            raw_amount
+            if raw_amount is not None and row.code in VERIFIED_INDEX_AMOUNT_CNY_CODES
+            else None
+        )
+        result.append(
+            {
+                "code": row.code,
+                "trade_date": row.trade_date,
+                "close": row.close,
+                "pre_close": previous.get(row.code),
+                "fetched_at": row.seen_at,
+                "raw_amount_present": raw_amount is not None,
+                "amount": verified_amount,
+                "volume": None,
+                "is_suspended": False,
+            }
+        )
+    return result
 
 
 def _daily_rows(
@@ -496,7 +534,7 @@ def _daily_rows(
 ) -> list[object]:
     if not codes:
         return []
-    b = daily_bars.c
+    b = effective_daily_bars(conn, as_of).c
     clauses = [
         b.code.in_(codes),
         b.adj_type == "none",
@@ -558,23 +596,24 @@ def _daily_rows(
     return list(chosen.values())
 
 
+def _price_change(row: object, close_mode: bool) -> tuple[Decimal | None, Decimal | None]:
+    if close_mode:
+        price = _decimal(_row_value(row, "close"))
+        return price, daily_change_pct(price, _decimal(_row_value(row, "pre_close")))
+    change = _decimal(_row_value(row, "pct_change"))
+    if change is None:
+        change = _decimal(_payload(row, "pct_change"))
+    return _decimal(_row_value(row, "price")), change
+
+
 def _row_metrics(
     row: object, close_mode: bool
 ) -> tuple[Decimal | None, Decimal | None, Decimal | None, bool | None, Decimal | None]:
-    price = _decimal(_row_value(row, "close")) if close_mode else _decimal(_row_value(row, "price"))
-    if close_mode:
-        previous = _decimal(_row_value(row, "pre_close"))
-        change = daily_change_pct(price, previous)
-        volume = _decimal(_row_value(row, "volume"))
-        amount = _decimal(_row_value(row, "amount"))
-        suspended = _row_value(row, "is_suspended")
-    else:
-        change = _decimal(_row_value(row, "pct_change"))
-        volume = _decimal(_row_value(row, "volume"))
-        amount = _decimal(_row_value(row, "amount"))
-        suspended = _row_value(row, "is_suspended")
-        if change is None:
-            change = _decimal(_payload(row, "pct_change"))
+    price, change = _price_change(row, close_mode)
+    volume = _decimal(_row_value(row, "volume"))
+    amount = _decimal(_row_value(row, "amount"))
+    suspended = _row_value(row, "is_suspended")
+    if not close_mode:
         if volume is None:
             volume = _decimal(_payload(row, "volume"))
         if amount is None:
@@ -789,7 +828,7 @@ def _bj_price_counts(
 ) -> tuple[int | None, int | None]:
     if licence is None:
         return None, None
-    b = daily_bars.c
+    b = effective_daily_bars(conn, as_of).c
     rows = conn.execute(
         select(b.code, b.open, b.high, b.low, b.close, b.volume, b.amount).where(
             b.trade_date == day, b.source == "mairui", b.source_licence_id == licence,
@@ -928,12 +967,14 @@ def _overview(
     by_code = {str(_row_value(row, "code")): row for row in rows}
     as_of_values = [observation.data_as_of] if observation is not None else []
     for card in cards:
-        row = index_by_code.get(card.security_code, by_code.get(card.security_code))
+        # Ordinary quotes can supply prices, never evidence of index amount units.
+        index_row = index_by_code.get(card.security_code)
+        row = index_row if index_row is not None else by_code.get(card.security_code)
         if row is not None:
-            price, change, amount, _suspended, _volume = _row_metrics(row, close_mode)
+            price, change = _price_change(row, close_mode)
             card.price = _text(price)
             card.change_pct = change_pct_text(change)
-            card.amount = _text(amount)
+            card.amount = _text(index_row["amount"]) if index_row is not None else None
             card.t = _row_time(row, close_mode)
             if card.t is not None:
                 as_of_values.append(card.t)
@@ -944,7 +985,7 @@ def _overview(
         if card.change_pct is None:
             gaps.append(_gap(key, "指数前收/涨跌幅未验证。"))
         if card.amount is None:
-            if row is None or _row_mapping(row).get("raw_amount_present") is not True:
+            if index_row is None or index_row.get("raw_amount_present") is not True:
                 gaps.append(_gap(key, "指数成交额原包字段缺失或异常。"))
             elif card.change_pct is not None:
                 gaps.append(_gap(key, "指数成交额单位核实中。"))

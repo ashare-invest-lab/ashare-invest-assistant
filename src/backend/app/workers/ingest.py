@@ -380,6 +380,14 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
                         )
                     except Exception as exc:  # noqa: BLE001 - preserve independent close tasks.
                         logging.warning("BJ listed price tick failed: %s", type(exc).__name__)
+                    from app.ingest.announcement_raw import tick as tick_announcements
+
+                    try:
+                        tick_announcements(
+                            shared_engine, core, clock=lambda: dt.datetime.now(dt.UTC)
+                        )
+                    except Exception as exc:  # noqa: BLE001 - isolate announcement receipts
+                        logging.warning("announcement tick failed: %s", type(exc).__name__)
                     from app.ingest.sw_l1 import tick as tick_industry
 
                     try:

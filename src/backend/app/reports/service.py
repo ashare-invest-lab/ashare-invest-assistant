@@ -15,11 +15,12 @@ from sqlalchemy import Connection, func, insert, or_, select, text, update
 from app.aggregates import market_overview
 from app.aggregates.service import select_account
 from app.common.errors import AppError, ErrorCode
-from app.db.tables.market import daily_bars, securities, trading_calendar
+from app.db.tables.market import securities, trading_calendar
 from app.db.tables.realtime import daily_report_items, daily_reports, pipeline_runs, suggestions
 from app.db.tables.research import watchlist_items
 from app.db.tables.signals import non_executable_reasons, plan_drafts
 from app.db.tables.strategy import strategy_instances
+from app.marketdata.daily_finality import effective_daily_bars
 from app.reports import close_limits, index_regime
 from app.reports.comparison import apply as apply_comparison
 from app.reports.models import ArchivedReport
@@ -118,7 +119,7 @@ def _fill_close(
         return []
 
     codes = sorted({stock["security_code"] for stock in current_stocks})
-    bar_columns = daily_bars.c
+    bar_columns = effective_daily_bars(conn, now).c
     rows = conn.execute(
         select(
             bar_columns.code,
@@ -369,6 +370,7 @@ def build(
         **({"same_day_cutoff": bar_cutoff} if post_close_bar_recovery else {}),
     )
     sw_l1_summary: dict[str, Any] = {}
+    announcements: dict[str, Any] = {}
     stocks: list[dict[str, Any]] = []
     for code in codes:
         suggestion = own.get(code)
@@ -378,7 +380,8 @@ def build(
             )
         snapshot, dimensions, dimension_evidence, suspended = build_with_suspension(
             conn, user_id, identifier, code, date, now, index_signal=index_signal,
-            limit_facts=limits.get(code), sw_l1_summary=sw_l1_summary,
+            limit_facts=limits.get(code), announcements=announcements,
+            sw_l1_summary=sw_l1_summary,
             **({"post_close_bar_recovery": True} if post_close_bar_recovery else {}),
         )
         if suspended:
@@ -566,6 +569,7 @@ def build(
             for code, p in sorted(positions.items())
         },
     }
+    fingerprint["announcements"] = announcements
     digest = hashlib.sha256(canonical(fingerprint).encode()).hexdigest()
     previous = latest(conn, user_id, date)
     if previous and (previous.summary or {}).get("input_hash") == digest:
@@ -593,6 +597,7 @@ def build(
             summary={
                 "input_hash": digest,
                 "sw_l1": sw_l1_summary,
+                "announcements": announcements,
                 "account_valuation": extension,
                 "post_close_bar_recovery": post_close_bar_recovery,
                 "bar_cutoff": bar_cutoff.isoformat(),

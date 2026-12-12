@@ -31,6 +31,11 @@ export const GAP_FIELD = {
   source_snapshot: '来源快照',
 };
 const GAP_ISSUE = {
+  announcement_before_open: '尚未到公告风险统计截点',
+  announcement_calendar_incomplete: '交易日历不完整，无法确定公告生效日',
+  announcement_fresh_receipt_missing: '前一开市日收盘保护窗结束后至当日开盘前，缺少本人同证公告回执',
+  announcement_page_truncated: '公告单页已达上限，覆盖可能不完整',
+  announcement_window_incomplete: '公告来源尚未覆盖完整十个开市日',
   adjust_no_bars: '没有行情：当日没有可用的最终日线',
   adjust_calendar_incomplete: '日历未齐：窗口里的交易日历不完整',
   adjust_board_missing: '板块映射缺失：证券主数据里没有这个代码的板块',
@@ -70,7 +75,6 @@ export function dimensionGap(key: string, message: string, dimension?: string) {
 const PLANNED_UNVERIFIED_PRODUCER = new Set([
   'capital:f.main_net_20d',
   'sector_market:f.ind_rs20',
-  'news:f.ann_risk_count_10d',
 ]);
 
 // Keys without a live producer yet. Any PR wiring a live producer for one
@@ -106,3 +110,4 @@ export function isPlannedMarketGap(gap: Gap): boolean {
     && gap.message.includes('F25/G-02')
     && gap.message.includes('参数未批准');
 }
+export const ANNOUNCEMENT_NOTE = '参数未验证｜仅供展示（仅匹配标题 v3 词表，类别/排除/否定窗及 K-1/方向未知保守命中未完成实盘验证，不解除策略门禁）。K-1 已知局限：同一标题同时出现不减持承诺和另一方减持时，可能漏报。';

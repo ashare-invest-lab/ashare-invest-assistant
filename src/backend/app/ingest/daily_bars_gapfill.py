@@ -27,7 +27,7 @@ from app.marketdata import daily_bars_outbox as intents
 from app.marketdata import daily_bars_recovery as recovery
 from app.marketdata.daily_bars import _approved_owners, daily_universe
 from app.marketdata.daily_bars_recovery import digest, prior_attempts
-from app.marketdata.daily_finality import final_at
+from app.marketdata.daily_finality import effective_daily_bars, final_at
 from app.marketdata.daily_snapshot import active_licence_id
 from app.marketdata.local_daily_reference import replaceable_local_day
 from app.master.vendor import licence_available
@@ -162,6 +162,7 @@ class GapfillInputs:
     def classify(
         self, conn: Connection, now: dt.datetime, only: DailyGap | None = None
     ) -> tuple[set[DailyGap], set[DailyGap]] | None:
+        daily_bars = effective_daily_bars(conn, now)
         observations = self.scan(conn, now)
         if observations is None:
             return None
@@ -311,7 +312,7 @@ def production_gapfill_inputs(
         ):
             return
         close = dt.datetime.combine(day, dt.time(15), BEIJING)
-        b = daily_bars.c
+        b = effective_daily_bars(conn, now).c
         for owner in _approved_owners(conn):
             grant = fetcher.read_daily_bars_grant(now=now, user_id=owner)
             if (
@@ -323,7 +324,7 @@ def production_gapfill_inputs(
             stored = {
                 row.code: row for row in conn.execute(select(
                     b.code, b.source, b.source_licence_id, b.fetched_at,
-                    replaceable_local_day().label("replaceable"),
+                    replaceable_local_day(b).label("replaceable"),
                 ).where(b.code.in_(codes), b.trade_date == day, b.adj_type == "none"))
             }
             for code in codes:

@@ -1111,7 +1111,7 @@ def _build_ephemeral_tls_contexts(tmp_path):
     return client_ctx, server_ctx
 
 
-def _patch_https_socketpair(monkeypatch, server_factory, *, tls_dir=None):
+def _patch_https_socketpair(monkeypatch, server_factory, *, tls_dir=None, receive_into=None):
     """Route egress._https_get through a real local OS socketpair (plain or real TLS)."""
     import _socket
     import socket
@@ -1129,6 +1129,12 @@ def _patch_https_socketpair(monkeypatch, server_factory, *, tls_dir=None):
     class _PairSocket(orig_socket):
         def connect(self, _addr):
             return None
+
+        def recv_into(self, buffer, nbytes=0, flags=0):
+            recv_into = super().recv_into
+            if receive_into is not None:
+                return receive_into(recv_into, buffer, nbytes, flags)
+            return recv_into(buffer, nbytes, flags)
 
     class _SslCtxStub:
         def wrap_socket(self, raw_sock, server_hostname=None):
@@ -1578,10 +1584,7 @@ def test_benchmark_close_wire_deadline_refuses_and_drops_reservation_in_both_gap
 def test_benchmark_close_slow_drip_past_read_deadline_releases_lease_without_retry(
     close_slot, monkeypatch, gap, stage,
 ):
-    # 会让它失败的错误实现：未传 read_deadline 或 _DeadlineSocket 未在单次高层读内拦截慢滴，
-    # 导致慢滴跨过 17:18:55 / 17:29:55 继续占锁或返回 HTTP 200 / 自动重发。
-    import time
-
+    # 会让它失败的错误实现：未传 read_deadline、只在高层读前检查截止、滞留租约或自动重发。
     w = close_slot
     close_routine(w)
     w.issue_index()
@@ -1606,59 +1609,49 @@ def test_benchmark_close_slow_drip_past_read_deadline_releases_lease_without_ret
     read_dl = dt.datetime.combine(
         w.day, dt.time(17, 18, 55) if gap == "early" else dt.time(17, 29, 55), bench.BEIJING,
     )
-    drip_anchor = []
-    drip_stop = False
+    body = b'[{"t":"' + str(w.day).encode() + b'","o":"10","h":"12","l":"10","c":"12"}]'
+    headers = (
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+        + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+    )
+    header_remaining = len(headers) if stage == "body" else 0
+    deadline_byte = 6
+    dripped = 0
     server_hits = []
 
     def slow_server(server_sock):
-        req = _read_http_request(server_sock)
-        server_hits.append(req)
-        try:
-            if stage == "header":
-                raw = (
-                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-                    b"Content-Length: 2\r\n\r\n[]"
-                )
-                drip_anchor.append(time.monotonic())
-                for i in range(len(raw)):
-                    if drip_stop:
-                        return
-                    server_sock.sendall(raw[i : i + 1])
-                    time.sleep(0.045)
-            else:
-                body_bytes = b'[{"t":"' + str(w.day).encode() + b'","o":"10","h":"12","l":"10","c":"12"}]'
-                headers = (
-                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
-                    + f"Content-Length: {len(body_bytes)}\r\n\r\n".encode("ascii")
-                )
-                server_sock.sendall(headers)
-                drip_anchor.append(time.monotonic())
-                for i in range(len(body_bytes)):
-                    if drip_stop:
-                        return
-                    server_sock.sendall(body_bytes[i : i + 1])
-                    time.sleep(0.045)
-        except OSError:
-            return
+        server_hits.append(_read_http_request(server_sock))
+        server_sock.sendall(headers + body)
+
+    def receive_into(recv_into, buffer, nbytes, flags):
+        nonlocal header_remaining, dripped
+        # Queue the whole response on the peer, then expose it to HTTP one byte
+        # at a time during the selected stage. No thread scheduling sets the clock.
+        limit = min(nbytes or len(buffer), header_remaining or 1)
+        count = recv_into(buffer, limit, flags)
+        if header_remaining:
+            header_remaining -= count
+        else:
+            dripped += count
+        return count
 
     def live_clock():
-        if not drip_anchor:
+        if dripped == 0:
             return send_at
-        return read_dl - dt.timedelta(seconds=0.22) + dt.timedelta(
-            seconds=time.monotonic() - drip_anchor[0]
-        )
+        return read_dl + dt.timedelta(seconds=dripped - deadline_byte)
 
     # Restore real egress.mairui_get (which uses real _https_get + _DeadlineSocket).
     live_get = egress.mairui_get.func
     monkeypatch.setattr(egress, "mairui_get", live_get)
-    socks, threads = _patch_https_socketpair(monkeypatch, lambda: slow_server)
+    socks, threads = _patch_https_socketpair(
+        monkeypatch, lambda: slow_server, receive_into=receive_into,
+    )
 
-    t0 = time.monotonic()
     try:
         bench.tick(w.engine, runtime.get_ingest_core(), clock=live_clock)
-        elapsed = time.monotonic() - t0
-        assert elapsed < 1.0, f"tick hung past read_deadline: {elapsed:.3f}s"
-        assert len(server_hits) == 1
+        # The cutoff must close the socket while the selected header/body is incomplete.
+        assert dripped == deadline_byte
+        assert len(socks) == len(server_hits) == 1
         assert socks[0].fileno() == -1
         assert not w.halt.exists()
 
@@ -1686,11 +1679,12 @@ def test_benchmark_close_slow_drip_past_read_deadline_releases_lease_without_ret
         # Zero automatic retry on subsequent ticks (even after 17:45).
         after_close = dt.datetime.combine(w.day, dt.time(17, 45, 5), bench.BEIJING)
         bench.tick(w.engine, runtime.get_ingest_core(), clock=lambda: after_close)
-        assert len(server_hits) == 1
+        assert len(socks) == len(server_hits) == 1
     finally:
-        drip_stop = True
-        for t in threads:
-            t.join(timeout=2.0)
+        for sock in socks:
+            sock.close()
+        for thread in threads:
+            thread.join(timeout=2.0)
 
 
 def test_index_collector_rejects_naive_deadlines(db, tmp_path):  # noqa: F811

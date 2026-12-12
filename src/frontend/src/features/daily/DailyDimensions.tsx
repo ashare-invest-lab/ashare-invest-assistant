@@ -5,7 +5,7 @@ import type { DailyReportStock, Evidence, Gap, TextWithEvidence } from '../../ap
 import { DataStatusTag } from '../../components/common';
 import { DIMENSION, GAP_REASON } from '../../i18n/labels';
 import { fmtTime } from '../../lib/format';
-import { AMOUNT, dimensionGap, UNIT_PENDING } from './gapFields';
+import { AMOUNT, ANNOUNCEMENT_NOTE, dimensionGap, UNIT_PENDING } from './gapFields';
 
 const STATUS = { declared: '已声明', verified_doc: '文档核实', verified_live: '实测核实', gap: '有缺口', deprecated: '已废弃' };
 const AMOUNT_FACT_PREFIX = AMOUNT + ' = ';
@@ -72,6 +72,7 @@ export function DailyDimensions({ stock, evidence }: { stock: DailyReportStock; 
   };
   return <div onClick={(e) => e.stopPropagation()}>
     <p className="small" data-testid="sw-l1-notice">参数未验证｜仅供展示（申万周快照/PIT，不解除策略门禁）</p>
+    {dimensions?.some((d) => d.dimension === "news") && <p className="muted small">公告风险 · {ANNOUNCEMENT_NOTE}</p>}
     <details className="stc-sec" data-testid={`dimensions-${stock.security_code}`}>
       <summary>六维事实与缺口（不是策略结论）</summary>
       {dimensions == null ? <p className="muted" data-testid="dimensions-legacy">{stock.change_from_previous === 'removed' ? '已移出行没有本期六维分析' : '旧版日报未提供六维分析'}；不补造事实或快照。</p> : <>

@@ -52,7 +52,10 @@ class Scope:
 
 
 def scope() -> Scope:
-    path = AUTHORIZATION
+    return read_scope(AUTHORIZATION, KIND, calls_per_code=1)
+
+
+def read_scope(path: Path, kind: str, *, calls_per_code: int) -> Scope:
     if not daily_bars._receipt_permission_ok(path):
         raise FundFlowError("fund_flow_scope_missing")
     try:
@@ -75,7 +78,7 @@ def scope() -> Scope:
                 "codes",
                 "max_calls",
             }
-            or d["kind"] != KIND
+            or d["kind"] != kind
         ):
             raise ValueError
         s = Scope(
@@ -94,7 +97,7 @@ def scope() -> Scope:
             or not all(CODE.fullmatch(c) for c in s.codes)
             or len(set(s.codes)) != len(s.codes)
             or type(s.max_calls) is not int
-            or not 1 <= s.max_calls <= len(s.codes)
+            or not 1 <= s.max_calls <= len(s.codes) * calls_per_code
             or not 0 <= (s.end - s.start).days < 365
             or s.not_before.tzinfo is None
             or s.expires_at.tzinfo is None
