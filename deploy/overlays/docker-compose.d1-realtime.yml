@@ -1,0 +1,9 @@
+services:
+  api:
+    environment:
+      MAIRUI_MODE: "live"
+      REALTIME_QUOTES_SOURCE: "mairui"
+  ingest:
+    environment:
+      MAIRUI_MODE: "live"
+      REALTIME_QUOTES_SOURCE: "mairui"
