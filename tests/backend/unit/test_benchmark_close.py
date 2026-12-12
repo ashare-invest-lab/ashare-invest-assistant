@@ -2334,3 +2334,35 @@ def test_index_bars_backfill_cli_codes_subset_and_cold_cache_guards(
         assert calls == []
         with engine.connect() as conn:
             assert bench.daily_used_endpoints(conn, bench._grant(receipt, before_mid), start_day) == []
+
+    # 6. Direct branch coverage for _is_closed_day, _has_cached_directory hash conflict,
+    #    _resolve_codes unreadable/missing-endpoint grant, and deferred_reason refusal output.
+    with engine.connect() as conn:
+        assert cli_mod._is_closed_day(conn, dt.datetime.combine(FIRST, dt.time(19, 0), bench.BEIJING)) is False
+    bad_grant = tmp_path / "bad_grant.json"
+    bad_grant.write_text("{not-json", encoding="utf-8")
+    with pytest.raises(cli_mod.IndexBackfillError, match="index_grant_unavailable"):
+        cli_mod._resolve_codes(None, bad_grant)
+    narrow_grant = tmp_path / "narrow_grant.json"
+    narrow_grant.write_text(json.dumps({"endpoint": LIST_PATH}), encoding="utf-8")
+    with pytest.raises(cli_mod.IndexBackfillError, match="index_codes_not_authorised"):
+        cli_mod._resolve_codes(None, narrow_grant)
+    with engine.begin() as conn:
+        conn.execute(update(raw_payloads).where(raw_payloads.c.endpoint == LIST_PATH).values(body_hash="0" * 64))
+    assert cli_mod.main(
+        ["--start", str(FIRST), "--end", str(FIRST), "--apply"],
+        engine=engine, settings=settings, clock=lambda: closed_at,
+    ) == 1
+    assert "refused=index_receipt_hash_conflict" in capsys.readouterr().out
+    # Restore valid directory and trigger deferred_reason via higher-priority P1 pending.
+    put_directory(full_dir, dt.datetime.combine(FIRST, dt.time(17, 18), bench.BEIJING))
+    real_core = IngestCore(cfg=settings.business.ingest.licences, engine=engine)
+    with monkeypatch.context() as mp:
+        mp.setattr(runtime, "get_ingest_core", lambda: real_core)
+        mp.setattr(real_core.scheduler, "has_pending_before", lambda *_: True)
+        assert cli_mod.main(
+            ["--start", str(FIRST), "--end", str(FIRST), "--apply"],
+            engine=engine, settings=settings, clock=lambda: closed_at,
+        ) == 1
+    assert "refused=index_reservation_denied" in capsys.readouterr().out
+    assert calls == []
