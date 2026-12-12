@@ -12,6 +12,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from sqlalchemy import Connection, Engine, select, update
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.engine import RowMapping
 
 from app.config import Settings
 from app.db.tables.daily_bars import outbox
@@ -22,10 +23,11 @@ from app.features.horizon_adjust_identity import SH_SZ_CODE
 from app.features.horizon_adjust_publication import BEIJING, decision_cutoff
 from app.ingest import adjustment_sources, egress
 from app.ingest.adjusted_jnfh_package import JNFH
-from app.ingest.benchmark_close import _personal_close_settled
 from app.ingest.core import IngestCore
+from app.ingest.daily_bars import KIND as DAILY_BARS_KIND
 from app.ingest.daily_bars_consumer import _halted
-from app.ingest.daily_bars_routine import ITEMS, is_b1_1719, routine_close_pending
+from app.ingest.daily_bars_routine import ITEMS, is_b1_1719, routine, routine_close_pending
+from app.ingest.daily_bars_schedule import benchmark_before_report
 from app.ingest.horizon_vendor_batch import (
     BatchResult,
     Phase,
@@ -76,20 +78,48 @@ def _references(
     require_unadjusted(conn, grant.licence, code, days, now)
 
 
-def _settled(conn: Connection, grant: Grant, day: date, at: datetime) -> bool:
-    if not _personal_close_settled(conn, grant, day, at):
+def _closed(row: RowMapping, grant: Grant, day: date, at: datetime) -> bool:
+    stats = row["stats"]
+    finished, run_finished = row["finished_at"], row["run_finished"]
+    reserved, settled = stats.get("reserved"), stats.get("settled")
+    if (
+        row["kind"] != DAILY_BARS_KIND or row["source_licence_id"] != grant.licence
+        or row["run_kind"] != "daily_batch" or row["step"] != "daily_bars.fetch"
+        or row["run_date"] != day or stats.get("user_id") != str(grant.owner)
+        or stats.get("recovery") is not None or stats.get("approval") is not None
+        or row["status"] != "done" or row["run_status"] not in {"ok", "partial"}
+        or finished is None or run_finished is None or max(finished, run_finished) > at
+        or type(reserved) is not int or type(settled) is not int or reserved != settled
+    ):
         return False
-    rows = conn.execute(ITEMS.add_columns(runs.status.label("run_status")).where(
+    attempted = row["attempted_at"]
+    if attempted is None:
+        return reserved == 0 and not stats.get("response") and not stats.get("prior_stops")
+    return bool(reserved > 0 and attempted <= min(finished, run_finished))
+
+
+def _settled(conn: Connection, grant: Grant, day: date, at: datetime) -> bool:
+    if routine_close_pending(conn, at):
+        return False
+    rows = conn.execute(ITEMS.add_columns(
+        runs.status.label("run_status"), runs.finished_at.label("run_finished"),
+    ).where(
         outbox.c.user_id == grant.owner, outbox.c.trade_date == day,
-        outbox.c.batch_kind == "daily", runs.stats["b1_retry"].is_not(None),
+        outbox.c.batch_kind == "daily",
     )).mappings()
-    return all(
-        is_b1_1719(row) and row["source_licence_id"] == grant.licence
-        and row["status"] == "done" and row["run_status"] in {"ok", "partial"}
-        and row["finished_at"] is not None and row["finished_at"] <= at
-        and row["stats"].get("reserved") == row["stats"].get("settled")
-        for row in rows
-    )
+    primary = False
+    for row in rows:
+        if "b1_retry" in row["stats"] or ":b1_slot=1719:" in row["idempotency_key"]:
+            if not is_b1_1719(row):
+                return False
+        elif routine(conn, row):
+            if row["batch_seq"] == 0:
+                primary = benchmark_before_report(row["created_at"])
+        else:
+            continue
+        if not _closed(row, grant, day, at):
+            return False
+    return primary
 
 
 def _window(

@@ -582,7 +582,9 @@ def test_slow_success_crossing_settlement_cutoff_cannot_write(world: Engine, wir
 def scheduled(wire: Wire, monkeypatch: pytest.MonkeyPatch, tmp_path: Any) -> Settings:
     import json
 
-    from tests.backend.unit.test_daily_bars_grant_and_trade_date_t_t73b import _forge_root_readonly
+    from tests.backend.unit.test_daily_bars_grant_and_trade_date_t_t73b import (
+        _forge_root_readonly,
+    )
 
     monkeypatch.delenv("MAIRUI_MODE", raising=False)
     monkeypatch.setattr(schedule, "ROOT", tmp_path)
@@ -616,11 +618,72 @@ def _r1_done(conn: Connection) -> None:
     ident = _enqueue(conn, "done")
     run = conn.scalar(select(outbox.c.pipeline_run_id).where(outbox.c.id == ident))
     conn.execute(update(outbox).where(outbox.c.id == ident).values(
-        batch_seq=0, idempotency_key=f"{OWNER}:{D2}:None:daily:0", finished_at=stamp(D2, 16),
+        attempted_at=stamp(D2, 15), batch_seq=0,
+        idempotency_key=f"{OWNER}:{D2}:None:daily:0", finished_at=stamp(D2, 16),
     ))
     conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == run).values(
         status="partial", started_at=stamp(D2, 15), finished_at=stamp(D2, 16),
+        stats=pipeline_runs.c.stats.concat({"reserved": 1, "settled": 1}),
     ))
+
+
+@pytest.mark.parametrize("case", [
+    "b1_missing", "b1_future", "r1_unsettled", "r1_null", "r1_bool", "r1_zero",
+    "r1_future", "r1_running", "unsent_response", "unsent_missing", "unsent_positive",
+])
+def test_s2_schedule_requires_both_settlements(
+    world: Engine, wire: Wire, scheduled: Settings, case: str,
+) -> None:
+    # 会让它失败的错误实现：把双缺失、布尔计数或尚未可见的完成记录当成已结算。
+    _persist_zero(world, ())
+    with world.begin() as conn:
+        _r1_done(conn)
+        if case.startswith("b1"):
+            item = _inflight_b1(conn)
+            conn.execute(update(outbox).where(outbox.c.id == item).values(
+                status="done", finished_at=batch._at(D2, 17, 20, 30),
+            ))
+        else:
+            item = conn.execute(select(outbox.c.id)).scalar_one()
+        run = conn.execute(select(outbox.c.pipeline_run_id).where(outbox.c.id == item)).scalar_one()
+        target = update(pipeline_runs).where(pipeline_runs.c.id == run)
+        stats = dict(conn.execute(select(pipeline_runs.c.stats).where(
+            pipeline_runs.c.id == run,
+        )).scalar_one())
+        stats.update(reserved=1, settled=1)
+        if case.startswith("unsent"):
+            conn.execute(update(outbox).where(outbox.c.id == item).values(attempted_at=None))
+        if case.endswith("missing"):
+            del stats["reserved"], stats["settled"]
+        elif case == "r1_unsettled":
+            stats["settled"] = 0
+        elif case == "r1_null":
+            stats.update(reserved=None, settled=None)
+        elif case == "r1_bool":
+            stats.update(reserved=True, settled=True)
+        elif case in {"r1_zero", "unsent_response"}:
+            stats.update(reserved=0, settled=0)
+            if case == "unsent_response":
+                stats["response"] = {"status": 200}
+        conn.execute(target.values(
+            stats=stats, status="running" if case == "r1_running" else "partial",
+            finished_at=stamp(D2, 23 if case.endswith("future") else 21),
+        ))
+    assert _tick(world, wire, scheduled) is None
+    wire.send.assert_not_called()
+    assert not _claims(world) and not wire.refunds
+    wire.now = stamp(D2, 23)
+    if not case.endswith("future"):
+        count = int(not case.startswith("unsent"))
+        stats.update(reserved=count, settled=count)
+        stats.pop("response", None)
+        with world.begin() as conn:
+            conn.execute(target.values(stats=stats, status="partial", finished_at=wire.now))
+    wire.response.return_value.read.return_value = _json([_bar(day) for day in DAYS])
+    result = _tick(world, wire, scheduled)
+    assert result and result.passed == result.requests == 1
+    assert _tick(world, wire, scheduled) is None
+    wire.send.assert_called_once()
 
 
 def test_s2_schedule_b1_handoff_race_and_restart(
@@ -633,7 +696,7 @@ def test_s2_schedule_b1_handoff_race_and_restart(
     with world.begin() as conn:
         _r1_done(conn)
         conn.execute(update(pipeline_runs).where(pipeline_runs.c.step == "daily_bars.fetch").values(
-            stats={"user_id": str(OWNER), "issues": [f"daily_bars_missing:{CODE}"]},
+            stats=pipeline_runs.c.stats.concat({"issues": [f"daily_bars_missing:{CODE}"]}),
         ))
         conn.execute(delete(daily_bars).where(bars.trade_date == D2))
         ident = _inflight_b1(conn)
@@ -648,10 +711,11 @@ def test_s2_schedule_b1_handoff_race_and_restart(
         ))
         run = conn.scalar(select(outbox.c.pipeline_run_id).where(outbox.c.id == ident))
         conn.execute(update(outbox).where(outbox.c.id == ident).values(
-            status="done", finished_at=stamp(D2, 20),
+            status="done", finished_at=batch._at(D2, 17, 20, 30),
         ))
         conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == run).values(
-            status="ok", finished_at=stamp(D2, 20), stats=pipeline_runs.c.stats.concat({"settled": 1}),
+            status="ok", finished_at=batch._at(D2, 17, 20, 30),
+            stats=pipeline_runs.c.stats.concat({"settled": 1}),
         ))
     wire.now -= timedelta(microseconds=1)
     assert _tick(world, wire, scheduled) is None
@@ -691,7 +755,7 @@ def test_s2_schedule_waits_without_claim(
             item = _inflight_b1(conn)
             run = conn.scalar(select(outbox.c.pipeline_run_id).where(outbox.c.id == item))
             conn.execute(update(outbox).where(outbox.c.id == item).values(
-                status="done", finished_at=stamp(D2, 20),
+                status="done", finished_at=batch._at(D2, 17, 20, 30),
             ))
             conn.execute(update(pipeline_runs).where(pipeline_runs.c.id == run).values(
                 status="partial", finished_at=stamp(D2, 20),
@@ -738,7 +802,7 @@ def test_s2_schedule_waits_without_claim(
 
 
 @pytest.mark.parametrize(
-    "intervene", ["pause", "deadline", "slow_read", "settlement", "b1", "withdraw"],
+    "intervene", ["pause", "deadline", "slow_read", "settlement", "b1", "withdraw", "r1_changed"],
 )
 def test_s2_schedule_last_gate_and_settlement(
     world: Engine, wire: Wire, scheduled: Settings, intervene: str,
@@ -759,6 +823,11 @@ def test_s2_schedule_last_gate_and_settlement(
         if intervene == "b1":
             with world.begin() as conn:
                 _inflight_b1(conn)
+        if intervene == "r1_changed":
+            with world.begin() as conn:
+                conn.execute(update(pipeline_runs).where(
+                    pipeline_runs.c.step == "daily_bars.fetch",
+                ).values(stats=pipeline_runs.c.stats.concat({"settled": 0})))
         if intervene == "withdraw":
             (schedule.ROOT / f"s2-adjustment-{D2}.json").write_text("{}")
         if intervene == "deadline":
