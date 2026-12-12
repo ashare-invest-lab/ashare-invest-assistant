@@ -6,14 +6,27 @@
 # ruff: noqa: F811 -- pytest fixtures intentionally share their imported names.
 from __future__ import annotations
 
+import datetime as dt
+
+import pytest
+from app.auth.deps import get_engine
 from selfchecks import test_ta16_policy_confidence as _policy
 from selfchecks import test_tb76_assembly as _assembly
 from selfchecks import test_tb76_daily as _daily
 from selfchecks import test_tb77_aggregates as _aggregates
 from selfchecks.test_tb70_replay import no_network  # noqa: F401
-from selfchecks.test_tb74_candidates import setup  # noqa: F401
+from selfchecks.test_tb74_candidates import setup as candidate_setup
+from tests.backend.replay_account_clock import account_clock
 
 from .enqueue_diagnostics import enqueue_observer as enqueue_observer  # noqa: PLC0414
+
+
+@pytest.fixture
+def setup(integration, no_network):
+    # This replay predates the generic candidate fixture's November snapshot.
+    at = dt.datetime.combine(_daily.DATE, dt.time(7), dt.UTC)
+    with account_clock(integration[0], at, direct_snapshot=True):
+        return candidate_setup.__wrapped__(integration, no_network)
 
 
 def test_actual_isolated_seed_idempotence_and_same_version_conflict(integration: _policy.Any) -> None:
@@ -88,9 +101,15 @@ def test_real_worker_policy_bound_candidate_suggestion_and_idempotence(setup: _a
             archive(conn, user_id=owner, content=content)
         transaction.rollback()
 
+@pytest.fixture
+def import_clock(integration, fixed_aggregate_clock):
+    with account_clock(get_engine(integration[1].app.state.settings), fixed_aggregate_clock):
+        yield fixed_aggregate_clock
+
+
 def test_routes_real_ownership_unread_and_imported_holdings(
     integration: _aggregates.Any, no_network: _aggregates.Any,
-    fixed_aggregate_clock: _aggregates.dt.datetime,
+    import_clock: _aggregates.dt.datetime,
 ) -> None:
     engine, client, stranger, user_id, other_id = integration
     account = client.post('/api/v1/accounts', json={'broker_name': '合成券商', 'alias': '合成'})
@@ -108,7 +127,7 @@ def test_routes_real_ownership_unread_and_imported_holdings(
         response = client.get('/api/v1' + path)
         assert response.status_code == 200, response.status_code
         value = response.json()
-        assert value['trade_date'] == fixed_aggregate_clock.date().isoformat()
+        assert value['trade_date'] == import_clock.date().isoformat()
         assert value['session'] == 'morning'
         assert value['data_status'] in {'partial', 'unavailable'}
         assert value['gaps']

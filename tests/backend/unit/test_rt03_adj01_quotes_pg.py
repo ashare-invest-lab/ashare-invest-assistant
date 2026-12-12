@@ -54,7 +54,7 @@ QUOTE_FIELDS = {
     "data_status", "data_as_of", "gaps",
 }
 TERMINAL_FIELDS = {
-    "account_id", "server_time", "trade_date", "session", "account", "stale_threshold_s",
+    "account_id", "server_time", "trade_date", "session", "account", "combined_account", "stale_threshold_s",
     "rows", "truncated", "unread_notifications", "data_status", "data_as_of", "gaps",
 }
 TERMINAL_ROW_FIELDS = {

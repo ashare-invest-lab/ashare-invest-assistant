@@ -228,7 +228,8 @@ def _snapshot_account(call: Rec, sql: Callable[..., Any], user_id: str, items: l
     acc = _account(call)
     batch = str(uuid.uuid4())
     snap = str(uuid.uuid4())
-    as_of = "now()" if current else "now() - interval '1 day'"
+    # The broker statement precedes its import, even in the current-price case.
+    as_of = "now() - interval '1 minute'" if current else "now() - interval '1 day'"
     sql("INSERT INTO app.import_batches (id, user_id, account_id, kind, status, committed_at) "
         "VALUES (:i, :u, :a, 'positions', 'committed', now())", i=batch, u=user_id, a=acc)
     sql("INSERT INTO app.broker_position_snapshots (id, account_id, import_batch_id, as_of, cash_balance, version_no) "
@@ -313,7 +314,10 @@ def test_r6_sector_gap_alone_is_not_partial(session: Callable[..., SimpleNamespa
     _seed_security(sql, code)
     acc = _snapshot_account(c.call, sql, str(c.s.user.id), [(code, 100, "10.00", "11.00")])
     p = _portfolio(c.call, acc)
-    assert {f for f, _ in _gaps(p)} == {"exposure.sector"}, sorted(_gaps(p))
+    assert {f for f, _ in _gaps(p)} == {
+        "exposure.sector", "account.cash_available", "account.pnl_day",
+    }, sorted(_gaps(p))
+    assert p["cash_available"] is p["pnl_day"] is None
     assert p["data_status"] != "partial"
 
 

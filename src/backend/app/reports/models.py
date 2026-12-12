@@ -174,8 +174,17 @@ class _Report[T](Model):
         return self
 
 
-class DailyReport(_Report[Account]):
-    pass
+class AccountView(Account):
+    cash_as_of: dt.datetime | None = Field(default=None, exclude_if=lambda v: v is None)
+    cash_verified_through: dt.datetime | None = Field(default=None, exclude_if=lambda v: v is None)
+    cash_available: Money | None = Field(default=None, exclude_if=lambda v: v is None)
+    marks: list[dict[str, str | None]] | None = Field(default=None, exclude_if=lambda v: v is None)
+
+
+class DailyReport(_Report[AccountView]):
+    combined_account: dict[str, JsonValue] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
 
 
 class LateClose(Model):

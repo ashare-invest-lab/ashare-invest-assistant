@@ -1803,8 +1803,44 @@ def test_index_bars_backfill_cli_protection_window_and_budget_guards(
     assert rc == 1 and "refused=index_grant_unavailable" in out
     bad_p.unlink()
 
+    def seed_cached_directory(at: dt.datetime) -> None:
+        import uuid as _uuid
+
+        body = [{"dm": c, "mc": _SIX_NAMES[c], "jys": c[-2:]} for c in bench.CODES]
+        key = index_bars.request_key(licence, "initial", LIST_PATH, "")
+        req_id = _uuid.uuid4()
+        with engine.begin() as conn:
+            conn.execute(
+                insert(ingest_request_log).values(
+                    id=req_id,
+                    requester=bench.KIND,
+                    priority="P2",
+                    dataset="index_directory",
+                    endpoint_key="index_bars.list",
+                    symbols_count=1,
+                    dedup_key=key,
+                    status="done",
+                    http_status=200,
+                    licence_id=licence,
+                    requested_at=at,
+                    finished_at=at,
+                )
+            )
+            conn.execute(
+                insert(raw_payloads).values(
+                    endpoint=LIST_PATH,
+                    params_hash=key,
+                    fetched_at=at,
+                    body=body,
+                    body_hash=index_bars._body_hash(body),
+                    status="ok",
+                    request_id=req_id,
+                )
+            )
+
     # 2. Valid grant installed; open-day 17:10-17:45 protection window hard-refused (both +08:00 & UTC Z).
     write_receipt(owner, licence, cap=7)
+    seed_cached_directory(dt.datetime.combine(FIRST, dt.time(17, 16), bench.BEIJING))
     for hhmmss in ((17, 10, 0), (17, 15, 0), (17, 25, 0), (17, 44, 59)):
         protected_at = dt.datetime.combine(FIRST, dt.time(*hhmmss), bench.BEIJING)
         rc, out = run_cli(
@@ -1820,16 +1856,18 @@ def test_index_bars_backfill_cli_protection_window_and_budget_guards(
     assert rc == 1 and "refused=calendar_uncovered_for_protected_window" in out
     assert calls == [] and opened_credentials == []
 
-    # 3. Closed day (weekend) at 17:20 and open day at 17:45:00 (+08:00 & UTC Z) pass dry-run with 0 calls.
+    # 3. Closed day (weekend) at 17:20 passes dry-run with default single benchmark code;
+    #    open day after 17:45 is hard-refused with index_backfill_requires_closed_day (0 calls).
     weekend_1720 = dt.datetime.combine(closed_day, dt.time(17, 20), bench.BEIJING)
+    evening = dt.datetime.combine(closed_day, dt.time(19, 0), bench.BEIJING)
     rc, out = run_cli(["--start", str(FIRST), "--end", str(FIRST)], weekend_1720)
-    assert rc == 0 and "mode=dry-run" in out and "remaining=7" in out
+    assert rc == 0 and "mode=dry-run" in out and "codes=1" in out and "remaining=7" in out
     for open_after in (
         dt.datetime.combine(FIRST, dt.time(17, 45), bench.BEIJING),
         dt.datetime.combine(FIRST, dt.time(9, 45), dt.UTC),
     ):
         rc, out = run_cli(["--start", str(FIRST), "--end", str(FIRST)], open_after)
-        assert rc == 0 and "mode=dry-run" in out
+        assert rc == 1 and "refused=index_backfill_requires_closed_day" in out
     assert calls == [] and opened_credentials == []
 
     # 4. Invalid args/state guards all refuse with 0 calls.
@@ -1881,15 +1919,28 @@ def test_index_bars_backfill_cli_protection_window_and_budget_guards(
     assert calls == []
 
     rc, out = run_cli(
-        ["--start", str(FIRST), "--end", str(FIRST), "--max-calls", "2", "--apply"], evening
+        [
+            "--start", str(FIRST), "--end", str(FIRST),
+            "--codes", ",".join(bench.CODES[:3]),
+            "--max-calls", "2", "--apply",
+        ],
+        evening,
     )
     assert rc == 0 and "mode=apply" in out and "wire_calls=2" in out and "capped=true" in out
     assert len(calls) == 2
-    assert _log_count(engine) == 7
+    assert _log_count(engine) == 8
 
-    # Remaining is now 0 -> apply refused with 0 additional calls.
-    rc, out = run_cli(["--start", str(FIRST), "--end", str(FIRST), "--apply"], evening)
+    # Remaining is now 0 -> apply refused for unprojected subset with 0 additional calls.
+    rc, out = run_cli(
+        ["--start", str(FIRST), "--end", str(FIRST), "--codes", ",".join(bench.CODES[:3]), "--apply"],
+        evening,
+    )
     assert rc == 1 and "refused=index_daily_quota_exhausted" in out
+    assert len(calls) == 2
+
+    # Already-projected single code from the previous batch is idempotent even when remaining == 0.
+    rc, out = run_cli(["--start", str(FIRST), "--end", str(FIRST), "--codes", bench.CODES[0], "--apply"], evening)
+    assert rc == 0 and "wire_calls=0" in out
     assert len(calls) == 2
 
     # Non-diamond licence is refused with 0 additional calls.
@@ -1906,13 +1957,13 @@ def test_index_bars_backfill_cli_protection_window_and_budget_guards(
             .values(tier="diamond")
         )
 
-    # Trading-hours P2 yield surfaces deferred_reason with 0 calls.
+    # Open day mid-session is refused by closed-day gate with 0 calls.
     next_open = FIRST + dt.timedelta(days=3)
     with engine.begin() as conn:
         conn.execute(insert(trading_calendar).values(date=next_open, is_open=True))
     mid_session = dt.datetime.combine(next_open, dt.time(10, 0), bench.BEIJING)
     rc, out = run_cli(["--start", str(FIRST), "--end", str(FIRST), "--apply"], mid_session)
-    assert rc == 1 and "refused=higher_priority_pending" in out
+    assert rc == 1 and "refused=index_backfill_requires_closed_day" in out
     assert len(calls) == 2
 
     # Default UTC clock fallback and engine_for/install_guard wiring on engine=None.
@@ -1934,7 +1985,7 @@ def test_index_bars_backfill_cli_protection_window_and_budget_guards(
         )
         rc, out = (
             cli_mod.main(
-                ["--start", str(FIRST), "--end", str(FIRST), "--apply"],
+                ["--start", str(FIRST), "--end", str(FIRST), "--codes", ",".join(bench.CODES[:3]), "--apply"],
                 engine=None, settings=wired_cfg, clock=lambda: evening,
             ),
             capsys.readouterr().out.strip(),
@@ -1942,29 +1993,19 @@ def test_index_bars_backfill_cli_protection_window_and_budget_guards(
     assert guard_hits == ["guard", "halt"]
     assert rc == 1 and "refused=index_daily_quota_exhausted" in out
 
-    # Clock entering the 17:10-17:45 protection window mid-run stops reservation with 0 calls.
-    step_times = iter([
-        dt.datetime.combine(next_open, dt.time(17, 9, 59), bench.BEIJING),
-        dt.datetime.combine(next_open, dt.time(17, 10, 1), bench.BEIJING),
-        dt.datetime.combine(next_open, dt.time(17, 10, 1), bench.BEIJING),
-        dt.datetime.combine(next_open, dt.time(17, 10, 1), bench.BEIJING),
-    ])
-    last_step = dt.datetime.combine(next_open, dt.time(17, 10, 1), bench.BEIJING)
-    rc = cli_mod.main(
-        ["--start", str(FIRST), "--end", str(FIRST), "--apply"],
-        engine=engine, settings=settings, clock=lambda: next(step_times, last_step),
-    )
-    out = capsys.readouterr().out.strip()
-    assert rc == 1 and "refused=" in out
-    assert len(calls) == 2
-
     # Unexpected runtime failure is sanitized without leaking credential/DB details.
+    sunday = closed_day + dt.timedelta(days=1)
+    with engine.begin() as conn:
+        conn.execute(insert(trading_calendar).values(date=sunday, is_open=False))
     with monkeypatch.context() as mp:
         mp.setattr(
             daily_lists, "credential",
             lambda *_a, **_k: (_ for _ in ()).throw(VaultError("secret-detail")),
         )
-        rc, out = run_cli(["--start", str(FIRST), "--end", str(FIRST), "--apply"], evening + dt.timedelta(days=3))
+        rc, out = run_cli(
+            ["--start", str(FIRST), "--end", str(FIRST), "--apply"],
+            dt.datetime.combine(sunday, dt.time(19, 0), bench.BEIJING),
+        )
     assert rc == 1 and out == "refused=index_bars_backfill_failed"
     assert "secret-detail" not in out
     assert len(calls) == 2
@@ -1986,7 +2027,8 @@ def test_index_bars_backfill_cli_60d_warmup_feeds_index_regime_read(
     ][-61:]
     assert len(open_days) == 61
     start_day, end_day = open_days[0], open_days[-1]
-    now = dt.datetime.combine(end_day, dt.time(19), bench.BEIJING)
+    closed_run_day = end_day + dt.timedelta(days=1)
+    now = dt.datetime.combine(closed_run_day, dt.time(19), bench.BEIJING)
     cal_seen = dt.datetime.combine(start_day, dt.time(8), bench.BEIJING)
 
     with engine.begin() as conn:
@@ -1994,7 +2036,7 @@ def test_index_bars_backfill_cli_60d_warmup_feeds_index_regime_read(
         conn.execute(update(user_data_licences).values(tier="diamond"))
         all_days = [
             start_day + dt.timedelta(days=n)
-            for n in range((end_day - start_day).days + 1)
+            for n in range((closed_run_day - start_day).days + 1)
         ]
         open_set = set(open_days)
         conn.execute(
@@ -2006,6 +2048,39 @@ def test_index_bars_backfill_cli_60d_warmup_feeds_index_regime_read(
                 }
                 for d in all_days
             ],
+        )
+        import uuid as _uuid
+
+        dir_body = [{"dm": c, "mc": _SIX_NAMES[c], "jys": c[-2:]} for c in bench.CODES]
+        dir_key = index_bars.request_key(licence, "initial", LIST_PATH, "")
+        dir_at = dt.datetime.combine(end_day, dt.time(17, 16), bench.BEIJING)
+        dir_req_id = _uuid.uuid4()
+        conn.execute(
+            insert(ingest_request_log).values(
+                id=dir_req_id,
+                requester=bench.KIND,
+                priority="P2",
+                dataset="index_directory",
+                endpoint_key="index_bars.list",
+                symbols_count=1,
+                dedup_key=dir_key,
+                status="done",
+                http_status=200,
+                licence_id=licence,
+                requested_at=dir_at,
+                finished_at=dir_at,
+            )
+        )
+        conn.execute(
+            insert(raw_payloads).values(
+                endpoint=LIST_PATH,
+                params_hash=dir_key,
+                fetched_at=dir_at,
+                body=dir_body,
+                body_hash=index_bars._body_hash(dir_body),
+                status="ok",
+                request_id=dir_req_id,
+            )
         )
 
     root = tmp_path / "receipts"
@@ -2066,8 +2141,8 @@ def test_index_bars_backfill_cli_60d_warmup_feeds_index_regime_read(
     )
     out = capsys.readouterr().out.strip()
     assert rc == 0, out
-    assert "mode=apply" in out and "wire_calls=7" in out and "capped=false" in out
-    assert len(calls) == 7
+    assert "mode=apply" in out and "wire_calls=1" in out and "capped=false" in out
+    assert calls == [(index_bars.HISTORY_PATH.format(code=index_bars.BENCHMARK), history_query(start_day, end_day))]
 
     # Idempotent replay on the same window sends 0 additional calls.
     rc_replay = cli_main.COMMANDS["index-bars-backfill"](
@@ -2077,14 +2152,14 @@ def test_index_bars_backfill_cli_60d_warmup_feeds_index_regime_read(
     out_replay = capsys.readouterr().out.strip()
     assert rc_replay == 0, out_replay
     assert "wire_calls=0" in out_replay
-    assert len(calls) == 7
+    assert len(calls) == 1
 
     with engine.connect() as conn:
         log = ingest_request_log.c
         req_rows = conn.execute(
             select(log.requester, log.status, log.endpoint_key).where(log.licence_id == licence)
         ).all()
-        assert len(req_rows) == 7
+        assert len(req_rows) == 2
         assert all(r.requester == bench.KIND and r.status == "done" for r in req_rows)
         projected_at = conn.scalar(
             select(func.max(raw_payloads.c.index_projected_at)).where(
@@ -2101,3 +2176,193 @@ def test_index_bars_backfill_cli_60d_warmup_feeds_index_regime_read(
     assert regime.available_at is not None
     assert regime.received_at is not None
     assert regime.input_hash is not None
+
+
+def test_index_bars_backfill_cli_codes_subset_and_cold_cache_guards(
+    db, tmp_path, monkeypatch, capsys,  # noqa: F811
+):
+    # 会让它失败的错误实现：放行越界 --codes、放行冷目录或盘历不明日期的发包。
+    from app.cli import index_bars_backfill as cli_mod
+
+    engine, _ = db
+    closed_day = FIRST + dt.timedelta(days=1)
+    uncovered_day = FIRST + dt.timedelta(days=2)
+    with engine.begin() as conn:
+        owner, licence = seed_owner(conn)
+        conn.execute(update(user_data_licences).values(tier="diamond"))
+        conn.execute(insert(trading_calendar), [
+            {"date": FIRST, "is_open": True},
+            {"date": closed_day, "is_open": False},
+        ])
+
+    root = tmp_path / "receipts"
+    root.mkdir()
+    monkeypatch.setattr(bench, "ROOT", root)
+    monkeypatch.setattr(daily_lists, "STOP", tmp_path / "STOP")
+    monkeypatch.setattr(daily_lists, "HALT", tmp_path / "HALT")
+    monkeypatch.delenv("MAIRUI_MODE", raising=False)
+    settings = Settings(_env_file=None, app_env="test")
+    monkeypatch.setattr(egress, "get_settings", lambda: settings)
+    cache = Mock()
+    cache.exists.return_value = False
+    monkeypatch.setattr(egress, "_operator_redis", lambda *_: cache)
+    monkeypatch.setattr(runtime, "get_ingest_core", lambda: None)
+    monkeypatch.setattr(daily_lists, "credential", lambda *_: "fictional")
+
+    calls = []
+    send = egress.mairui_get
+    monkeypatch.setattr(
+        egress, "mairui_get",
+        lambda **kw: daily_lists.daily_bars_seam(send, sender=lambda *a, **k: calls.append(a), **kw),
+    )
+
+    receipt = root / f"{bench.PREFIX}{licence}.json"
+    receipt.write_text(json.dumps({
+        "kind": bench.KIND, "endpoint": bench.SCOPE,
+        "user_id": str(owner), "licence_id": str(licence),
+        "not_before": dt.datetime.combine(FIRST, dt.time(), bench.BEIJING).isoformat(),
+        "expires_at": dt.datetime.combine(FIRST + dt.timedelta(days=5), dt.time(), bench.BEIJING).isoformat(),
+        "quota_basis": "rate_only", "quota_reference": "fixture",
+        "max_calls_per_licence_day": bench.DAILY_CAP,
+    }))
+    _forge_root_readonly(monkeypatch, receipt)
+    closed_at = dt.datetime.combine(closed_day, dt.time(19, 0), bench.BEIJING)
+
+    # 1. Cold directory cache is refused with 0 calls.
+    assert cli_mod.main(
+        ["--start", str(FIRST), "--end", str(FIRST), "--apply"],
+        engine=engine, settings=settings, clock=lambda: closed_at,
+    ) == 1
+    assert "refused=index_directory_cache_cold" in capsys.readouterr().out
+    assert calls == []
+
+    # 2. Uncovered calendar date outside protected window is refused with 0 calls.
+    uncovered_at = dt.datetime.combine(uncovered_day, dt.time(19, 0), bench.BEIJING)
+    assert cli_mod.main(
+        ["--start", str(FIRST), "--end", str(FIRST), "--apply"],
+        engine=engine, settings=settings, clock=lambda: uncovered_at,
+    ) == 1
+    assert "refused=index_backfill_calendar_uncovered" in capsys.readouterr().out
+    assert calls == []
+
+    # 3. Invalid/unauthorised --codes (empty or outside approved CODES) refused with 0 calls.
+    for bad_codes, expected in [(",", "index_codes_invalid"), ("999991.SH", "index_codes_not_authorised")]:
+        assert cli_mod.main(
+            ["--start", str(FIRST), "--end", str(FIRST), "--codes", bad_codes, "--apply"],
+            engine=engine, settings=settings, clock=lambda: closed_at,
+        ) == 1
+        assert f"refused={expected}" in capsys.readouterr().out
+    assert calls == []
+
+    # 4. Cached directory missing requested benchmark code -> both dry-run and apply refuse with 0 calls.
+    import uuid as _uuid
+
+    def put_directory(items: list[dict[str, str]], at: dt.datetime) -> None:
+        key = index_bars.request_key(licence, "initial", LIST_PATH, "")
+        req_id = _uuid.uuid4()
+        with engine.begin() as conn:
+            conn.execute(
+                insert(ingest_request_log).values(
+                    id=req_id, requester=bench.KIND, priority="P2", dataset="index_directory",
+                    endpoint_key="index_bars.list", symbols_count=1, dedup_key=key,
+                    status="done", http_status=200, licence_id=licence,
+                    requested_at=at, finished_at=at,
+                )
+            )
+            conn.execute(
+                insert(raw_payloads).values(
+                    endpoint=LIST_PATH, params_hash=key, fetched_at=at,
+                    body=items, body_hash=index_bars._body_hash(items),
+                    status="ok", request_id=req_id,
+                )
+            )
+
+    partial_dir = [
+        {"dm": c, "mc": _SIX_NAMES[c], "jys": c[-2:]}
+        for c in bench.CODES if c != index_bars.BENCHMARK
+    ]
+    put_directory(partial_dir, dt.datetime.combine(FIRST, dt.time(17, 16), bench.BEIJING))
+    for extra_args in ([], ["--apply"]):
+        assert cli_mod.main(
+            ["--start", str(FIRST), "--end", str(FIRST), *extra_args],
+            engine=engine, settings=settings, clock=lambda: closed_at,
+        ) == 1
+        assert "refused=index_directory_cache_cold" in capsys.readouterr().out
+    assert calls == []
+
+    # 5. Midnight rollover before wire send (closed->closed, closed->open, closed->uncovered):
+    #    wire_allowed() must reject (wire==0) and drop reservation without charging daily quota.
+    full_dir = [{"dm": c, "mc": _SIX_NAMES[c], "jys": c[-2:]} for c in bench.CODES]
+    put_directory(full_dir, dt.datetime.combine(FIRST, dt.time(17, 17), bench.BEIJING))
+    sunday = closed_day + dt.timedelta(days=1)
+    monday = closed_day + dt.timedelta(days=2)
+    tuesday = closed_day + dt.timedelta(days=3)
+    with engine.begin() as conn:
+        conn.execute(insert(trading_calendar), [
+            {"date": sunday, "is_open": False},
+            {"date": monday, "is_open": True},
+        ])
+    for start_day, next_day in (
+        (closed_day, sunday),    # closed -> closed
+        (sunday, monday),        # closed -> open
+        (tuesday - dt.timedelta(days=1), tuesday),  # open/uncovered boundary check via closed_day
+    ):
+        if start_day == monday:
+            # Test closed -> uncovered using a fresh closed day whose next day is uncovered.
+            start_day = closed_day + dt.timedelta(days=4)
+            next_day = start_day + dt.timedelta(days=1)
+            with engine.begin() as conn:
+                conn.execute(insert(trading_calendar).values(date=start_day, is_open=False))
+            receipt.write_text(json.dumps({
+                "kind": bench.KIND, "endpoint": bench.SCOPE,
+                "user_id": str(owner), "licence_id": str(licence),
+                "not_before": dt.datetime.combine(FIRST, dt.time(), bench.BEIJING).isoformat(),
+                "expires_at": dt.datetime.combine(next_day + dt.timedelta(days=2), dt.time(), bench.BEIJING).isoformat(),
+                "quota_basis": "rate_only", "quota_reference": "fixture",
+                "max_calls_per_licence_day": bench.DAILY_CAP,
+            }))
+            _forge_root_readonly(monkeypatch, receipt)
+        before_mid = dt.datetime.combine(start_day, dt.time(23, 59, 59), bench.BEIJING)
+        after_mid = dt.datetime.combine(next_day, dt.time(0, 0, 1), bench.BEIJING)
+        ticks = iter([before_mid, before_mid, before_mid, before_mid])
+        rc = cli_mod.main(
+            ["--start", str(FIRST), "--end", str(FIRST), "--apply"],
+            engine=engine, settings=settings, clock=lambda: next(ticks, after_mid),
+        )
+        out = capsys.readouterr().out.strip()
+        assert rc == 1 and "refused=" in out
+        assert calls == []
+        with engine.connect() as conn:
+            assert bench.daily_used_endpoints(conn, bench._grant(receipt, before_mid), start_day) == []
+
+    # 6. Direct branch coverage for _is_closed_day, _has_cached_directory hash conflict,
+    #    _resolve_codes unreadable/missing-endpoint grant, and deferred_reason refusal output.
+    with engine.connect() as conn:
+        assert cli_mod._is_closed_day(conn, dt.datetime.combine(FIRST, dt.time(19, 0), bench.BEIJING)) is False
+    bad_grant = tmp_path / "bad_grant.json"
+    bad_grant.write_text("{not-json", encoding="utf-8")
+    with pytest.raises(cli_mod.IndexBackfillError, match="index_grant_unavailable"):
+        cli_mod._resolve_codes(None, bad_grant)
+    narrow_grant = tmp_path / "narrow_grant.json"
+    narrow_grant.write_text(json.dumps({"endpoint": LIST_PATH}), encoding="utf-8")
+    with pytest.raises(cli_mod.IndexBackfillError, match="index_codes_not_authorised"):
+        cli_mod._resolve_codes(None, narrow_grant)
+    with engine.begin() as conn:
+        conn.execute(update(raw_payloads).where(raw_payloads.c.endpoint == LIST_PATH).values(body_hash="0" * 64))
+    assert cli_mod.main(
+        ["--start", str(FIRST), "--end", str(FIRST), "--apply"],
+        engine=engine, settings=settings, clock=lambda: closed_at,
+    ) == 1
+    assert "refused=index_receipt_hash_conflict" in capsys.readouterr().out
+    # Restore valid directory and trigger deferred_reason via higher-priority P1 pending.
+    put_directory(full_dir, dt.datetime.combine(FIRST, dt.time(17, 18), bench.BEIJING))
+    real_core = IngestCore(cfg=settings.business.ingest.licences, engine=engine)
+    with monkeypatch.context() as mp:
+        mp.setattr(runtime, "get_ingest_core", lambda: real_core)
+        mp.setattr(real_core.scheduler, "has_pending_before", lambda *_: True)
+        assert cli_mod.main(
+            ["--start", str(FIRST), "--end", str(FIRST), "--apply"],
+            engine=engine, settings=settings, clock=lambda: closed_at,
+        ) == 1
+    assert "refused=index_reservation_denied" in capsys.readouterr().out
+    assert calls == []
