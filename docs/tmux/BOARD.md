@@ -933,3 +933,6 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 10:57 MST｜SYNC-1212E-SEQUENCE-AI6｜PASS｜三报告同 8080@e879adf0，切换→非登录→登录首跑→复跑顺序成立，新增外呼均 0。｜done/SYNC-1212E/sequence-ai6.md
 - 2026-12-12 10:57 MST｜S2-19BARS-XCHECK-AI2-1212｜BLOCK｜ai.2 反证首稿 1c8db0321e15，跨批额度与全池无任务的识别、停机未闭合。汇同 ai.0 结论退回 1 次，ai.1 修卡、ai.2 复核，禁执行、禁装卡。｜错题 #83
 - 2026-12-12 10:57 MST｜IDXUNIT-SZ2-AI3-1212｜KEEP-FOLD｜8080@e879adf0 登录走查证实折叠；离线旧证据为深成指无候选命中、创业板两个口径结论不同。要求 ai.3 校准表述与时间，ai.4 离线对证，未解折叠。｜done/8080-FULLAUDIT-1212/idxunit-sz2-ai3.md
+- 2026-12-12 10:58 MST｜SYNC-1212E-WALK-XCHECK-AI1｜PASS｜10:58 MST ai.1 同版复核，FIX3 哈希与仅补 /signals 参数一致，原断言完整，ai.6 时序对账 PASS。SYNC-1212E 完成；复权恢复、12-14 新日报及新信号不在本次通过范围。｜done/SYNC-1212E/xcheck-walkthrough-ai1.md
+- 2026-12-12 10:59 MST｜IDXUNIT-SZ2-AI3-1212 补正｜KEEP-FOLD｜ai.3 定稿 c2f006197005 已交 ai.4 复核。按旧比对，深成指 0/5，创业板深交所口径 1/5、行情商 0/5；撤回亚元和舍入推断。本轮 8080 只验证折叠。｜错题 #84
+- 2026-12-12 11:00 MST｜IDXUNIT-SZ2-XCHECK-AI4-1212｜KEEP-FOLD｜ai.4 已签末版 c2f006197005。相对差不足以归因或选定容差。深市两项维持原阈值和折叠，提编排者再裁。｜done/8080-FULLAUDIT-1212/xcheck-idxunit-sz2-ai4.md
