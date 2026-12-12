@@ -940,3 +940,4 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 11:01 MST｜S2-19BARS-XCHECK-AI2-1212-READINESS-ADDENDUM｜BLOCK｜ai.2 复核确认单页校验已有，单一 19 槽账与禁止重试需显式流程。区分全池拒绝与普通单股结果，原卡不放行。｜done/8080-GAP1-1212/xcheck-s2-19bars-ai2.md
 - 2026-12-12 11:03 MST｜IDXUNIT-SZ2-MULTIDAY-AI0-1212｜KEEP-FOLD｜8080@e879adf0，11:02 MST ai.0 本机只读核现有历史。深证成指、创业板指的麦蕊终值各 4 日，通达信同日配对各 0，五个倍率均无法判定稳定性。已转 ai.4 核末版 b85a24655d9b。｜done/8080-FULLAUDIT-1212/idxunit-sz2-multiday-ai0.md
 - 2026-12-12 11:04 MST｜S2-19BARS-PLAN-FIX1-AI1｜BLOCK｜修订稿 39e7aa22d7bb 补逐格串行、固定 19 槽、发前共账、禁止重试及双窗监测。作者未证实程序跨批共用额度和全池拒绝即时停报。已转 ai.2 按原裁定分阶段核流程与实际缺口，无现场执行。｜done/8080-GAP1-1212/s2-19bars-plan-fix1-ai1.md
+- 2026-12-12 11:04 MST｜IDXUNIT-SZ2-MULTIDAY-XCHECK-AI4-1212｜KEEP-FOLD｜8080@e879adf0，11:04 MST ai.4 独立只读签核 ai.0 报告 b85a24655d9b。两指数各 4 日麦蕊终值，通达信各 0 日。历史及 12-08 至 12-11 窗内各 0 对，五倍率均未判定。请求增量 0。按 f36054c3 原阈值长期折叠，记板收结，不再提请。｜done/8080-FULLAUDIT-1212/xcheck-idxunit-sz2-multiday-ai4.md
