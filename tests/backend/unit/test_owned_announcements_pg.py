@@ -181,6 +181,56 @@ def history(c, pair, *, omit=()):
             save(c, pair, [], at(d))
 
 
+def test_announcement_empty_evidence_and_filters(pg_engine):
+    # 会让它失败的错误实现：用他人空包证明本人采集过，或将无回执、成功空包、筛选无匹配混为一谈。
+    with pg_engine.begin() as c:
+        pair = prepare(c)
+        foreign = seed_owner(c)
+        save(c, foreign, [])
+    reader = api.get_announcements_reader(pg_engine)
+    settings = Settings(_env_file=None, redis_url=None)
+
+    def page(categories=()):
+        query = api.AnnouncementsQuery(None, None, categories, 10, None)
+        body = reader.read(pair[0], CODE, query)
+        result = api.window(body, query, pair[0], CODE, settings)
+        api.AnnouncementsResponse.model_validate(result)
+        return result
+
+    def check_empty(result, message):
+        assert result["items"] == [] and result["next_cursor"] is None
+        assert result["data_status"] == "unavailable" and result["data_as_of"] is None
+        assert result["sources"] == []
+        assert result["gaps"] == [{"key": "announcements", "reason": "no_source", "message": message}]
+
+    missing = "尚无可核验的公告采集记录，无法判断是否有公告。"
+    check_empty(page(), missing)
+    with pg_engine.begin() as c:
+        attempt = save(c, pair, [])
+        c.execute(
+            update(raw_payloads).where(raw_payloads.c.request_id == attempt).values(body_hash="bad")
+        )
+    check_empty(page(), missing)
+    with pg_engine.begin() as c:
+        save(c, pair, [], at(DAY))
+    check_empty(page(), "已核验的采集结果未返回公告标题，不能据此判断是否有其他公告。")
+    with pg_engine.begin() as c:
+        save(c, pair, [item()], at(DAY + dt.timedelta(days=1)))
+    check_empty(page(("other",)), "已采集的公告中没有符合本次查询条件的记录。")
+    result = page()
+    assert [row["title"] for row in result["items"]] == [SAFE]
+    assert result["data_status"] == "fresh" and result["gaps"] == []
+    assert result["sources"] and result["data_as_of"] is not None
+
+    # 会让它失败的错误实现：筛选无匹配时覆盖原有的历史截断提示。
+    cap = {"key": "announcements", "reason": "no_source", "message": "公告单页触顶，历史覆盖未核实"}
+    partial = result | {"data_status": "partial", "gaps": [cap]}
+    query = api.AnnouncementsQuery(None, None, ("other",), 10, None)
+    filtered = api.window(partial, query, pair[0], CODE, settings)
+    assert filtered["items"] == [] and cap in filtered["gaps"]
+    assert partial["gaps"] == [cap] and partial["items"]
+
+
 def test_receipt_and_projection(pg_engine, monkeypatch):
     # 会让它失败的错误实现：只信成功状态，不核参数、原包、属主、证照和结束时点。
     with pg_engine.begin() as c:

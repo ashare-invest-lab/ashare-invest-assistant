@@ -52,12 +52,18 @@ function safeAsOfText(asOf: unknown): string | null {
   return fmtTime(asOf);
 }
 
+// 公告 no_source 也用于已核验空包和当前筛选无匹配，具体原因由 message 说明。
+function gapLabel(gap: Gap) {
+  return gap.key === 'announcements' && gap.reason === 'no_source'
+    ? '公告数据缺口' : ownValue(GAP_REASON, gap.reason, '未知');
+}
+
 /** 数据状态的原因文字：数据时间 + 每条缺口（GAP_REASON + message） */
 function dataStatusLines(asOf: unknown, gaps?: Gap[]): string[] {
   // asOf 为 null/undefined 表示无来源或未提供（S1F18 契约用例锁定不加说明）；空串、数字、非法字符串显示兜底文案。
   const asOfText = asOf == null ? null : safeAsOfText(asOf);
   const asOfLine = asOf == null ? null : asOfText === null ? '数据时间未知' : `数据时间 ${asOfText}`;
-  return [asOfLine, ...(gaps ?? []).map((g) => `${g.key}：${ownValue(GAP_REASON, g.reason, '未知')} — ${g.message}`)]
+  return [asOfLine, ...(gaps ?? []).map((g) => `${g.key}：${gapLabel(g)} — ${g.message}`)]
     .filter((x): x is string => !!x);
 }
 
@@ -141,7 +147,7 @@ export function GapNote({
       {gaps.length ? '：' : emptySummary ? `：${emptySummary}` : null}
       {gaps.map((g, i) => (
         <span key={`${g.key}-${i}`} data-reason={g.reason}>
-          {i ? '；' : ''}{ownValue(GAP_REASON, g.reason, '未知')}（{g.message}）
+          {i ? '；' : ''}{gapLabel(g)}（{g.message}）
         </span>
       ))}
       {licence ? <> <Link to="/settings/data-licence" data-testid="gap-licence-link">去设置数据证书 ›</Link></> : null}

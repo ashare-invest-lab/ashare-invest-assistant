@@ -6,13 +6,14 @@
  */
 import { render, screen, waitFor, within } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
-import { createMemoryRouter, RouterProvider } from 'react-router';
+import { createMemoryRouter, MemoryRouter, RouterProvider } from 'react-router';
 import { AppProviders } from '../app/AppProviders';
 import { makeQueryClient } from '../app/queryClient';
 import { routes } from '../app/routes';
 import type { BarsResponse } from '../api/types';
 import { fundFlows } from '../mocks/marketFixtures';
 import { server } from '../mocks/server';
+import { AnnouncementsTab } from './stock/StockTabs';
 import { mockLoginAs } from '../mocks/session';
 import { preloadRoutes } from '../test/preloadRoutes';
 
@@ -87,6 +88,52 @@ describe('F-11 四端点 data_as_of=null 不崩', { timeout: 25_000 }, () => {
     expect(within(tab).getByText(/参数未验证.*K-1 已知局限/)).toBeVisible();
     expectNoBadTime(tab);
     expect(document.querySelector('.error-box')).toBeNull();
+  });
+
+  function renderAnnouncements() {
+    render(
+      <AppProviders client={makeQueryClient(true)}>
+        <MemoryRouter><AnnouncementsTab code="999991.SH" /></MemoryRouter>
+      </AppProviders>,
+    );
+  }
+
+  it.each([
+    '尚无可核验的公告采集记录，无法判断是否有公告。',
+    '已核验的采集结果未返回公告标题，不能据此判断是否有其他公告。',
+    '已采集的公告中没有符合本次查询条件的记录。',
+  ])('公告空态说明依据，不把缺失显示为零条：%s', async (message) => {
+    server.use(http.get(`${API}/securities/:code/announcements`, () => HttpResponse.json({
+      items: [], sources: [], data_status: 'unavailable', data_as_of: null,
+      next_cursor: null, disclaimer: '示例免责声明',
+      gaps: [{ key: 'announcements', reason: 'no_source', message }],
+    })));
+    renderAnnouncements();
+    const tab = await screen.findByTestId('tab-announcements');
+    const note = await within(tab).findByTestId('gap-note');
+    expect(note).toBeVisible();
+    expect(note).toHaveTextContent(message);
+    expect(tab).not.toHaveTextContent(/0 条|无数据源/);
+    expect(within(tab).queryByTestId('ann-pager-end')).toBeNull();
+    expect(within(tab).getByTestId('ann-disclaimer')).toHaveTextContent('示例免责声明');
+  });
+
+  it('公告有标题时保留条数、标题和原文链接', async () => {
+    server.use(http.get(`${API}/securities/:code/announcements`, () => HttpResponse.json({
+      items: [{
+        id: 'synthetic', title: '示例股东大会公告', category: 'other', category_raw: null,
+        level_raw: null, url: 'https://example.invalid/notice.pdf', url_host: 'example.invalid',
+        file_format: 'pdf', published_at: '2026-11-02T17:00:00+08:00', first_seen_at: '2026-11-02T18:05:00+08:00',
+      }],
+      next_cursor: null, sources: [], gaps: [], data_status: 'fresh',
+      data_as_of: '2026-11-02T18:05:00+08:00', disclaimer: '示例免责声明',
+    })));
+    renderAnnouncements();
+    const tab = await screen.findByTestId('tab-announcements');
+    expect(await within(tab).findByText('示例股东大会公告')).toBeVisible();
+    expect(tab).toHaveTextContent('最近 1 条');
+    expect(within(tab).getByText('原文（PDF）').closest('a')).toHaveAttribute('href', 'https://example.invalid/notice.pdf');
+    expect(within(tab).queryByTestId('gap-note')).toBeNull();
   });
 
   it('quotes：data_as_of=null → 行情头不崩，DataStatusTag 只显示状态', async () => {
