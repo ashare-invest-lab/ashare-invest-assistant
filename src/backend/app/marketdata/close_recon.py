@@ -42,10 +42,10 @@ def _coverage(
         if (row.source != "mairui" or row.source_licence_id != licence
                 or row.adj_type != "none"):
             continue
-        if row.is_suspended is True:
-            suspended.add(row.code)
-        elif cutoff <= row.fetched_at < final_at(trade_date):
+        if cutoff <= row.fetched_at < final_at(trade_date):
             early.add(row.code)
+        elif row.is_suspended is True:
+            suspended.add(row.code)
         elif row.is_suspended is False and row.fetched_at >= final_at(trade_date) and all(
             price is not None for price in (row.open, row.high, row.low, row.close)
         ):

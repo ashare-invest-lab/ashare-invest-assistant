@@ -750,10 +750,10 @@ def test_n11_revised_close_gates_s2_daily_weekly_and_new_snapshot(
     from app.aggregates.market_overview import _bj_price_counts
     from app.ingest import fund_flow_raw
     from app.ingest.horizon_vendor_inputs import require_unadjusted
-    from app.marketdata.daily_snapshot import visible_final_bar_times
-    from app.reports import adjustments, fund_flow_observation
     from app.marketdata.daily_bars import DailyBar, DailyBarsResult, upsert_daily_bars
     from app.marketdata.daily_finality import final_owned_daily_bars
+    from app.marketdata.daily_snapshot import visible_final_bar_times
+    from app.reports import adjustments, fund_flow_observation
 
     _clock(monkeypatch)
     monkeypatch.setattr(owned_daily_read, "_now", lambda: stamp(D2, 35))
@@ -769,9 +769,9 @@ def test_n11_revised_close_gates_s2_daily_weekly_and_new_snapshot(
             {"date": d, "is_open": d.weekday() < 5, "source": "reference"} for d in calendar
         ]).on_conflict_do_nothing())
         conn.execute(insert(daily_bars), [
-            dict(code=CODE, trade_date=d, source="mairui", source_licence_id=LICENCE,
-                 open=10, high=10, low=10, close=10, volume=1, amount=100,
-                 is_suspended=False, fetched_at=stamp(d, 15))
+            {"code": CODE, "trade_date": d, "source": "mairui", "source_licence_id": LICENCE,
+                 "open": 10, "high": 10, "low": 10, "close": 10, "volume": 1, "amount": 100,
+                 "is_suspended": False, "fetched_at": stamp(d, 15)}
             for d in days if d < START
         ])
         for d in OPEN_DAYS:

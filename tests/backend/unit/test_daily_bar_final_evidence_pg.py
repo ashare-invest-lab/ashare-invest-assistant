@@ -382,3 +382,49 @@ def test_confirmed_gate_consistent_across_recovery_recon_and_readers(isolated_pg
             assert dt.datetime.fromisoformat(bar["first_seen_at"]) == EARLY
         assert not _daily_closes(conn, (CODE,), uuid4(), AT)
         assert not instrument(conn, CODE, DAY, AT, uuid4())["bars"]
+
+
+@pytest.mark.parametrize("suspended", [True, False])
+def test_early_suspension_requires_visible_same_licence_final(isolated_pg, monkeypatch, suspended):
+    # 会让它失败的错误实现：先扣停牌再判终值，导致空占位行在无证时消除收盘缺口。
+    from app.db.tables.market import trading_calendar
+    from app.db.tables.realtime import pipeline_runs
+    from app.marketdata import close_recon
+    from app.marketdata.daily_bars_recovery import bar_status
+
+    owner, licence = uuid4(), uuid4()
+    monkeypatch.setattr(close_recon, "_approved_owners", lambda conn: [owner])
+    monkeypatch.setattr(close_recon, "daily_universe", lambda *args: [CODE])
+    monkeypatch.setattr(close_recon, "active_licence_id", lambda *args: licence)
+    empty = DailyBar(CODE, DAY, "none", *(None for _ in range(7)), True)
+    pending = (set(), set(), {CODE})
+    with isolated_pg.begin() as conn:
+        conn.execute(trading_calendar.insert().values(date=DAY, is_open=True))
+        assert write(conn, empty, EARLY, licence).inserted == 1
+        original = conn.execute(select(daily_bars)).one()
+        assert write(conn, empty, BEFORE, licence).unchanged == 1
+        assert write(conn, BAR, AT, uuid4()).conflicts == 1
+        assert bar_status(conn, original, owner, str(licence), DAY, AT) == "suspension_unverified"
+
+    assert close_recon.run_close_recon(isolated_pg, DAY, "17:40", AT + dt.timedelta(minutes=30)) == 1
+    with isolated_pg.begin() as conn:
+        first = conn.execute(select(pipeline_runs)).one()
+        assert first.status == "partial"
+        assert first.stats["missing"] == first.stats["early_not_final"] == [CODE]
+        assert first.stats["suspended"] == [] and first.stats["present"] == 0
+        received = AT if suspended else AT + dt.timedelta(hours=1)
+        result = write(conn, empty if suspended else BAR, received, licence)
+        assert (result.final_confirmed if suspended else result.final_revised) == 1
+        before = received - dt.timedelta(microseconds=1)
+        assert close_recon._coverage(conn, [CODE], DAY, before, licence) == pending
+        expected = (set(), {CODE}, set()) if suspended else ({CODE}, set(), set())
+        assert close_recon._coverage(conn, [CODE], DAY, received, licence) == expected
+        assert close_recon._coverage(conn, [CODE], DAY, received, uuid4()) == (set(), set(), set())
+
+    assert close_recon.run_close_recon(isolated_pg, DAY, "19:00", AT + dt.timedelta(minutes=110)) == 1
+    with isolated_pg.connect() as conn:
+        old, new = conn.execute(select(pipeline_runs).order_by(pipeline_runs.c.started_at)).all()
+        assert old == first and new.status == "ok"
+        assert new.stats["first_missing"] == [CODE] and not new.stats["missing"]
+        assert new.stats["suspended"] == ([CODE] if suspended else [])
+        assert new.stats["present"] == int(not suspended)
