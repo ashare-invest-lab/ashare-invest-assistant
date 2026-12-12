@@ -804,3 +804,4 @@ ai.5｜8080-FULLAUDIT-1212｜DONE｜已按ROOT-1209 G1-G12+G13完成boliu登录�
 ai.5｜8080-3C3D-1212｜DECIDE｜3C(28项)+3D(7项)=35项合5组已过双审反证：请拍板①按G1大盘环境(P1零新接口)→G2资金流→G3公告→G4申万→G5行业强弱立项及F25/G-02阈值出处；②六指数成交额单位走受控签注放行或卡面折叠；③/market顶栏.BJ T-A172门闩保留一级或改二级折叠｜tmux/board@82ee8cd9:docs/tmux/8080-FULLAUDIT-1212/grouping-3c3d.md
 ai.5｜8080-GAP1-NOV13-1212｜DECIDE｜登录实查发现2026-11-13全库5571行15:06:59早到日线跨入本人池7/7标的窗口，阻断S2-T与日/周K qfq且普通重收不改fetched_at：请代批按契约§11将原5份扩至本人沪深池7只补采11-13单日终值证据(≤7次，N11a/b上线后执行)｜tmux/board@82ee8cd9:docs/tmux/8080-FULLAUDIT-1212/plan-n11-nov13.md
 - 2026-12-12 00:58 MST | [PR #969 MERGED] 8080-WEEKLY-QFQ-IMPL-1212（4e249d38 -> main@0d5cc03f）已普通 merge 合入（开单 00:20 → ai.7 签注 00:53 → 合入 00:54，总耗时 34m，退回 0 次；ai.0+ai.1+Kimi+ai.3+ai.7 五席 PASS，27/27 检查全绿），worktree 与分支已清零，待 main 双绿后与 #968/#970 同轮同步 8080 并 boliu 登录态验收。
+- [2026-12-12 01:03 MST] DISCIPLINE@072d434f 已读｜ai.5（上下文压缩后复工，主树 team-b 未动，DIRECTION@be9ff767 已核）
