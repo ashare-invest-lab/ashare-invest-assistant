@@ -428,3 +428,39 @@ def test_early_suspension_requires_visible_same_licence_final(isolated_pg, monke
         assert new.stats["first_missing"] == [CODE] and not new.stats["missing"]
         assert new.stats["suspended"] == ([CODE] if suspended else [])
         assert new.stats["present"] == int(not suspended)
+
+
+def test_tracking_instrument_source_and_clock(isolated_pg, monkeypatch):
+    from app.marketdata import index_bars
+    from app.tracking import service
+
+    benchmark = "999992.SH"
+    monkeypatch.setattr(service, "BENCHMARK", benchmark)
+    licence = uuid4()
+    stamp = index_bars.final_at(DAY)
+    before = stamp - dt.timedelta(microseconds=1)
+    with isolated_pg.begin() as conn:
+        def seed(code, source, lid, when):
+            conn.execute(daily_bars.insert().values(
+                code=code, trade_date=DAY, adj_type="none", source=source, source_licence_id=lid,
+                open=BAR.open, high=BAR.high, low=BAR.low, close=BAR.close, fetched_at=when,
+            ))
+
+        def bars(code, lid, cutoff=AT):
+            return service.instrument(conn, code, DAY, cutoff, lid)["bars"]
+
+        seed(benchmark, "mairui_index", licence, stamp)
+        seed(CODE, "mairui", licence, stamp)
+        assert not bars(benchmark, licence, before)
+        assert bars(benchmark, licence, stamp)[0]["is_final"]
+        assert not bars(CODE, licence)[0]["is_final"]
+        assert not bars(benchmark, uuid4()) and not bars(benchmark, None)
+        assert not bars(CODE, None)
+        monkeypatch.setattr(service, "BENCHMARK", CODE)
+        assert not bars(CODE, licence) and not bars(benchmark, licence)
+        for code, source in (("999993.SH", None), ("999994.SH", "fake")):
+            seed(code, source, None, AT)
+            assert bars(code, None)[0]["is_final"]
+            assert not bars(code, licence)
+        seed("999995.SZ", None, licence, AT)
+        assert not bars("999995.SZ", None)

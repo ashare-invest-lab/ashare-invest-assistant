@@ -8,7 +8,7 @@ from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
-from app.db.tables.market import trading_calendar
+from app.db.tables.market import daily_bars, trading_calendar
 from app.db.tables.ops import ingest_request_log
 from app.marketdata import quotes_read
 from app.schemas.enums import DataStatus, SecurityType
@@ -61,7 +61,7 @@ class _IdentityConnection:
             # Return future rows too, so the reader must enforce its Python cutoff.
             rows = [row for row in self.snapshots if row.code in codes]
         else:
-            assert table is quotes_read.daily_bars
+            assert table is daily_bars
             rows = []
         return SimpleNamespace(all=lambda: rows)
 
@@ -266,7 +266,7 @@ class _QuoteCache:
         }))
 
     def close(self, observed, *, offset=0, **overrides):
-        self.conn.execute(quotes_read.daily_bars.insert().values({
+        self.conn.execute(daily_bars.insert().values({
             "code": PIT_CODE, "trade_date": PIT_DAY + dt.timedelta(days=offset),
             "adj_type": "none", "source": "mairui", "source_licence_id": LICENCE,
             "is_suspended": False, "fetched_at": observed, "open": Decimal("13"),
@@ -313,7 +313,7 @@ def quote_cache(pg_url, monkeypatch):
                 conn.execute(text("CREATE SCHEMA ops"))
                 for table in (
                     quotes_read.securities, quotes_read.trading_calendar,
-                    quotes_read.daily_bars, quotes_read.quotes_snapshot, ingest_request_log,
+                    daily_bars, quotes_read.quotes_snapshot, ingest_request_log,
                 ):
                     table.create(conn)
                 conn.execute(text(

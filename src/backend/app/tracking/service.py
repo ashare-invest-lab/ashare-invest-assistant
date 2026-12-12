@@ -21,7 +21,9 @@ from app.db.tables.market import minute_bars, trading_calendar
 from app.db.tables.realtime import suggestion_tracking, suggestions
 from app.db.tables.reviews import data_snapshots
 from app.db.tables.strategy import strategy_instances
+from app.marketdata import index_bars
 from app.marketdata.daily_finality import effective_daily_bars, is_final_daily_bar
+from app.reports.index_regime import BENCHMARK
 from app.schemas.enums import DataProvider, EpistemicType
 from app.signals.models import Evidence, Gap
 from app.tracking.engine import BEIJING, close_at, due_date, evaluate, gap, rounded
@@ -63,12 +65,18 @@ def instrument(
     licence: uuid.UUID | None = None,
 ) -> dict[str, Any]:
     daily_bars = effective_daily_bars(conn, cutoff)
+    b = daily_bars.c
+    is_index = code == BENCHMARK
+    if licence is None:
+        provenance = b.source_licence_id.is_(None) & (b.source.is_(None) | (b.source == "fake"))
+    else:
+        source = index_bars.SOURCE if is_index else "mairui"
+        provenance = (b.source_licence_id == licence) & (b.source == source)
     rows = conn.execute(
         select(daily_bars)
         .where(
             daily_bars.c.code == code,
-            daily_bars.c.source == ("mairui" if licence else "fake"),
-            daily_bars.c.source_licence_id == licence,
+            provenance,
             daily_bars.c.adj_type == "none",
             daily_bars.c.trade_date <= end,
             daily_bars.c.fetched_at <= cutoff,
@@ -96,18 +104,20 @@ def instrument(
                 "first_seen_at": row._mapping["first_seen_at"].isoformat(),
                 **({"final_fetched_at": row._mapping["fetched_at"].isoformat()}
                    if row._mapping["first_seen_at"] != row._mapping["fetched_at"] else {}),
-                "is_final": is_final_daily_bar(
-                    row._mapping["trade_date"], row._mapping["fetched_at"]
+                "is_final": (
+                    row.fetched_at >= index_bars.final_at(row.trade_date)
+                    if is_index and licence is not None
+                    else is_final_daily_bar(row.trade_date, row.fetched_at)
                 ),
             }
         )
     return {
         "security_code": code,
         "adjust": "none",
-        "currency": None if code == "000300.SH" else "CNY",
-        "price_unit": "index_points" if code == "000300.SH" else "CNY/share",
-        "amount_unit": None if code == "000300.SH" else "CNY",
-        "volume_unit": None if code == "000300.SH" else "share",
+        "currency": None if is_index else "CNY",
+        "price_unit": "index_points" if is_index else "CNY/share",
+        "amount_unit": None if is_index else "CNY",
+        "volume_unit": None if is_index else "share",
         "bars": bars,
     }
 
@@ -314,7 +324,7 @@ def run_one(conn: Connection, owner: uuid.UUID, identifier: uuid.UUID, at: dt.da
         from app.marketdata.daily_snapshot import active_licence_id
         licence = active_licence_id(conn, owner, cutoff)
         stock = instrument(conn, row.security_code, due, cutoff, licence)
-        benchmark = instrument(conn, "000300.SH", due, cutoff, licence)
+        benchmark = instrument(conn, BENCHMARK, due, cutoff, licence)
         payload = data.get("instruments", {}).get(row.security_code, {})
         factors = payload.get("factors", [])
         # Factors and F35/F36/F49 facts have independent, explicit availability.
@@ -478,7 +488,7 @@ def run_one(conn: Connection, owner: uuid.UUID, identifier: uuid.UUID, at: dt.da
         values = {
             "status": status,
             "ref_price": row.reference_price,
-            "benchmark_code": "000300.SH",
+            "benchmark_code": BENCHMARK,
             "snapshot_id": snapshot,
             "computed_at": at,
         }
