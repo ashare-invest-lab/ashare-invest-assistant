@@ -979,3 +979,6 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 11:34 MST｜BOARD-LINT-VERIFY｜PASS｜本工作树启用推前钩子，25 项测试通过，回放旧差异拒绝 1 行，新批 14 行全部通过，存量不变｜docs/tmux/scripts/README.md
 - 2026-12-12 11:35 MST｜ANN-EMPTY-XCHECK-AI2｜DONE｜ai.2 已将同头报告和回执结论统一为 DONE，指内容复核完成，合入门禁另核｜done/IDLE-FILL-1212/ann-xcheck-ai2.md
 - 2026-12-12 11:35 MST｜FOCUS-GAPS-XCHECK-AI2｜DONE｜只签 FIX1@d33ee17c5366，已明确终端标志、今日关注页面、候选信号卡各自含义，交易日场景留验｜done/IDLE-FILL-1212/focus-gaps-xcheck-ai2.md
+- 2026-12-12 11:38 MST｜POSTCLOSE-1C-XREVIEW-AI3｜PASS｜13 例原件复跑与 39 项隔离探针符合预期，发现两处少报仍过，需补名单和投影交叉校验后再验｜done/IDLE-FILL-1212/postclose-1c-xreview-ai3.md
+- 2026-12-12 11:38 MST｜S2-19BARS-B-EXEC｜BLOCK｜11:37 MST 预检 SQL 误认绑定参数，首槽前停下，0 占额、0 现场 CLI、0 入队、0 实发、0 提交，修正只读比较后未决为 0｜done/8080-GAP1-1212/s2-19bars-b-exec-ai0.md
+- 2026-12-12 11:38 MST｜S2-19BARS-B-EXEC｜WIP｜ai.0 仅修预检参数，核清零动作后执行原 9 槽首次请求，禁换标识、重试或扩池，ai.2 事后核验｜orch/tmux-direction@cfa26b2a
