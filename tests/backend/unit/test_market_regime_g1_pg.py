@@ -977,7 +977,9 @@ def test_g1_refuses_foreign_revoked_or_paused_and_reproves_trades(isolated_pg: E
         assert market_regime.read(conn, owner, lid, day, cutoff).regime == MarketRegime.UPTREND
 
 
-def test_g1_index_excludes_closed_days_early_and_bad_closes(isolated_pg: Engine) -> None:
+def test_g1_index_excludes_closed_days_early_and_bad_closes(
+    isolated_pg: Engine, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from sqlalchemy.exc import IntegrityError
 
     from tests.backend.unit.test_gbe_gap_582_market_overview_pg import seed_owner
@@ -999,8 +1001,11 @@ def test_g1_index_excludes_closed_days_early_and_bad_closes(isolated_pg: Engine)
         assert series.open_days == tuple(days)
         assert list(series.closes) == [day]
 
+    # Repeat the evidence checks with incomplete result rows, as in TT119.
+    _check_incomplete_projection(monkeypatch)
 
-def test_incomplete_projection_refuses_partial_evidence(monkeypatch: pytest.MonkeyPatch) -> None:
+
+def _check_incomplete_projection(monkeypatch: pytest.MonkeyPatch) -> None:
     day = dt.date(2026, 6, 30)
     cutoff = dt.datetime.combine(day, dt.time(17, 30), BEIJING)
     owner, licence = uuid.uuid4(), uuid.uuid4()
