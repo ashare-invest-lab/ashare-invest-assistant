@@ -15,7 +15,7 @@ from uuid import uuid4
 import pytest
 from alembic import command
 from app.cli import delete_user_data
-from app.db.migration_check import MigrationLineageError
+from app.db.migration_check import MigrationLineageError, _require_empty_daily_final
 from app.db.tables.market import daily_bar_final_evidence as evidence
 from app.db.tables.market import daily_bars
 from app.marketdata.daily_bars import DailyBar, DailyBarsResult, upsert_daily_bars
@@ -70,6 +70,8 @@ def visible(conn, licence, at, source="mairui"):
 def test_final_evidence_migration_round_trip(isolated_pg):
     engine = isolated_pg
     cfg = _migration_config(engine)
+    with pytest.raises(MigrationLineageError, match="online migration transaction required"):
+        _require_empty_daily_final(None)
     with engine.begin() as conn:
         write(conn, BAR, EARLY, None, source="fake")
         base = conn.execute(select(daily_bars)).one()
@@ -83,6 +85,9 @@ def test_final_evidence_migration_round_trip(isolated_pg):
                 is None
             )
             assert conn.execute(select(daily_bars)).one() == base
+        with pytest.raises(MigrationLineageError, match="final evidence check failed"):
+            with engine.begin() as conn:
+                _require_empty_daily_final(conn)
         command.upgrade(cfg, "head")
         with engine.connect() as conn:
             assert (
@@ -101,6 +106,8 @@ def test_final_revision_visibility_and_replay(isolated_pg):
     licence = uuid4()
     with isolated_pg.begin() as conn:
         assert write(conn, BAR, EARLY, licence).inserted == 1
+        assert visible(conn, None, AT) == []
+        assert visible(conn, licence, AT, source="fake") == []
         base = conn.execute(select(daily_bars)).one()
         assert write(conn, BAR, BEFORE, licence).unchanged == 1
         assert write(conn, REVISED, AT, uuid4()).conflicts == 1
