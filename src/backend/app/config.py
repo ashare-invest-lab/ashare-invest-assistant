@@ -26,6 +26,7 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
+import uuid
 from collections.abc import Mapping
 from functools import lru_cache
 from pathlib import Path
@@ -527,7 +528,10 @@ class Settings(BaseSettings):
     #: T-B127 / 契约 daily-bars-source §7：日 K 来源。默认 off；fake 仅 APP_ENV=test。
     #: 环境变量 ``DAILY_BARS_SOURCE``。mairui 在单 C 完成前为惰性（不拉、不写、不建连）。
     daily_bars_source: Literal["off", "fake", "mairui"] = "off"
+    vendor_adjustment_enabled: bool = False
     post_close_strategy_eval_enabled: bool = False
+    #: 环境变量 ``SHADOW_EVAL_USER_IDS``（JSON UUID 数组）。默认空元组 fail-closed。
+    shadow_eval_user_ids: tuple[uuid.UUID, ...] = ()
     #: 环境变量 ``REALTIME_QUOTES_SOURCE``。默认 off，打开前须由运维配置本人 active 证书。
     realtime_quotes_source: Literal["off", "fake", "mairui"] = "off"
 

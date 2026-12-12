@@ -1253,10 +1253,14 @@ def write_candidate(
     ).scalar_one()
     if template_owner is not None and template_owner != user_id:
         raise AppError(ErrorCode.NOT_FOUND)
-    from app.strategy.runtime import runnable
+    from app.strategy.runtime import runnable, shadow_access
 
     role = conn.execute(select(users.c.role).where(users.c.id == user_id)).scalar_one()
-    if not runnable(version.lifecycle, role):
+    marked, authorized = shadow_access(conn, user_id, instance_id, actual)
+    if marked:
+        if not authorized or origin_signal_event_id is not None:
+            return {"id": None, "diagnostic": "version_not_runnable"}
+    elif not runnable(version.lifecycle, role):
         return {"id": None, "diagnostic": "version_not_runnable"}
     declared_rules = {
         rule["id"]: rule for rule in version.config.get("spec", version.config).get("rules", [])
@@ -1543,6 +1547,12 @@ def write_candidate(
             )
             .order_by(signals.c.id, signals.c.created_at)
         ).all()
+        opposites = [
+            peer
+            for peer in opposites
+            if shadow_access(locked, user_id, peer.instance_id, peer.strategy_version_id)[0]
+            == marked
+        ]
         peer_keys = {(peer._mapping["id"], peer._mapping["created_at"]) for peer in opposites}
         if not peer_keys <= locked_scope.keys.get(signals, set()):
             raise ScopeUnstableError

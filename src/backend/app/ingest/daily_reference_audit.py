@@ -15,7 +15,12 @@ from sqlalchemy.exc import DBAPIError
 from app.db.tables.daily_bars import outbox
 from app.db.tables.realtime import pipeline_runs
 from app.ingest.daily_bars_plan import DailyBarsPlanError
-from app.marketdata.daily_bars import DailyBarsResult, UpsertStats, upsert_daily_bars
+from app.marketdata.daily_bars import (
+    DailyBarsResult,
+    PageReceipts,
+    UpsertStats,
+    upsert_daily_bars,
+)
 
 AUDIT_DIR = Path("/run/aia/state/daily-bars-reconcile")
 UNAVAILABLE = "daily_bars_reconcile_unavailable"
@@ -131,7 +136,8 @@ class DailyReferenceAudit:
             }
 
     def store(
-        self, conn: Connection, bars: DailyBarsResult, licence: uuid.UUID, received: dt.datetime
+        self, conn: Connection, bars: DailyBarsResult, licence: uuid.UUID, received: dt.datetime,
+        *, pages: PageReceipts | None = None,
     ) -> UpsertStats:
         def checked(event: dict[str, object]) -> None:
             if event["kind"] != "replace_result" and not self.authorize(conn, licence):
@@ -144,6 +150,7 @@ class DailyReferenceAudit:
             source="mairui",
             licence_id=licence,
             fetched_at=received,
+            pages=pages,
             reconcile_sink=checked,
             local_reference_only=True,
         )

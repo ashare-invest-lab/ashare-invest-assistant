@@ -598,7 +598,7 @@ def test_bj_gate_needs_twenty_clean_codes_and_both_sources() -> None:
     assert result.breadth is None
     assert result.basis is None
     assert any(
-        gap.key == "market.breadth"
+        gap.key == "market.breadth.bj_gate"
         and gap.reason is GapReason.NO_SOURCE
         and gap.message == "BJ 门闩待 T-A172 §10 可信证据"
         for gap in result.gaps

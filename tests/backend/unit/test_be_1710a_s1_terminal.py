@@ -282,7 +282,7 @@ def test_terminal_early_row_falls_back_to_prior_final_stale(rows, business_confi
     assert Decimal(body["account"]["cash_available"]) == CASH, body["account"]
     assert body["account"]["pnl_day"] is None, body["account"]
     (day_gap,) = [gap for gap in body["gaps"] if gap["key"] == "account.pnl_day"]
-    assert "部分持仓缺少当日现价" in day_gap["message"], day_gap
+    assert "部分持仓缺少当日收盘价" in day_gap["message"], day_gap
 
 
 def test_today_focus_early_row_matches_terminal(rows, business_config):
@@ -327,9 +327,9 @@ def test_terminal_snapshot_wins_over_unfinalized_daily_row(
     assert Decimal(row["quote"]["price"]) == REALTIME_PRICE, row
     assert dt.datetime.fromisoformat(row["quote"]["t"]) == tick, row
     assert row["data_status"] == status, row
-    # The same account can calculate P&L once a quote has today's trade date.
-    assert body["account"]["pnl_day"] == "300.00", body["gaps"]
-    assert all(gap["key"] != "account.pnl_day" for gap in body["gaps"]), body["gaps"]
+    # Intraday quotes stay on the row and never replace a formal close for P&L.
+    assert body["account"]["pnl_day"] is None
+    assert any(gap["key"] == "account.pnl_day" for gap in body["gaps"])
 
 
 @pytest.mark.parametrize("transition", ["next_session", "formal_close", "nontrading_day_close"])
@@ -365,7 +365,7 @@ def test_terminal_carries_verified_closing_observation(rows, business_config, cl
             pg_insert(trading_calendar).values(date=next_day, is_open=True).on_conflict_do_nothing()
         )
         clock.now = slice1.at(next_day, "08:00")
-        expired = quote_row(1)
+        expired = quote_row(0)
         assert expired["data_status"] == "stale"
         assert expired["quote"]["t"] == pending["quote"]["t"]
         assert expired["quote"]["closing_snapshot_at"] == pending["quote"]["closing_snapshot_at"]

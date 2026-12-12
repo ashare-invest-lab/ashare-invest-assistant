@@ -119,13 +119,22 @@ def terminal(
         ).scalar_one_or_none()
         or []
     )
-    # Existing own-account reader reuses real imports/holdings/T+1; unlike build_portfolio,
-    # it never reads unscoped market.daily_bars or another certificate's cache.
-    account = (
-        _account(conn, account_id, now.astimezone(dt.timezone(dt.timedelta(hours=8))).date(), now)
-        if account_id
-        else None
-    )
+    from app.aggregates.account_valuation import active_ids, totals, value_account
+
+    combined = None
+    account = None
+    if account_id:
+        if getattr(conn, "dialect", None) is not None:
+            group = {
+                aid: value_account(conn, user_id, aid, clock.trade_date, now)
+                for aid in active_ids(conn, user_id)
+            }
+            combined = totals(group.values())
+            account = group.get(account_id)
+            if account is None:
+                account = value_account(conn, user_id, account_id, clock.trade_date, now)
+        else:
+            account = _account(conn, account_id, clock.trade_date, now)
     positions = account.positions if account else {}
     codes = set(
         watch_codes
@@ -190,7 +199,11 @@ def terminal(
     for code, held in positions.items():
         current_quote = row_quotes.get(code)
         at: dt.datetime | None
-        if current_quote is not None:
+        if combined is not None:
+            price, at = held.price, held.price_at
+            if held.valuation_source == "post_close_snapshot":
+                post_close_holdings += 1
+        elif current_quote is not None:
             price, at = Decimal(current_quote.price), current_quote.t
             if quotes[code].post_close_snapshot:
                 post_close_holdings += 1
@@ -223,6 +236,8 @@ def terminal(
     verified = getattr(account, "positions_verified", True)
     market_value = sum((value for value, _ in valuations.values()), Decimal(0))
     total = market_value + cash if cash is not None and verified else None
+    if combined is not None and account is not None:
+        total = account.total
     if account is not None and not cash_known and "cash" not in gaps:
         gaps["cash"] = gap(
             "cash", "未录入可核实的现金余额，仓位比例不可计算。", GapReason.USER_INPUT_MISSING
@@ -241,7 +256,7 @@ def terminal(
         item = quotes.get(code)
         quote = row_quotes.get(code)
         suggestion = (
-            m.SuggestionSummary.model_validate_json(products.encoded(summary(current[code])))
+            m.SuggestionSummary.model_validate_json(products.encoded(summary(current[code], conn)))
             if code in current
             else None
         )
@@ -316,7 +331,9 @@ def terminal(
     account_out = None
     if account_id is not None and account is not None:
         day_gap: m.Gap | None
-        if not verified:
+        if combined is not None:
+            day_pnl, day_gap = account.pnl_day, None
+        elif not verified:
             day_pnl = None
             day_gap = gap("account.pnl_day", "当前持仓数量无法核对。", GapReason.USER_INPUT_MISSING)
         elif account_gaps is None:
@@ -346,13 +363,22 @@ def terminal(
                 bool(positions), cash_known, gaps.values(), oldest, latest_close_at(conn, now)
             )
         rounded_pnl = day_pnl.quantize(Decimal("0.01")) if day_pnl is not None else None
+        values = totals([account]) if combined is not None else None
         account_out = m.Account(
             account_id=account_id,
-            total_assets=str(total) if total is not None else None,
+            cash=values["cash"] if values else None,
+            cash_as_of=getattr(account, "cash_as_of", None),
+            cash_verified_through=getattr(account, "cash_verified_through", None),
+            marks=values["marks"] if values else [],
+            total_assets=values["total_assets"] if values else (
+                str(total) if total is not None else None
+            ),
             post_close_snapshot_holdings=post_close_holdings if verified else None,
-            cash_available=str(available) if available is not None else None,
+            cash_available=values["cash_available"] if values else (
+                str(available) if available is not None else None
+            ),
             cash_available_basis=getattr(account, "cash_available_basis", None),
-            position_pct=str(market_value / total * 100)
+            position_pct=values["position_pct"] if values else str(market_value / total * 100)
             if total is not None and total > 0
             else None,
             pnl_day=format(abs(rounded_pnl) if rounded_pnl == 0 else rounded_pnl, "f")
@@ -376,6 +402,7 @@ def terminal(
         stale_threshold_s=stale_threshold_s,
         account_id=account_id,
         account=account_out,
+        combined_account=combined,
         rows=returned_rows,
         truncated=len(result_rows) > 300,
         unread_notifications=int(unread),

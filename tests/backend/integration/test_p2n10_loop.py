@@ -226,9 +226,12 @@ def synthetic_session():
 def loop(synthetic_users, synthetic_session):
     env = synthetic_users
     engine, _client, _stranger, owner, _other, settings = env
-    chain = core.chain.__wrapped__(
-        env[:5]
-    )  # real fictional upload/preview/confirm, no stored output fixtures
+    from app.auth.deps import get_engine
+    from tests.backend.replay_account_clock import account_clock
+
+    # Real upload/preview/confirm; record its arrival before the replay report cutoff.
+    with account_clock(get_engine(settings), dt.datetime.combine(daily.DATE, dt.time(7), dt.UTC)):
+        chain = core.chain.__wrapped__(env[:5])
     account = chain[0][5]
     published = core.mount(chain, version_no=2)
     simulated = core.mount(chain, version_no=3, lifecycle="simulating")

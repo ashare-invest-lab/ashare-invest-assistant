@@ -99,10 +99,11 @@ export function isPlannedFeatureGap(
   return false;
 }
 
-// Remove this predicate in the same PR that ships approved G-02 regime parameters.
+// Only a confirmed absence from the personal pool makes the BJ gate secondary.
 export function isPlannedMarketGap(gap: Gap): boolean {
-  return gap.reason === 'no_source'
-    && gap.key === 'market.regime'
+  if (gap.reason !== 'no_source') return false;
+  if (gap.key === 'market.breadth.bj_gate') return gap.message.includes('本人池无北交所标的');
+  return gap.key === 'market.regime'
     && gap.message.includes('F25/G-02')
     && gap.message.includes('参数未批准');
 }

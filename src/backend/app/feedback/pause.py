@@ -370,8 +370,12 @@ def resume_due(
     *,
     now: dt.datetime,
 ) -> Outcome:
+    from app.strategy.runtime import is_shadow_marked
+
     timestamp(now)
     row, version = _locked(conn, owner, identifier)
+    if is_shadow_marked(version, row):
+        return Outcome()
     if (
         row.status != "paused"
         or row.paused_by != "system"

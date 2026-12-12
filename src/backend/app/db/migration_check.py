@@ -225,6 +225,26 @@ def _require_empty_financial_capital(conn: Connection | None) -> None:
         )
 
 
+def _require_empty_daily_final(conn: Connection | None) -> None:
+    if conn is None or not conn.in_transaction():
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0061: online migration transaction required"
+        )
+    try:
+        conn.execute(text("LOCK TABLE market.daily_bar_final_evidence IN ACCESS EXCLUSIVE MODE"))
+        safe = conn.execute(text(
+            "SELECT current_setting('transaction_isolation') = 'read committed' "
+            "AND NOT row_security_active('market.daily_bar_final_evidence') "
+            "AND NOT EXISTS (SELECT 1 FROM market.daily_bar_final_evidence)"
+        )).scalar_one()
+    except SQLAlchemyError:
+        raise MigrationLineageError("UNSAFE_DOWNGRADE_0061: final evidence check failed") from None
+    if safe is not True:
+        raise MigrationLineageError(
+            "UNSAFE_DOWNGRADE_0061: final evidence table is not provably empty; keep 0061"
+        )
+
+
 def require_safe_downgrade(conn: Connection | None, steps: Iterable[MigrationStep]) -> None:
     """Guard the entire resolved plan before any DDL, even for a one-shot iterable."""
     removed = {
@@ -232,6 +252,8 @@ def require_safe_downgrade(conn: Connection | None, steps: Iterable[MigrationSte
         for step in steps if step.is_downgrade
         for revision in step.from_revisions_no_deps
     }
+    if "0061" in removed:
+        _require_empty_daily_final(conn)
     if "0057" in removed:
         _require_empty_index_projection_visibility(conn)
     if "0056" in removed:

@@ -64,7 +64,7 @@ from app.signals.locks import (
     discover_before_write,
 )
 from app.signals.service import candidate_inputs_scope
-from app.strategy.runtime import runnable
+from app.strategy.runtime import is_shadow_marked, runnable
 from app.suggestions.models import Conclusion
 from app.workers.assembly import (
     PreparedArchive,
@@ -323,7 +323,9 @@ def compute(settings: Settings, message: Updated) -> list[uuid.UUID]:
                         == (instance.derived_strategy_version_id or instance.strategy_version_id)
                     )
                 ).one()
-                if not runnable(version.lifecycle, holder.role):
+                if is_shadow_marked(version, instance) or not runnable(
+                    version.lifecycle, holder.role
+                ):
                     continue
                 params = {
                     k: v["default"]
@@ -503,10 +505,17 @@ def _matching(
     ver = conn.execute(
         select(strategy_versions).where(strategy_versions.c.id == event.strategy_version_id)
     ).one_or_none()
-    if src is None or ver is None or not runnable(ver.lifecycle, holder.role):
+    if (
+        src is None
+        or ver is None
+        or is_shadow_marked(ver)
+        or not runnable(ver.lifecycle, holder.role)
+    ):
         return []
     result = []
     for inst in active:
+        if is_shadow_marked(ver, inst):
+            continue
         if (
             inst.derived_strategy_version_id or inst.strategy_version_id
         ) != event.strategy_version_id:
@@ -749,6 +758,15 @@ def handoff(settings: Settings, event_id: uuid.UUID, r: redis.Redis) -> int:
                 carry = None
                 if rows and policy is not None:
                     carried = _carried_conclusions(prior, {row.instance_id for row in rows})
+                    from app.strategy.runtime import shadow_access
+
+                    carried = [
+                        c
+                        for c in carried
+                        if not shadow_access(
+                            conn, authorized.user_id, c.instance_id, c.strategy_version_id
+                        )[0]
+                    ]
                     carry = prior["id"] if prior and carried else None
                     candidate_inputs_scope(
                         conn, locks, holder.user_id, [(r.instance_id, r.signal) for r in rows]

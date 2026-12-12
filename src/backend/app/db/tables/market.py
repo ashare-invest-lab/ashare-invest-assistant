@@ -18,6 +18,7 @@ from sqlalchemy import (
     CheckConstraint,
     Column,
     Date,
+    DateTime,
     ForeignKeyConstraint,
     Identity,
     Index,
@@ -388,6 +389,45 @@ daily_bars = Table(
     ),
     schema=MARKET,
     comment="hypertable（trade_date，chunk 1 年）",
+)
+
+daily_bar_final_evidence = Table(
+    "daily_bar_final_evidence",
+    metadata,
+    pk_uuid(),
+    txt("code", nullable=False),
+    day("trade_date", nullable=False),
+    txt("adj_type", nullable=False),
+    one_of("adj_type", BarAdjust),
+    txt("source", nullable=False),
+    uuid_col("source_licence_id"),
+    CheckConstraint(
+        "(source = 'mairui' AND source_licence_id IS NOT NULL) OR "
+        "(source IN ('fake','tdx_local') AND source_licence_id IS NULL)",
+        name="source_licence_relation",
+    ),
+    *(money(k) for k in ("open", "high", "low", "close", "pre_close", "volume", "amount")),
+    boolean("is_suspended"),
+    txt("content_fingerprint", nullable=False),
+    txt("relation", nullable=False),
+    CheckConstraint("relation IN ('confirms','revises')", name="relation"),
+    ts("base_fetched_at", nullable=False),
+    ts("fetched_at", nullable=False),
+    Column("recorded_at", DateTime(timezone=True), nullable=False,
+           server_default=text("clock_timestamp()")),
+    CheckConstraint(
+        "base_fetched_at < ((trade_date + TIME '17:10') AT TIME ZONE 'Asia/Shanghai') AND "
+        "fetched_at >= ((trade_date + TIME '17:10') AT TIME ZONE 'Asia/Shanghai')",
+        name="finality",
+    ),
+    uuid_col("pipeline_run_id"),
+    uuid_col("outbox_id"),
+    uuid_col("receipt_id"),
+    UniqueConstraint("code", "trade_date", "adj_type", "source", "source_licence_id",
+                     name="uq_daily_final_owned"),
+    Index("uq_daily_final_offline", "code", "trade_date", "adj_type", "source",
+          unique=True, postgresql_where=text("source_licence_id IS NULL")),
+    schema=MARKET,
 )
 
 # 契约 §3.3、§3.4 的字段与主键为约定（未验证）；两张表均不建 hypertable。

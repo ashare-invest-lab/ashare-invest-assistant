@@ -392,6 +392,13 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
                         tick_benchmark(shared_engine, core, clock=lambda: dt.datetime.now(dt.UTC))
                     except Exception as exc:  # noqa: BLE001 - preserve worker heartbeat
                         logging.warning("benchmark close tick failed: %s", type(exc).__name__)
+                    if getattr(settings, "vendor_adjustment_enabled", False):
+                        from app.ingest.horizon_vendor_schedule import tick as tick_adjustment
+
+                        try:
+                            tick_adjustment(shared_engine, core, settings, pause=heartbeat_wait)
+                        except Exception as exc:  # noqa: BLE001 - isolate close tasks.
+                            logging.warning("vendor adjustment tick failed: %s", type(exc).__name__)
                 if core is not None:
                     from app.ingest.personal_minute_close import tick as tick_minutes
 
