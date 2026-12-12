@@ -15,9 +15,9 @@
 ## 二、在途（`SYNC-1212E` 按裁定照原计划收尾；其余新单已冻结）
 | 席位（窗格） | 模型 | 当前单号与状态 | 做到哪步 → 下一步 | 预计完成 |
 |---|---|---|---|---|
-| `ai.0`（`%67`） | Codex `gpt-6.2-sol` | `SYNC-1212E-BIND-EA9A9C2B` | 正绑定 `target.sha=ea9a9c2b5cda2c3d681dd7393bd342a80a004cd2` 并核 `--plan` → 等 `main@ea9a9c2b`（`ci 49002283845`＋`sec 49002283851`）双绿后，紧随 5 分钟连续聚合刷新点现取 `0600` `pg_dump` 并执行 `cutover.sh forward --apply`（迁 `0062`） | `~10:32 MST` |
+| `ai.0`（`%67`） | Codex `gpt-6.2-sol` | `SYNC-1212E`（已绑 `ea9a9c2b` 候双绿） | `target.sha=ea9a9c2b` 已绑 `0600`（`PREP-PASS`）→ 等 `main@ea9a9c2b`（`ci 49002283845`＋`sec 49002283851`）双绿后，紧随 5 分钟连续聚合刷新点现取 `0600` `pg_dump` 并执行 `cutover.sh forward --apply`（迁 `0062`） | `~10:32 MST` |
 | `ai.1`（`%2`） | Claude（GLM） | 已交单待命（冻结） | 已交 `E FIX2` 走查脚本终验 `PASS` 及 `xcheck-s2-qfq-zero-ai1.md`（`BLOCK`，抓出 S2-T 19 格前置）→ 冻结候新组长 | 已回执 |
-| `ai.2`（`%3`） | Kimi K3.1 Pro（`12%`） | `8080-XCHECK-POSTCUTOVER-PROBE-AI4-KIMI-1212` | 离线复核 `ai.4` 切树后只读探针 `xcheck-cutover-probe-ai4.{md,sh,py}` → 回执后冻结待命 | `~10:15 MST` |
+| `ai.2`（`%3`） | Kimi K3.1 Pro（`15%`） | 已交单待命（冻结） | 已交 `xcheck-probe-ai4-kimi.md`（`PASS`，非作者核过 `ai.4` 切树后 `0062` 只读探针）→ 冻结候新组长 | 已回执 |
 | `ai.3`（`%4`） | mcode M4（`15%`） | `SYNC-1212E` 走查候命 | 已预读 `done/SYNC-1212E/walk-prep-kimi.md`（`E FIX2`）→ `ai.0` 切完且 `ai.4` 非登录探针通过后，实跑 `boliu` 登录态走查出 `walkthrough-ai3.md` | 切树后 3 分钟（`~10:35 MST`） |
 | `ai.4`（`%6`） | Codex `gpt-6.3-astra high` | `SYNC-1212E` 探针候命 | 已预构建镜像 `2469d8eb`（`Kimi` `PASS`）与非登录只读探针（离线 `38/38` `PREP-PASS`）→ 切完清 `stack-busy` 当秒先跑探针出 `xcheck-cutover-ai4.md` | 切树后 1 分钟（`~10:33 MST`） |
 | `ai.6`（`%62`） | opencode DeepSeek V4.1 | `CI-WATCH-MAIN-EA9A9C2B-AI6` | 盯收官 `origin/main@ea9a9c2b` 双流（`ci 49002283845`＋`secret-scan 49002283851`）至 `completed/success`（红灯转 `ai.3`） | `~10:30 MST` |
