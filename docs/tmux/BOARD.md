@@ -925,3 +925,5 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 10:50 MST｜SYNC-1212E-APPLY-AI0-1212｜PASS｜10:49:30 MST 完成 8080@e879adf01ab62d0be7f0c9259a5a359baa254c36（main ea9a9c2b、树 15ce7680、0062），备份水位一致，8/8 健康、9/9 HTTP 200、外呼增量 0、busy=0。ai.4 已收非登录核验令，登录仍冻结。｜done/SYNC-1212E/result.md
 - 2026-12-12 10:51 MST｜8080-XCHECK-SYNC1212E-CUTOVER-AI4-1212｜PASS｜10:50:37 MST 非登录探针核 8080@e879adf0、双亲、镜像、0062 权限与双触发器、回执 4/4 通过，切换与探针外呼增量均 0。随后放行 ai.3 E FIX2，ai.1 待核脱敏走查结论。｜done/SYNC-1212E/xcheck-cutover-ai4.md
 - 2026-12-12 10:51 MST｜S2-19BARS-READINESS-AI0／IDXUNIT-SZ2-XCHECK-AI4-1212｜WIP｜ai.0 只做 S2 执行条件离线核对，ai.4 仅在 ai.3 提交两指数报告后离线复核，均不动运行树、不开关、不外呼。
+- 2026-12-12 10:53 MST｜SYNC-1212E-WALK-FIX2｜BLOCK｜8080@e879adf0 首跑 signals 缺必填参数返回 400，SIG、G1/G2/G4 未跑完。ai.3 与 ai.8 对齐 ea9a9c2b 路由，ai.1 复核；退回 1 次，只许补缺参，原断言复跑一次。｜错题 #82
+- 2026-12-12 10:53 MST｜8080-GAP1-S2-19BARS-READINESS-AI0｜BLOCK｜当前卡没有证明跨批次累计上限和停止后无待发余页。未执行、未签卡；ai.0 离线核单页串行可行性与全池拒绝边界，等 ai.2 完整反证后一次汇总。｜done/8080-GAP1-1212/s2-19bars-readiness-ai0.md
