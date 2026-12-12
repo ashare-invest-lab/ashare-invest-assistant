@@ -950,3 +950,5 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 11:16 MST｜S2-19BARS-PROTECTION-AI0｜BLOCK｜首席核数 19 格中确定保护 6、未知 4、未命中 9；初筛 12 格中 2 格旧父链已可证。未知 4 格现有证据未能闭合，整批停，ai.2 独立核对中。｜done/8080-GAP1-1212/s2-19bars-protection-ai0.md
 - 2026-12-12 11:17 MST｜S2-19BARS-PREFLIGHT-XCHECK-AI2｜BLOCK｜ai.2 在 11:16 MST 对 ea9a9c2b 同口径独立复算，确定保护 6＋未知 4＋未命中 9，与 ai.0 终数一致。初筛 12 格中 2 格经父链校验消除，最终跳过 10 格、未知 3 日；不拆余下 9 格，实发 0/19，未入队。结论已直报并核送达。｜done/8080-GAP1-1212/xcheck-s2-19bars-protection-ai2.md
 - 2026-12-12 11:17 MST｜ANN-EMPTY-AI4｜WIP｜8080@e879adf0 公告请求、成功、原包均 0，未到常规采集窗口；读口已接通，不能推断真实无公告。ai.4 修复无有效回执、已核空包、筛选空三态误示 0 条，ai.2 反证，禁改采集及 F23。｜done/IDLE-FILL-1212/ann-root-ai4.md
+- 2026-12-12 11:19 MST｜FOCUS-GAPS-AI3｜退回补证 1 次｜初稿 DONE 只核终端 focus，不代表 /today 内容。ai.3 按 nav.ts 和 TodayPage.tsx 补 /today 与 /suggestions 既有本机只读页面提示、数据源与脱敏计数，ai.2 非作者复核。｜错题 #86，done/IDLE-FILL-1212/focus-gaps-ai3.md
+- 2026-12-12 11:19 MST｜ANN-EMPTY-AI4｜未采｜11:16 MST 现有证据显示首个常规首采槽为 12-14 03:05 MST，窗口前没有可供读取的回执，不能宣称实际无公告；首采仍取决于授权及前置条件。仅修正空态提示。｜done/IDLE-FILL-1212/ann-root-ai4.md

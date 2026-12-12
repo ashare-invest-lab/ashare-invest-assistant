@@ -99,3 +99,4 @@
 83. S2 19 格首稿允许换标识重试，只在事后统计总量，漏掉全池拒绝可能不产生任务｜累计上限可能被突破，静默拒绝不能及时停发｜发前核同一预算、计入未知和在途、逐页结清且禁止重试；无任务时须判明前置条件、全池拒绝与当班处置｜`done/8080-GAP1-1212/{s2-19bars-readiness-ai0,xcheck-s2-19bars-ai2}.md`。
 84. 深成指旧比对的相对差小于 10⁻⁹ 被解读为绝对差不足 1 元且出自舍入｜可能据弱证据放宽精度｜按公开值约 8623 亿元换算，现有界限只到约 862 元，绝对差和成因仍未知；报告须区分零命中、多解与不同口径，核查时间按实际记｜2026-12-12 10:59 MST，`done/8080-FULLAUDIT-1212/idxunit-sz2-ai3.md`。
 85. S2 修订卡把替换终态简写成单个字段，且离线样例未覆盖本机历史记录缺页账的情形｜直接套用会误验审计结果，遇既往尝试范围不明也无法放行｜读写前先核目标集历史保护；验收对照 `ea9a9c2b:src/backend/app/marketdata/daily_bars.py`，每个替换 ID 须恰有一个 `kind=replace_result` 且 `value=committed` 终态｜`done/8080-GAP1-1212/{xcheck-s2-19bars-zero-ai2,s2-19bars-preflight-ai0}.md`。
+86. `FOCUS-GAPS-AI3` 初稿以终端行的 focus 标记计数代替“今日关注”页面｜不能说明 /today 上哪些提示仍缺，容易误报整页为空｜先从导航映射到页面，再逐项查请求、组件和缺失键；已有本机只读接口与新增对外端点分别判断｜`ea9a9c2b:src/frontend/src/app/nav.ts:4,6`、`src/frontend/src/pages/today/TodayPage.tsx:28`。
