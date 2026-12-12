@@ -233,6 +233,7 @@ function RegimePanel({ m }: { m: MarketOverview }) {
   const r = m.regime_position_range;
   const lo = r ? Number(r.min_pct) : null;
   const hi = r ? Number(r.max_pct) : null;
+  const regimeGap = m.gaps.find((g) => g.key === 'market.regime');
   return (
     <section className="panel side-panel" data-testid="regime-panel">
       <div className="panel-head"><span className="panel-title">大盘状态</span></div>
@@ -241,6 +242,16 @@ function RegimePanel({ m }: { m: MarketOverview }) {
           市场状态 <b>{m.regime ? (labelOf(REGIME, m.regime) ?? '未知') : '—'}</b>
           <span className="muted small">　{r ? `参考仓位区间 ${fmtNum(lo, 0)}–${fmtNum(hi, 0)}%` : '参考仓位区间暂不可用'}</span>
         </div>
+        <div className="small" data-testid="market-regime-notices" style={{ marginTop: 6 }}>
+          <Tag color="warning">参数未验证｜仅供展示</Tag>
+          <Tag color="warning">宽度阈值 0.50 / 0.40（参数未验证）</Tag>
+          <Tag>工程覆盖保护门槛（95%，参数未验证）</Tag>
+        </div>
+        {regimeGap ? (
+          <div className="muted small" data-testid="market-regime-gap" style={{ marginTop: 4 }}>
+            缺口：{regimeGap.message}
+          </div>
+        ) : null}
         {r ? (
           <div className="regime-bar" title="参考仓位区间（规则信号，非操作指令）">
             <div className="band" style={{ left: `${lo}%`, width: `${hi! - lo!}%` }} />

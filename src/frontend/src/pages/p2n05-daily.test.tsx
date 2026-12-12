@@ -258,6 +258,8 @@ it('日报F25未知不沿用range/仓位区间或声称震荡，不给缺收盘�
   renderAt(`/daily-reports/${REPORT_DATE}`);
   const account = await screen.findByTestId('report-account'); expect(within(account).queryByRole('img')).not.toBeInTheDocument();
   expect(account).toHaveTextContent('参考仓位区间：缺失');
+  expect(within(account).getByText('参数未验证｜仅供展示')).toBeVisible();
+  expect(within(account).getByText('工程覆盖保护门槛（95%，参数未验证）')).toBeVisible();
   for (const stock of data.stocks.filter((s) => s.close === null)) expect(stock.highlights.every((h) => !h.text.includes('收盘 '))).toBe(true);
 });
 

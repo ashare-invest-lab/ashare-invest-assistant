@@ -333,6 +333,8 @@ it('G11 混合当日运行缺口与 已接入 3B 与 3C/3D 待接入特征占位
     { key: 'f.market_regime_idx', reason: 'no_source' as const, message: '沪深300指数历史预热不足' },
     stockGap('999991.SH', 'technical.f.close_qfq', '六维事实缺口：adjust_not_run'),
     stockGap('999991.SH', 'fundamental.f.np_yoy_latest', unavailable),
+    // G1 已接通生产口：f.market_regime 移出待接入白名单，归入当日运行缺口
+    stockGap('999991.SH', 'sector_market.f.market_regime', unavailable),
     stockGap('999991.SH', 'news.f.ann_risk_count_10d', unverified),
   ];
   const suspendedGap = stockGap('999992.SH', 'bars', '合成停牌说明', 'suspended');
@@ -347,11 +349,8 @@ it('G11 混合当日运行缺口与 已接入 3B 与 3C/3D 待接入特征占位
   runtimeGaps.push(stockGap('999991.SH', 'capital.f.main_net_20d', unverified));
   runtimeGaps.push(stockGap('999992.SH', 'capital.f.main_net_20d', unverified));
   const plannedGaps = [
-    // 3C (2 keys)
     stockGap('999991.SH', 'sector_market.f.ind_rs20', unverified),
     stockGap('999991.SH', 'sector_market.f.sw_l1', unverified),
-    // 3D (1 key)
-    stockGap('999991.SH', 'sector_market.f.market_regime', unavailable),
   ];
   const allGaps = [...runtimeGaps, ...valuationGaps, suspendedGap, ...plannedGaps];
   await mount(report([stock()], { gaps: allGaps }));
@@ -361,10 +360,10 @@ it('G11 混合当日运行缺口与 已接入 3B 与 3C/3D 待接入特征占位
   const alert = within(alertEl);
   expect(alert.getByText('数据缺口 20 项（缺失不臆测；相关维度标为“未知”）')).toBeVisible();
   expect(alert.getByTestId('report-gap-runtime-summary')).toHaveTextContent(
-    '当日运行缺口 17 项 · 涉及 3 只股票 · 日线 4 项 · 策略装配 1 项 · 市场 1 项 · 六维事实 11 项',
+    '当日运行缺口 18 项 · 涉及 3 只股票 · 日线 4 项 · 策略装配 1 项 · 市场 1 项 · 六维事实 12 项',
   );
   expect(alert.getByTestId('report-gap-planned-summary')).toHaveTextContent(
-    '未立项/待接入特征占位 3 项 · 涉及 1 只股票（申万行业 / 综合环境尚未接入生产源，默认折叠，不计为已就绪） · 另有停牌说明 1 项（不计入缺口）',
+    '未立项/待接入特征占位 2 项 · 涉及 1 只股票（申万行业尚未接入生产源，默认折叠，不计为已就绪） · 另有停牌说明 1 项（不计入缺口）',
   );
 
   const details = alert.getByTestId('report-gap-details');
@@ -383,6 +382,7 @@ it('G11 混合当日运行缺口与 已接入 3B 与 3C/3D 待接入特征占位
   expect(runtimeTier.getByRole('region', { name: '基本面' })).toBeVisible();
   expect(runtimeTier.getByRole('region', { name: '停牌说明' })).toBeVisible();
   expect(runtimeTier.getByText('stocks.999991.SH.fundamental.f.np_yoy_latest')).toBeVisible();
+  expect(runtimeTier.getByText('stocks.999991.SH.sector_market.f.market_regime')).toBeVisible();
   expect(runtimeTier.getByText('f.market_regime_idx')).toBeVisible();
   expect(runtimeTier.getByText('stocks.999991.SH.news.f.ann_risk_count_10d')).toBeVisible();
   for (const gap of valuationGaps) expect(runtimeTier.getByText(gap.key)).toBeVisible();
@@ -390,9 +390,11 @@ it('G11 混合当日运行缺口与 已接入 3B 与 3C/3D 待接入特征占位
   const plannedTier = alert.getByTestId('report-gap-tier-planned');
   expect(plannedTier).not.toHaveAttribute('open');
   expect(within(plannedTier).queryByText('stocks.999991.SH.fundamental.f.pe_ttm_pit')).toBeNull();
+  expect(within(plannedTier).queryByText('stocks.999991.SH.sector_market.f.market_regime')).toBeNull();
+  expect(within(plannedTier).getByText('stocks.999991.SH.sector_market.f.ind_rs20')).not.toBeVisible();
   expect(runtimeTier.getByText('stocks.999991.SH.capital.f.main_net_20d')).toBeVisible();
 
-  await userEvent.click(within(plannedTier).getByText('查看未立项/待接入特征占位（3 项 · 1 只股票 · 尚未接入生产源）'));
+  await userEvent.click(within(plannedTier).getByText('查看未立项/待接入特征占位（2 项 · 1 只股票 · 尚未接入生产源）'));
   expect(plannedTier).toHaveAttribute('open');
   for (const name of ['待接入 · 板块与大盘']) {
     expect(within(plannedTier).getByRole('region', { name })).toBeVisible();
@@ -404,7 +406,7 @@ it('G11 混合当日运行缺口与 已接入 3B 与 3C/3D 待接入特征占位
 
 it('仅有待接入特征占位且无运行缺口时，仍保留总缺口数并明确提示运行链无缺口', async () => {
   const gaps = [
-    stockGap('999991.SH', 'sector_market.f.market_regime', '六维事实缺口：source_unavailable'),
+    stockGap('999991.SH', 'sector_market.f.sw_l1', '六维事实缺口：unit_identity_or_frozen_producer_unverified'),
     stockGap('999991.SH', 'sector_market.f.ind_rs20', '六维事实缺口：unit_identity_or_frozen_producer_unverified'),
   ];
   await mount(report([stock()], { gaps }));
@@ -420,6 +422,7 @@ it('禁止将运行故障或已接入特征误折入二级待接入折叠区', a
   for (const key of ['f.pe_ttm_pit', 'f.pb_pit', 'f.roe_ttm_pit', 'f.debt_ratio_pit', 'f.ocf_to_np_ttm_pit']) {
     expect(isPlannedFeatureGap('fundamental', key, 'no_source', '六维事实缺口：source_unavailable')).toBe(false);
   }
+  expect(isPlannedFeatureGap('sector_market', 'f.market_regime', 'no_source', '六维事实缺口：source_unavailable')).toBe(false);
   expect(isPlannedFeatureGap('fundamental', 'f.pe_ttm_pit', 'no_source', '六维事实缺口：financial_pit_receipt_unavailable')).toBe(false);
   expect(isPlannedFeatureGap('fundamental', 'f.pe_ttm_pit', 'upstream_error', '六维事实缺口：source_unavailable')).toBe(false);
   expect(isPlannedFeatureGap('fundamental', 'f.pb_pit', 'quota_deferred', '六维事实缺口：source_unavailable')).toBe(false);
@@ -438,6 +441,7 @@ it('禁止将运行故障或已接入特征误折入二级待接入折叠区', a
     { key: 'f.market_regime_idx', reason: 'no_source' as const, message: unavailable },
     stockGap('999991.SH', 'sector_market.f.market_regime_idx', unavailable),
     stockGap('999991.SH', 'capital.f.main_net_20d', unavailable),
+    stockGap('999991.SH', 'sector_market.f.market_regime', unavailable),
     stockGap('999991.SH', 'sector_market.f.market_regime', '六维事实缺口：upstream_null_reason'),
   ];
   const sentinelPlanned = stockGap(
@@ -448,16 +452,44 @@ it('禁止将运行故障或已接入特征误折入二级待接入折叠区', a
   await mount(report([stock()], { gaps: [...nonPlannedRuntimeGaps, sentinelPlanned] }));
 
   const alert = within(screen.getByTestId('report-gaps'));
-  expect(alert.getByTestId('report-gap-runtime-summary')).toHaveTextContent('当日运行缺口 8 项');
+  expect(alert.getByTestId('report-gap-runtime-summary')).toHaveTextContent('当日运行缺口 9 项');
   expect(alert.getByTestId('report-gap-planned-summary')).toHaveTextContent('未立项/待接入特征占位 1 项 · 涉及 1 只股票');
-  await userEvent.click(alert.getByText('查看全部 9 项缺口与来源说明'));
+  await userEvent.click(alert.getByText('查看全部 10 项缺口与来源说明'));
 
   const runtimeTier = within(alert.getByTestId('report-gap-tier-runtime'));
   const plannedTier = within(alert.getByTestId('report-gap-tier-planned'));
   for (const gap of nonPlannedRuntimeGaps) {
-    expect(runtimeTier.getByText(gap.key)).toBeVisible();
+    expect(runtimeTier.getAllByText(gap.key)[0]).toBeVisible();
     expect(plannedTier.queryByText(gap.key)).toBeNull();
   }
   expect(plannedTier.getByText(sentinelPlanned.key)).toBeInTheDocument();
   expect(runtimeTier.queryByText(sentinelPlanned.key)).toBeNull();
+});
+
+it('日报大盘环境在有账户与无账户、已知与缺数时均常显双未验证提示', async () => {
+  await mount(report([stock()], {
+    account: null,
+    market: { regime: 'uptrend', regime_position_range: { min_pct: '60', max_pct: '90' }, breadth: null, summary: [] },
+  }));
+  const noAcctRegime = screen.getByTestId('report-market-regime');
+  expect(screen.getByTestId('report-no-account')).toBeVisible();
+  expect(noAcctRegime).toBeVisible();
+  expect(noAcctRegime).toHaveTextContent('上行');
+  expect(noAcctRegime).toHaveTextContent('参考仓位区间 60–90%');
+  expect(noAcctRegime).toHaveTextContent('参数未验证｜仅供展示');
+  expect(noAcctRegime).toHaveTextContent('工程覆盖保护门槛（95%，参数未验证）');
+});
+
+it('缺证时在大盘结论旁直显归档 market.gaps 明细，顶层只含市场合并项', async () => {
+  const message = '前一开市日缺少可证宽度';
+  await mount(report([stock()], {
+    gaps: [{ key: 'market', reason: 'no_source', message: '市场数据不足' }],
+    market: {
+      regime: null, regime_position_range: null, breadth: null, summary: [],
+      gaps: [{ key: 'market.regime', reason: 'no_source', message }],
+    },
+  }));
+  expect(screen.getByTestId('report-regime-gap')).toBeVisible();
+  expect(screen.getByTestId('report-regime-gap')).toHaveTextContent(message);
+  expect(screen.getByText('宽度阈值 0.50 / 0.40（参数未验证）')).toBeVisible();
 });
