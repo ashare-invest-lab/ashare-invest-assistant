@@ -359,3 +359,71 @@ def test_creation_clock_alone_keeps_live_quantity_but_not_frozen_valuation(rows,
     assert live.cash is live.cash_available is live.total is live.pnl_day is None
     frozen = value_account(conn, rows.owner, aid, fixture.DAY, clock.now, final_cut=late)
     assert not frozen.positions and frozen.cash is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param({}, id="matched"),
+        pytest.param({"trade_time": "14:41:00"}, id="wrong-time"),
+        pytest.param({"qty": "101"}, id="wrong-quantity"),
+        pytest.param({"amount": None}, id="both-amounts-missing"),
+        pytest.param({"fee_total": "2"}, id="wrong-fee-total"),
+        pytest.param({"price": "not-decimal"}, id="invalid-decimal"),
+    ],
+)
+def test_last_trade_balance_requires_complete_broker_receipt(rows, clock, change):
+    # 会让它失败的错误实现：只核末余额，接受缺失成交额、矛盾手续费或畸形数值。
+    from app.importing.account_evidence import read_cash
+
+    stamp = fixture.slice1.at(fixture.DAY, "14:40")
+    batch, trade = uuid4(), uuid4()
+    rows.conn.execute(insert(import_batches).values(
+        id=batch, account_id=rows.account, user_id=rows.owner, status="committed",
+        kind="trades", created_at=stamp, committed_at=stamp,
+    ))
+    rows.conn.execute(insert(trades).values(
+        id=trade, account_id=rows.account, user_id=rows.owner, source="import",
+        import_batch_id=batch, import_row_no=1, created_at=stamp,
+        security_code=CODE, side="buy", trade_date=fixture.DAY, traded_at=stamp,
+        quantity=100, price=11, amount=change.get("amount", 1100), commission=1,
+        net_amount=-1101, cash_balance_after=8899,
+    ))
+    receipt = {
+        "trade_date": str(fixture.DAY), "trade_time": "14:40:00", "security_code": CODE,
+        "side": "buy", "qty": "100", "price": "11", "amount": "1100", "_commission": "1",
+        "fee_total": "1", "net_amount": "-1101", "_balance": "8899",
+    }
+    rows.conn.execute(insert(import_rows).values(
+        batch_id=batch, committed_trade_id=trade, kind="trade", status="ok", row_no=1,
+        normalized=receipt | change,
+    ))
+    cash = read_cash(rows.conn, rows.account, None, clock.now)
+    assert cash.available is None
+    if change:
+        assert cash.balance is cash.as_of is None
+        assert cash.missing == "末笔交割单缺少唯一匹配的券商原收据。"
+    else:
+        assert cash.balance == 8899 and cash.as_of == stamp and cash.missing is None
+
+
+def test_cash_snapshot_requires_batch_committed_by_cutoff(rows, clock):
+    # 会让它失败的错误实现：仅比较快照自身时间，提前采信截点后才提交的批次。
+    from datetime import timedelta
+
+    from app.importing.account_evidence import read_cash
+    from app.importing.pipeline import live_snapshots
+    from sqlalchemy import literal
+
+    snap = rows.conn.execute(
+        live_snapshots(rows.account).add_columns(literal(False).label("assumed_time"))
+    ).one()
+    rows.conn.execute(
+        import_batches.update().where(import_batches.c.id == snap.import_batch_id)
+        .values(committed_at=clock.now)
+    )
+    early = read_cash(rows.conn, rows.account, snap, clock.now - timedelta(microseconds=1))
+    assert early.balance is early.available is early.as_of is None
+    assert early.missing == "余额快照的归属或可见时点无法核实。"
+    current = read_cash(rows.conn, rows.account, snap, clock.now)
+    assert current.balance == snap.cash_balance and current.as_of == snap.as_of
