@@ -916,3 +916,6 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 10:45 MST｜1214-EVIDENCE-INDEX-AI6｜PARTIAL｜四项已有路径，12-14 实产未到验收窗；索引错引 1c 早期 BLOCK，已退回 1 次补后续 PASS 与板块调度入口，见错题 #80。｜done/SYNC-1212E/1214-evidence-index-ai6.md
 - 2026-12-12 10:45 MST｜S2-19BARS-XCHECK-AI2-1212｜PREP-PASS｜反证清单已收，未签执行。已要求 ai.1/ai.2 以 ea9a9c2b 核源码，编排分支仅作裁定来源；全池复验零残余、替换同事务、超额或 refuse 即停。｜done/8080-GAP1-1212/xcheck-s2-19bars-ai2.md
 - 2026-12-12 10:46 MST｜1214-EVIDENCE-INDEX-AI6 补证｜PARTIAL｜1c 先前阻断已由后续执行及复核 PASS 取代。已核 ea9a9c2b 的 ingest.py:397–400、sector_close.py:23,233 和 benchmark_close.py:54，四项路径齐，12-14 实产均待验。续派 ai.6 只据双板汇总 #968–983 评审耗时和退回。｜done/SYNC-1212E/1214-evidence-index-ai6.md
+- 2026-12-12 10:48 MST｜SYNC-1212E-APPLY-AI0-1212｜WIP｜10:45:53 MST 刷新后已取新备，10:47 MST 仍在校验，旧头 b4034395 的 busy=0 不放行。ai.0 预计校验通过约 10:49 MST 完成，保持先探针后登录。
+- 2026-12-12 10:48 MST｜8080-GAP1-S2-19BARS-PLAN-AI1-1212｜WIP｜ai.1 卡已落盘，已交 ai.2 在 ea9a9c2b 离线反证并核最终稿，未放行实发。｜done/8080-GAP1-1212/s2-19bars-plan-ai1.md
+- 2026-12-12 10:48 MST｜1214-REVIEW-TIMING-PREP-AI6｜DONE｜#968–983 初表已收，续补能精确计算的时长，区分波次记录和单张合入时间，缺失不外推。｜done/SYNC-1212E/review-timing-ai6.md
