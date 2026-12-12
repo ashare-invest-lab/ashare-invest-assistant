@@ -909,10 +909,61 @@ def test_t5_expanded_version_set_aggregates_and_daily_analysis_does_not_duplicat
     )
 
 
+def _check_signal_filters(world: World, owner: uuid.UUID, cfg: Settings, mixed: bool) -> None:
+    # 会让它失败的错误实现：失权状态在分页后才改写，漏项或串入过期页。
+    from types import SimpleNamespace
+
+    from app.api.v1 import candidate_signals as api
+    from app.common.pagination import PageParams
+    from app.schemas.enums import CandidateSignalState as State
+
+    auth = SimpleNamespace(user_id=owner)
+
+    def pages(state: State | None) -> list[dict[str, Any]]:
+        items = []
+        cursor = None
+        for _ in range(10):
+            page = api.list_signals(auth, world.engine, cfg, PageParams(1, cursor), state)
+            if not page["items"]:
+                assert not cursor and not page["next_cursor"]
+                return items
+            item, = page["items"]
+            assert state is None or item["state"] == state
+            assert api.get_signal(item["id"], auth, world.engine) == item
+            items.append(item)
+            cursor = page["next_cursor"]
+            if not cursor:
+                assert len({r["id"] for r in items}) == len(items)
+                return items
+        pytest.fail("candidate cursor did not terminate")
+
+    with world.engine.connect() as conn:
+        expected = list(conn.scalars(
+            select(candidate_signals.c.id).where(candidate_signals.c.user_id == owner)
+            .order_by(candidate_signals.c.created_at.desc(), candidate_signals.c.id.desc())
+        ))
+    initial = pages(None)
+    assert [r["id"] for r in initial] == expected
+    shadow = [r for r in initial if r.get("shadow_research")]
+    formal = [r for r in initial if not r.get("shadow_research")]
+    assert len(shadow) >= 2 and bool(formal) == mixed
+    assert all(r["state"] == "expired" for r in shadow)
+    with world.monkeypatch.context() as m:
+        m.setattr("app.config.get_settings", lambda: world.settings)
+        revoked = pages(None)
+        assert [r["id"] for r in revoked] == expected
+        assert [r for r in revoked if not r.get("shadow_research")] == formal
+        assert pages(State.BLOCKED) == [
+            r for r in revoked if r.get("shadow_research") or r["state"] == "blocked"
+        ]
+        assert pages(State.EXPIRED) == [r for r in formal if r["state"] == "expired"]
+    assert pages(State.EXPIRED) == [r for r in initial if r["state"] == "expired"]
+
+
 @pytest.mark.parametrize("prior_formal", [False, True])
 def test_shadow_owned_card_evaluation(world: World, prior_formal: bool) -> None:
     # 会让它失败的错误实现：假卡空规则通过授权，清仓未补挂，或用未来余额计算仓位。
-    from app.api.v1.candidate_signals import signal_out
+    from app.api.v1.candidate_signals import _owned_signal_query, signal_out
     from app.api.v1.instances import instance_out
     from app.cli.seed_shadow_strategies import (
         disable_shadow_strategies,
@@ -1149,6 +1200,16 @@ def test_shadow_owned_card_evaluation(world: World, prior_formal: bool) -> None:
             return result
 
         world.monkeypatch.setattr(daily, "evaluate_payload", capture)
+        from sqlalchemy import event
+        from sqlalchemy.sql.dml import Insert
+
+        # Set synthetic deadlines on insert, leaving immutable archived rows intact.
+        def deadline(conn, stmt, multiparams, params, execution_options):
+            if isinstance(stmt, Insert) and stmt.table is candidate_signals:
+                stmt = stmt.values(valid_until=SLOT + dt.timedelta(hours=1))
+            return stmt, multiparams, params
+
+        event.listen(conn, "before_execute", deadline, retval=True)
         run = daily.strategy_eval(conn, cfg, owner, DAY, "user", latest_policy(conn))
         assert run and len(results) == 6, (
             [r.get("reason") for r in run["receipts"]] if run else []
@@ -1190,12 +1251,22 @@ def test_shadow_owned_card_evaluation(world: World, prior_formal: bool) -> None:
                 .select_from(non_executable_reasons)
                 .where(non_executable_reasons.c.code == "STRATEGY_CONFLICT")
             )
-            return
-        sig = conn.execute(
-            select(
-                candidate_signals, candidate_signals.c.state.label("effective_state")
-            )
-        ).first()
+    from types import SimpleNamespace
+
+    from sqlalchemy import literal
+
+    world.monkeypatch.setattr(
+        "app.api.v1.candidate_signals.func",
+        SimpleNamespace(statement_timestamp=lambda: literal(SLOT + dt.timedelta(days=2))),
+    )
+    _check_signal_filters(world, owner, cfg, prior_formal)
+    if prior_formal:
+        return
+    with world.engine.begin() as conn:
+        def current():
+            return conn.execute(_owned_signal_query(conn, owner)).first()
+
+        sig = current()
         assert sig and signal_out(conn, sig)["shadow_research"]
         inst = conn.execute(
             select(strategy_instances).where(strategy_instances.c.id == sig.instance_id)
@@ -1207,8 +1278,6 @@ def test_shadow_owned_card_evaluation(world: World, prior_formal: bool) -> None:
         )
         sug = conn.execute(select(suggestions)).one()
         assert summary(sug, conn)["actions"][0]["shadow_research"]
-        from types import SimpleNamespace
-
         from app.api.v1 import suggestions as api
 
         assert not shadow_access(
@@ -1216,11 +1285,11 @@ def test_shadow_owned_card_evaluation(world: World, prior_formal: bool) -> None:
         )[1]
         with world.monkeypatch.context() as m:
             m.setattr("app.config.get_settings", lambda: world.settings)
-            assert signal_out(conn, sig)["state"] == "blocked"
+            assert signal_out(conn, current())["state"] == "blocked"
             assert summary(sug, conn)["executability_status"] == "blocked"
         disable_shadow_strategies(conn, owner)
         assert disable_shadow_strategies(conn, owner) == 0
-        assert signal_out(conn, sig)["state"] == "blocked"
+        assert signal_out(conn, current())["state"] == "blocked"
         assert view(sug, conn)["executability"]["status"] == "blocked"
         assert summary(sug, conn)["executability_status"] == "blocked"
 
