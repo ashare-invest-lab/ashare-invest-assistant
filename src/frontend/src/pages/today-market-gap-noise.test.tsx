@@ -458,6 +458,7 @@ describe('/market G1 F25 一级直显、BJ 二级折叠与 /today /market 双未
     expect(details.querySelectorAll('[data-reason="no_source"]')).toHaveLength(2);
     const regimePanel = screen.getByTestId('regime-panel');
     expect(within(regimePanel).getByText('参数未验证｜仅供展示')).toBeVisible();
+    expect(within(regimePanel).getByText('宽度阈值 0.50 / 0.40（参数未验证）')).toBeVisible();
     expect(within(regimePanel).getByText('工程覆盖保护门槛（95%，参数未验证）')).toBeVisible();
   });
 
@@ -501,6 +502,7 @@ describe('/market G1 F25 一级直显、BJ 二级折叠与 /today /market 双未
     const regNull = await screen.findByTestId('today-regime');
     expect(regNull).toHaveTextContent('大盘环境：未知');
     expect(within(regNull).getByText('参数未验证｜仅供展示')).toBeVisible();
+    expect(within(regNull).getByText('宽度阈值 0.50 / 0.40（参数未验证）')).toBeVisible();
     expect(within(regNull).getByText('工程覆盖保护门槛（95%，参数未验证）')).toBeVisible();
     v1.unmount();
 
@@ -514,6 +516,7 @@ describe('/market G1 F25 一级直显、BJ 二级折叠与 /today /market 双未
     expect(regKnown).toHaveTextContent('大盘环境：上行');
     expect(regKnown).toHaveTextContent('参考仓位区间 60–90%');
     expect(within(regKnown).getByText('参数未验证｜仅供展示')).toBeVisible();
+    expect(within(regKnown).getByText('宽度阈值 0.50 / 0.40（参数未验证）')).toBeVisible();
     expect(within(regKnown).getByText('工程覆盖保护门槛（95%，参数未验证）')).toBeVisible();
   });
 });

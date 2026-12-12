@@ -126,6 +126,7 @@ export function TodayPage() {
           {range ? <span className="muted">（参考仓位区间 {fmtNum(range.min_pct, 0)}–{fmtNum(range.max_pct, 0)}%，模板参数，不是指令）</span> : null}
           {' '}
           <Tag color="warning" data-testid="today-regime-unverified">参数未验证｜仅供展示</Tag>
+          <Tag color="warning">宽度阈值 0.50 / 0.40（参数未验证）</Tag>
           <Tag data-testid="today-regime-coverage">工程覆盖保护门槛（95%，参数未验证）</Tag>
         </span>
         <DataStatusTag status={t.market.data_status} />

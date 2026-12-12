@@ -97,6 +97,7 @@ class BenchmarkSeries:
     open_days: tuple[dt.date, ...]
     calendar_available_at: dt.datetime | None
     closes: dict[dt.date, BenchmarkPoint]
+    calendar_stamps: dict[dt.date, dt.datetime]
 
 
 def read_benchmark_series(
@@ -105,7 +106,7 @@ def read_benchmark_series(
     day: dt.date,
     cutoff: dt.datetime,
     *,
-    max_calendar_days: int = 240,
+    max_calendar_days: int | None = None,
 ) -> BenchmarkSeries:
     """Read continuous verified open days ending at ``day`` and same-licence CSI 300 closes.
 
@@ -126,13 +127,14 @@ def read_benchmark_series(
         .limit(max_calendar_days)
     ).all()
     if not cal_rows or cal_rows[0].date != day or not cal_rows[0].is_open:
-        return BenchmarkSeries(False, (), None, {})
+        return BenchmarkSeries(False, (), None, {}, {})
 
     audit = (
         _audited_calendar(get_settings().config_dir)
         if any(row.source is None for row in cal_rows)
         else None
     )
+    stamps: dict[dt.date, dt.datetime] = {}
     open_desc: list[dt.date] = []
     max_cal_at: dt.datetime | None = None
     prev_date: dt.date | None = None
@@ -148,13 +150,14 @@ def read_benchmark_series(
         )
         if cal_at is None:
             if row.date == day:
-                return BenchmarkSeries(False, (), None, {})
+                return BenchmarkSeries(False, (), None, {}, {})
             break
         if prev_date is not None and prev_date - row.date != dt.timedelta(days=1):
             break
         prev_date = row.date
         max_cal_at = cal_at if max_cal_at is None else max(max_cal_at, cal_at)
         if row.is_open:
+            stamps[row.date] = max_cal_at
             open_desc.append(row.date)
 
     open_days = tuple(reversed(open_desc))
@@ -215,7 +218,7 @@ def read_benchmark_series(
             projected_at=row.index_projected_at,
             bar_hash=row.bar_hash,
         )
-    return BenchmarkSeries(True, open_days, max_cal_at, closes)
+    return BenchmarkSeries(True, open_days, max_cal_at, closes, stamps)
 
 
 @dataclass(frozen=True)

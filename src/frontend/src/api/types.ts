@@ -358,6 +358,7 @@ export interface DailyReport extends Omit<DataStatusBlock, 'data_as_of'> {
   market: {
     regime: MarketRegime | null;
     regime_position_range: RegimePositionRange | null;
+    gaps?: Gap[];
     breadth: { up: number; down: number; limit_up: number; limit_down: number } | null;
     summary: TextWithEvidence[];
   };

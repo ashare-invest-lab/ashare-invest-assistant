@@ -477,3 +477,17 @@ it('日报大盘环境在有账户与无账户、已知与缺数时均常显双�
   expect(noAcctRegime).toHaveTextContent('参数未验证｜仅供展示');
   expect(noAcctRegime).toHaveTextContent('工程覆盖保护门槛（95%，参数未验证）');
 });
+
+it('缺证时在大盘结论旁直显归档 market.gaps 明细，顶层只含市场合并项', async () => {
+  const message = '前一开市日缺少可证宽度';
+  await mount(report([stock()], {
+    gaps: [{ key: 'market', reason: 'no_source', message: '市场数据不足' }],
+    market: {
+      regime: null, regime_position_range: null, breadth: null, summary: [],
+      gaps: [{ key: 'market.regime', reason: 'no_source', message }],
+    },
+  }));
+  expect(screen.getByTestId('report-regime-gap')).toBeVisible();
+  expect(screen.getByTestId('report-regime-gap')).toHaveTextContent(message);
+  expect(screen.getByText('宽度阈值 0.50 / 0.40（参数未验证）')).toBeVisible();
+});

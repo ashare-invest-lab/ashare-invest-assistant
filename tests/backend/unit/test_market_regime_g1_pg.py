@@ -1,6 +1,5 @@
 """Isolated PG16 + deterministic tests for 8080-3C3D-G1 F24/F25 market regime."""
 
-# ruff: noqa: S101
 from __future__ import annotations
 
 import datetime as dt
@@ -17,11 +16,6 @@ import psycopg
 import pytest
 from alembic import command
 from alembic.config import Config
-from psycopg import sql
-from pydantic import ValidationError
-from sqlalchemy import Connection, create_engine, delete, func, insert, select, update
-from sqlalchemy.engine import Engine, make_url
-
 from app.aggregates.market_overview import build_market_overview
 from app.aggregates.models import MarketClock, Range
 from app.config import Settings
@@ -56,6 +50,10 @@ from app.reports.market_regime import (
 from app.reports.models import ArchivedReport
 from app.risk.evaluation import current as evaluate_risk
 from app.schemas.enums import EpistemicType, MarketRegime, MarketSession
+from psycopg import sql
+from pydantic import ValidationError
+from sqlalchemy import Connection, create_engine, delete, func, insert, select, update
+from sqlalchemy.engine import Engine, make_url
 
 SH_CODES = ("999991.SH", "999992.SH")
 SZ_CODES = ("999993.SZ", "999994.SZ")
@@ -199,6 +197,11 @@ def _seed_snapshot_batch(
                 "shares_per_unit": "100",
                 "dm": code,
                 "p": str(price),
+                "pc": str(item.get("pct_change", "2.85")),
+                "v": "2",
+                "l": "10",
+                "h": "11",
+                "cje": "2160",
                 "t": ts.isoformat() if isinstance(ts, dt.datetime) else str(ts),
                 "yc": "10.50",
             }
@@ -266,7 +269,7 @@ def _seed_full_uptrend_fixture(
     idx_pairs = [
         (
             d,
-            close_fn(i) if callable(close_fn) else Decimal("3000") + Decimal(i * 10),
+            close_fn(i) if callable(close_fn) else Decimal(3000) + Decimal(i * 10),
         )
         for i, d in enumerate(days)
     ]
@@ -278,7 +281,7 @@ def _seed_full_uptrend_fixture(
         else set(SH_CODES + SZ_CODES)
     )
     hist_rows = []
-    for d in days[-25:-1]:
+    for d in days[-27:-1]:
         for code in SH_CODES + SZ_CODES:
             close_val = Decimal("10.50") if code in adv_set else Decimal("9.50")
             hist_rows.append(
@@ -350,7 +353,7 @@ def test_g1_pure_series_rules_thresholds_confirmation_and_rejects_boundaries() -
         for d in days[-21:]
     }
     # Index 44 closes rejected; 45 closes accepted; 19/20 index rejected; missing target index rejected.
-    idx_44 = {d: Decimal("3000") + Decimal(i) for i, d in enumerate(days[-44:])}
+    idx_44 = {d: Decimal(3000) + Decimal(i) for i, d in enumerate(days[-44:])}
     r44 = evaluate_from_series(days, idx_44, b_ok, target_day=days[-1])
     assert r44.regime is None and r44.position_range is None
     assert r44.gap_message and "44/45" in r44.gap_message and DISPLAY_NOTICE in r44.gap_message
@@ -359,17 +362,17 @@ def test_g1_pure_series_rules_thresholds_confirmation_and_rejects_boundaries() -
     with pytest.raises(ValueError, match="missing_market_regime_evidence"):
         r44.evidence("market")
 
-    idx_45 = {d: Decimal("3000") + Decimal(i * 10) for i, d in enumerate(days[-46:])}
+    idx_45 = {d: Decimal(3000) + Decimal(i * 10) for i, d in enumerate(days[-46:])}
     r45 = evaluate_from_series(days, idx_45, b_ok, target_day=days[-1])
     assert r45.regime == MarketRegime.UPTREND
     assert r45.summary_meta["index_ma60_valid"] == 46
 
-    idx_45_exact = {d: Decimal("3000") + Decimal(i * 10) for i, d in enumerate(days[-45:])}
+    idx_45_exact = {d: Decimal(3000) + Decimal(i * 10) for i, d in enumerate(days[-45:])}
     r45_single = evaluate_from_series(days, idx_45_exact, b_ok, target_day=days[-1])
     # D-1 has only 44 index closes -> only D passes -> 2-day confirmation pending!
     assert r45_single.regime is None and "双日同态确认不足" in (r45_single.gap_message or "")
 
-    idx_61 = {d: Decimal("3000") + Decimal(i * 10) for i, d in enumerate(days)}
+    idx_61 = {d: Decimal(3000) + Decimal(i * 10) for i, d in enumerate(days)}
     idx_miss_20 = {d: v for d, v in idx_61.items() if d != days[-5]}
     r_miss20 = evaluate_from_series(days, idx_miss_20, b_ok, target_day=days[-1])
     assert r_miss20.regime is None and "19/20" in (r_miss20.gap_message or "")
@@ -381,7 +384,7 @@ def test_g1_pure_series_rules_thresholds_confirmation_and_rejects_boundaries() -
     # Uptrend, exact threshold 0.5 -> RANGE, exact threshold 0.4 -> RANGE, Downtrend.
     avail = dt.datetime.combine(days[-1], dt.time(17, 15), BEIJING)
     r_up = evaluate_from_series(days, idx_61, b_ok, target_day=days[-1], available_at=avail)
-    assert r_up.regime == MarketRegime.UPTREND and r_up.position_range == (Decimal("60"), Decimal("90"))
+    assert r_up.regime == MarketRegime.UPTREND and r_up.position_range == (Decimal(60), Decimal(90))
     assert DISPLAY_NOTICE in r_up.text and COVERAGE_NOTICE in r_up.text
     ev = r_up.evidence("market")
     assert ev.epistemic_type is EpistemicType.ESTIMATE and ev.value == MarketRegime.UPTREND
@@ -392,7 +395,7 @@ def test_g1_pure_series_rules_thresholds_confirmation_and_rejects_boundaries() -
     }
     assert evaluate_from_series(days, idx_61, b_eq50, target_day=days[-1]).regime == MarketRegime.RANGE
 
-    idx_down = {d: Decimal("4000") - Decimal(i * 10) for i, d in enumerate(days)}
+    idx_down = {d: Decimal(4000) - Decimal(i * 10) for i, d in enumerate(days)}
     b_eq40 = {
         d: BreadthDay(d, 95, 100, 95, 100, 76, Decimal("0.4"), "daily_bars", None)
         for d in days[-21:]
@@ -404,7 +407,7 @@ def test_g1_pure_series_rules_thresholds_confirmation_and_rejects_boundaries() -
         for d in days[-21:]
     }
     r_dn = evaluate_from_series(days, idx_down, b_down, target_day=days[-1])
-    assert r_dn.regime == MarketRegime.DOWNTREND and r_dn.position_range == (Decimal("0"), Decimal("30"))
+    assert r_dn.regime == MarketRegime.DOWNTREND and r_dn.position_range == (Decimal(0), Decimal(30))
 
     # Breadth 14/20 refused; 15/20, 19/20, 20/20 accepted; two windows only-one-pass -> not confirmed.
     def make_breadth(valid_indices: set[int]) -> dict[dt.date, BreadthDay]:
@@ -477,7 +480,7 @@ def test_g1_isolated_pg_read_guards_and_confirmations(
         # 2. Baseline positive confirmation (BJ, ETF, delisted excluded cleanly).
         r_ok = market_regime.read(conn, owner, lid, target, cutoff)
         assert r_ok.regime == MarketRegime.UPTREND
-        assert r_ok.position_range == (Decimal("60"), Decimal("90"))
+        assert r_ok.position_range == (Decimal(60), Decimal(90))
         assert r_ok.gap_message is None and r_ok.available_at is not None
         assert r_ok.summary_meta["algo_version"] == ALGO_VERSION
         assert r_ok.summary_meta["thresholds"]["unverified"] is True
@@ -550,7 +553,7 @@ def test_g1_isolated_pg_read_guards_and_confirmations(
             conn.execute(
                 update(quotes_snapshot)
                 .where(quotes_snapshot.c.code.in_((SH_CODES[0], SZ_CODES[0])))
-                .values(pct_change=Decimal("0"))
+                .values(pct_change=Decimal(0), payload=quotes_snapshot.c.payload.concat({"pc": "0"}))
             )
             r_flat = market_regime.read(conn, owner, lid, target, cutoff)
             assert r_flat.regime == MarketRegime.RANGE
@@ -588,11 +591,7 @@ def test_g1_isolated_pg_read_guards_and_confirmations(
                 update(quotes_snapshot)
                 .where(quotes_snapshot.c.code == SH_CODES[0])
                 .values(
-                    payload={
-                        "endpoint": FULL_MARKET_ENDPOINT,
-                        "shares_per_unit": "100",
-                        "dm": SH_CODES[0],
-                    }
+                    payload=quotes_snapshot.c.payload.op("-")("yc")
                 )
             )
             assert market_regime.read(conn, owner, lid, target, cutoff).regime == MarketRegime.UPTREND
@@ -611,11 +610,11 @@ def test_g1_isolated_pg_read_guards_and_confirmations(
             conn.execute(
                 update(quotes_snapshot)
                 .where(quotes_snapshot.c.code.in_((SH_CODES[0], SZ_CODES[0])))
-                .values(pct_change=Decimal("-1.0"))
+                .values(pct_change=Decimal("-1.0"), payload=quotes_snapshot.c.payload.concat({"pc": "-1.0"}))
             )
             # Also check history row intact -> D breadth is 2/4 = 0.5000 (not 4/4).
             r_no_overwrite = market_regime.read(conn, owner, lid, target, cutoff)
-            d_cov = [c for c in r_no_overwrite.summary_meta["daily_coverage"] if c["date"] == target.isoformat()][0]
+            d_cov = next(c for c in r_no_overwrite.summary_meta["daily_coverage"] if c["date"] == target.isoformat())
             assert d_cov["advancing"] == 2 and d_cov["breadth"] == "0.5000"
             sp.rollback()
 
@@ -718,11 +717,11 @@ def test_g1_isolated_pg_read_guards_and_confirmations(
         #     index_daily_bar_versions is append-only, so append a newer visible revision.
         with conn.begin_nested() as sp:
             _seed_index_versions(
-                conn, lid, [(days[-1], Decimal("2000"))], seen_time=dt.time(15, 45)
+                conn, lid, [(days[-1], Decimal(2000))], seen_time=dt.time(15, 45)
             )
             assert market_regime.read(conn, owner, lid, target, cutoff).regime == MarketRegime.UPTREND
             _seed_index_versions(
-                conn, lid, [(days[-2], Decimal("2000"))], seen_time=dt.time(15, 45)
+                conn, lid, [(days[-2], Decimal(2000))], seen_time=dt.time(15, 45)
             )
             assert market_regime.read(conn, owner, lid, target, cutoff).regime == MarketRegime.RANGE
             sp.rollback()
@@ -741,7 +740,7 @@ def test_g1_isolated_pg_read_guards_and_confirmations(
             )
             r_hist_delist = market_regime.read(conn, owner, lid, target, cutoff)
             assert r_hist_delist.regime == MarketRegime.UPTREND
-            d_cov = [c for c in r_hist_delist.summary_meta["daily_coverage"] if c["date"] == target.isoformat()][0]
+            d_cov = next(c for c in r_hist_delist.summary_meta["daily_coverage"] if c["date"] == target.isoformat())
             assert d_cov["sh_total"] == 1
             sp.rollback()
 
@@ -831,7 +830,7 @@ def test_g1_overview_report_consistency_archive_compat_and_rc3_isolation(
         # 5. Summary-only change produces a new revision while old archive stays immutable!
         short_owner, short_lid = seed_owner(conn)
         conn.execute(insert(watchlist_items).values(user_id=short_owner, security_code=SH_CODES[0]))
-        _seed_index_versions(conn, short_lid, [(days[-1], Decimal("3500")), (days[-2], Decimal("3490"))])
+        _seed_index_versions(conn, short_lid, [(days[-1], Decimal(3500)), (days[-2], Decimal(3490))])
         rev1_id = report_service.build(conn, short_owner, target, cutoff)
         rev1_row = conn.execute(select(daily_reports).where(daily_reports.c.id == rev1_id)).one()
         assert rev1_row.body["market"]["regime"] is None
@@ -850,7 +849,7 @@ def test_g1_overview_report_consistency_archive_compat_and_rc3_isolation(
 
         # Now add a 3rd index bar (regime stays None, body.market.regime stays None,
         # summary['market_regime']['index_ma60_valid'] changes 2 -> 3): must change input_hash & bump rev!
-        _seed_index_versions(conn, short_lid, [(days[-3], Decimal("3480"))])
+        _seed_index_versions(conn, short_lid, [(days[-3], Decimal(3480))])
         rev2_id = report_service.build(conn, short_owner, target, cutoff)
         assert rev2_id != rev1_id
         rev2_row = conn.execute(select(daily_reports).where(daily_reports.c.id == rev2_id)).one()
@@ -873,3 +872,104 @@ def test_g1_overview_report_consistency_archive_compat_and_rc3_isolation(
         risk_eval = evaluate_risk(conn, owner, SH_CODES[0], None, settings, cutoff)
         rc3 = next(c for c in risk_eval["controls"] if c["control"] == "total_exposure")
         assert rc3["state"] == "unknown" and rc3["flags"] == []
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1])
+@pytest.mark.parametrize("rising", [True, False])
+def test_g1_thresholds_from_integer_counts(delta: int, rising: bool) -> None:
+    days = _open_days(61)
+    index = {d: Decimal(3000 + (i if rising else -i)) for i, d in enumerate(days)}
+    counts = [1505] * 10 + [3500 if rising else 2499] * 10 + [1505]
+    counts[10] += delta
+    breadth = {
+        d: BreadthDay(
+            d, 2500, 2500, 2505, 2505, n, Decimal(n) / 5005, "daily_bars", None
+        )
+        for d, n in zip(days[-21:], counts, strict=True)
+    }
+    result = evaluate_from_series(days, index, breadth, target_day=days[-1])
+    expected = MarketRegime.RANGE
+    if rising and delta > 0:
+        expected = MarketRegime.UPTREND
+    if not rising and delta < 0:
+        expected = MarketRegime.DOWNTREND
+    assert result.regime == expected
+    assert result.summary_meta["breadth_sma20"] == ("0.5000" if rising else "0.4000")
+
+
+def test_g1_replay_past_six_and_break_on_missing_candidate(isolated_pg: Engine) -> None:
+    from tests.backend.unit.test_gbe_gap_582_market_overview_pg import seed_owner
+
+    days = _open_days(67)
+    day = days[-1]
+    cutoff = dt.datetime.combine(day, dt.time(17, 30), BEIJING)
+    with isolated_pg.begin() as conn:
+        owner, lid = seed_owner(conn)
+        _seed_full_uptrend_fixture(
+            conn, lid, days, cutoff=cutoff,
+            close_fn=lambda i: Decimal(3000 if i in (61, 63, 65) else 3000 + i * 10),
+        )
+        result = market_regime.read(conn, owner, lid, day, cutoff)
+        assert result.regime == MarketRegime.UPTREND
+        meta = result.summary_meta
+        assert [c["state"] for c in meta["candidates_latest_first"]] == [
+            "uptrend", "range", "uptrend", "range", "uptrend", "range", "uptrend", "uptrend"
+        ]
+        assert len(meta["daily_coverage"]) == 27
+        for offset in (2, 7):
+            with conn.begin_nested() as sp:
+                conn.execute(delete(daily_bars).where(daily_bars.c.trade_date == days[-offset]))
+                broken = market_regime.read(conn, owner, lid, day, cutoff)
+                assert broken.regime is None and broken.summary_meta["chain_broken"]
+                assert broken.summary_meta["breadth_window_valid"] == 19
+                assert str(days[-offset]) in (broken.gap_message or "")
+                sp.rollback()
+
+
+def test_g1_refuses_foreign_revoked_or_paused_and_reproves_trades(isolated_pg: Engine) -> None:
+    from app.db.tables.licences import user_data_licences as licences
+    from app.marketdata.realtime_close import validated_rows
+
+    from tests.backend.unit.test_gbe_gap_582_market_overview_pg import seed_owner
+
+    days = _open_days(61)
+    day = days[-1]
+    cutoff = dt.datetime.combine(day, dt.time(17, 30), BEIJING)
+    with isolated_pg.begin() as conn:
+        owner, lid = seed_owner(conn)
+        stranger, _ = seed_owner(conn)
+        _seed_full_uptrend_fixture(conn, lid, days, cutoff=cutoff)
+        assert market_regime.read(conn, stranger, lid, day, cutoff).summary_meta["issue"] == "no_licence"
+        for fields in (
+            {"paused_until": cutoff + dt.timedelta(seconds=1)},
+            {"expires_on": days[-2]},
+            {"deleted_at": cutoff + dt.timedelta(days=1), "ciphertext": None, "licence_hmac": None},
+        ):
+            with conn.begin_nested() as sp:
+                conn.execute(update(licences).where(licences.c.id == lid).values(**fields))
+                rejected = market_regime.read(conn, owner, lid, day, cutoff)
+                assert rejected.regime is None and rejected.summary_meta["issue"] == "no_licence"
+                sp.rollback()
+
+        code = SH_CODES[0]
+        where = quotes_snapshot.c.code == code
+        row = conn.execute(select(quotes_snapshot).where(where)).one()
+        trades, _ = validated_rows([code], [row.payload], lid, row.fetched_at)
+        assert trades[0]["is_suspended"] is None
+        payload = trades[0]["payload"]
+        assert isinstance(payload, dict)
+        conn.execute(update(quotes_snapshot).where(where).values(payload=payload))
+        assert market_regime.read(conn, owner, lid, day, cutoff).regime == MarketRegime.UPTREND
+        sparse = {k: v for k, v in payload.items() if k not in ("l", "h", "v", "cje", "pc")}
+        for invalid in (
+            sparse, {**payload, "yc": "1e1000000"}, {**payload, "yc": "1e-10"},
+            {**payload, "pc": "-1"}, {**payload, "shares_per_unit": "1"},
+            {**payload, "v": "1"}, {**payload, "cje": "0"}, {**payload, "is_suspended": True},
+        ):
+            conn.execute(update(quotes_snapshot).where(where).values(payload=invalid))
+            bad = market_regime.read(conn, owner, lid, day, cutoff)
+            last = bad.summary_meta["daily_coverage"][-1]
+            assert bad.regime is None
+            assert (last["sh_valid"], last["sh_total"], last["advancing"]) == (1, 2, 3)
+        conn.execute(update(quotes_snapshot).where(where).values(payload=sparse, is_suspended=False))
+        assert market_regime.read(conn, owner, lid, day, cutoff).regime == MarketRegime.UPTREND

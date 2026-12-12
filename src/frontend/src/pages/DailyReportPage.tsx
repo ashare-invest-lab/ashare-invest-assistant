@@ -172,7 +172,8 @@ function AccountPanel({ r }: { r: DailyReport }) {
   const hi = range ? clampPct(Number(range.max_pct)) : 0;
   const rec = tagOf(RECONCILIATION, r.reconciliation.status);
   const recTo = r.account_id ? `/portfolio?tab=reconciliation&account_id=${encodeURIComponent(r.account_id)}` : null;
-  const regimeGap = r.gaps.find((g) => g.key === 'market.regime');
+  const regimeGap = r.market.gaps?.find((g) => g.key === 'market.regime')
+    ?? r.gaps.find((g) => g.key === 'market.regime');
   return (
     <section className="panel acct" data-testid="report-account">
       <div className="panel-head">
@@ -217,6 +218,7 @@ function AccountPanel({ r }: { r: DailyReport }) {
         </div>
         <div className="small" data-testid="report-regime-notices" style={{ marginTop: 4 }}>
           <Tag color="warning">参数未验证｜仅供展示</Tag>
+          <Tag color="warning">宽度阈值 0.50 / 0.40（参数未验证）</Tag>
           <Tag>工程覆盖保护门槛（95%，参数未验证）</Tag>
         </div>
         {regimeGap ? (

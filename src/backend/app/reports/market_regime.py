@@ -22,7 +22,8 @@ import uuid
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import Decimal
+from fractions import Fraction
 from typing import Any
 
 from sqlalchemy import ColumnElement, Connection, select
@@ -57,8 +58,6 @@ INDEX_MA20_WINDOW = 20
 INDEX_MA60_WINDOW = 60
 INDEX_MA60_MIN_VALID = 45
 CONFIRM_DAYS = 2
-MAX_REPLAY_CANDIDATES = 6
-Q4 = Decimal("0.0001")
 _SNAPSHOT_CLOSE_TIME = dt.time(15, 5)
 _MARKET_CLOSE_TIME = dt.time(15, 0)
 LABELS = {
@@ -76,12 +75,19 @@ class BreadthDay:
     sz_valid: int
     sz_total: int
     advancing: int
-    value: Decimal | None
+    value: Decimal | Fraction | None
     source: str
     available_at: dt.datetime | None
     issue: str | None = None
     sh_complete: bool = True
     sz_complete: bool = True
+
+    @property
+    def ratio(self) -> Fraction | None:
+        valid = self.sh_valid + self.sz_valid
+        if self.value is None or not 0 <= self.advancing <= valid or not valid:
+            return None
+        return Fraction(self.advancing, valid)
 
 
 @dataclass(frozen=True)
@@ -153,13 +159,9 @@ def _digest(value: Any) -> str:  # noqa: ANN401
 
 
 def _decimal(value: object) -> Decimal | None:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        number = Decimal(str(value))
-    except (InvalidOperation, ValueError):
-        return None
-    return number if number.is_finite() else None
+    from app.marketdata.realtime_close import _number
+
+    return _number(value)
 
 
 def _positive(value: object) -> bool:
@@ -179,8 +181,11 @@ def _same_time(raw: object, stamp: dt.datetime) -> bool:
     return parsed.tzinfo is not None and parsed == stamp
 
 
-def _quantize4(value: Decimal) -> Decimal:
-    return value.quantize(Q4, rounding=ROUND_HALF_UP)
+def _display_ratio(value: Fraction | None) -> str | None:
+    if value is None:
+        return None
+    scaled = (20_000 * value.numerator + value.denominator) // (2 * value.denominator)
+    return f"{scaled // 10000}.{scaled % 10000:04d}"
 
 
 def _iso_utc(stamp: dt.datetime | None) -> str | None:
@@ -238,16 +243,16 @@ def _classify_raw(
     close: Decimal,
     closes20: Sequence[Decimal],
     closes60: Sequence[Decimal],
-    bvals: Sequence[Decimal],
+    bvals: Sequence[Fraction],
 ) -> MarketRegime:
     # Exact cross-multiplication avoids Decimal division rounding at threshold boundaries.
     n20, n60, nb = len(closes20), len(closes60), len(bvals)
     sum20 = sum(closes20, Decimal(0))
     sum60 = sum(closes60, Decimal(0))
-    sum_b = sum(bvals, Decimal(0))
-    if close * n60 > sum60 and sum20 * n60 > sum60 * n20 and sum_b > UP_THRESHOLD * nb:
+    sum_b = sum(bvals, Fraction())
+    if close * n60 > sum60 and sum20 * n60 > sum60 * n20 and sum_b > Fraction(UP_THRESHOLD) * nb:
         return MarketRegime.UPTREND
-    if close * n60 < sum60 and sum20 * n60 < sum60 * n20 and sum_b < DOWN_THRESHOLD * nb:
+    if close * n60 < sum60 and sum20 * n60 < sum60 * n20 and sum_b < Fraction(DOWN_THRESHOLD) * nb:
         return MarketRegime.DOWNTREND
     return MarketRegime.RANGE
 
@@ -450,7 +455,7 @@ def _breadth_from_history_batch(
                 None, "daily_bars", latest_at, issue, uni.sh_complete, uni.sz_complete,
             )
         else:
-            val = Decimal(advancing) / Decimal(sh_valid + sz_valid)
+            val = Fraction(advancing, sh_valid + sz_valid)
             out[day] = BreadthDay(
                 day, sh_valid, len(uni.sh), sz_valid, len(uni.sz), advancing,
                 val, "daily_bars", latest_at, None, uni.sh_complete, uni.sz_complete,
@@ -529,6 +534,8 @@ def _breadth_from_snapshot(
             "quotes_snapshot", None, "snapshot_batch_missing", uni.sh_complete, uni.sz_complete,
         )
 
+    from app.marketdata.realtime_close import validated_rows
+
     frequencies = Counter(r.code for r in selected_rows)
     sh_valid = sz_valid = advancing = 0
     latest_at: dt.datetime = selected_batch.finished_at
@@ -550,7 +557,8 @@ def _breadth_from_snapshot(
             continue
         if not _same_time(payload.get("t"), r.ts):
             continue
-        if r.is_suspended is True or payload.get("is_suspended") is True:
+        flag = payload.get("is_suspended")
+        if r.is_suspended is True or (flag is not None and flag is not False):
             continue
         if payload.get("shares_per_unit") not in ("1", "100"):
             continue
@@ -559,6 +567,21 @@ def _breadth_from_snapshot(
         pct = _decimal(r.pct_change)
         if pct is None:
             continue
+        if r.is_suspended is None and flag is None:
+            # The close writer leaves suspension NULL. Re-prove a unique share
+            # conversion and reconcile the complete trade with the stored row.
+            trades, _ = validated_rows([r.code], [payload], licence, r.fetched_at)
+            if not trades or any(
+                trades[0][key] != getattr(r, key)
+                for key in ("ts", "price", "volume", "amount", "pct_change")
+            ):
+                continue
+            proof = trades[0]["payload"]
+            if (
+                not isinstance(proof, Mapping)
+                or proof.get("shares_per_unit") != payload["shares_per_unit"]
+            ):
+                continue
         raw_yc = payload.get("yc")
         yc = _decimal(raw_yc)
         has_pre_close = (yc is not None and yc > 0) or (raw_yc is None and r.code in prev_closes)
@@ -584,7 +607,7 @@ def _breadth_from_snapshot(
             day, sh_valid, len(uni.sh), sz_valid, len(uni.sz), advancing,
             None, "quotes_snapshot", latest_at, issue, uni.sh_complete, uni.sz_complete,
         )
-    val = Decimal(advancing) / Decimal(sh_valid + sz_valid)
+    val = Fraction(advancing, sh_valid + sz_valid)
     return BreadthDay(
         day, sh_valid, len(uni.sh), sz_valid, len(uni.sz), advancing,
         val, "quotes_snapshot", latest_at, None, uni.sh_complete, uni.sz_complete,
@@ -602,7 +625,7 @@ def _coverage_record(bd: BreadthDay) -> dict[str, Any]:
         "sh_complete": bd.sh_complete,
         "sz_complete": bd.sz_complete,
         "advancing": bd.advancing,
-        "breadth": format(_quantize4(bd.value), "f") if bd.value is not None else None,
+        "breadth": _display_ratio(bd.ratio),
         "available_at": _iso_utc(bd.available_at),
         "issue": bd.issue,
     }
@@ -632,33 +655,34 @@ def evaluate_from_series(
     raw_states: list[MarketRegime | None] = []
     candidate_issues: dict[dt.date, str | None] = {}
     target_c20 = target_c60 = target_b = 0
-    target_sma20: Decimal | None = None
+    target_sma20: Fraction | None = None
     target_win20: Sequence[dt.date] = ()
 
     start_idx = BREADTH_WINDOW - 1
     if candidate_count is not None:
         start_idx = max(start_idx, len(days) - max(CONFIRM_DAYS, candidate_count))
-    for idx in range(start_idx, len(days)):
+    for idx in range(len(days) - 1, start_idx - 1, -1):
         cand = days[idx]
         idx_close = index_closes.get(cand)
         win20 = days[idx - INDEX_MA20_WINDOW + 1 : idx + 1]
         win60 = days[max(0, idx - INDEX_MA60_WINDOW + 1) : idx + 1]
         closes20 = [index_closes[d] for d in win20 if d in index_closes]
         closes60 = [index_closes[d] for d in win60 if d in index_closes]
-        bvals: list[Decimal] = [
+        bvals: list[Fraction] = [
             v
             for d in win20
-            if d in breadth_days and (v := breadth_days[d].value) is not None
+            if d in breadth_days and (v := breadth_days[d].ratio) is not None
         ]
         if cand == target_day:
             target_c20, target_c60, target_b = len(closes20), len(closes60), len(bvals)
             target_win20 = win20
             if len(bvals) >= BREADTH_MIN_VALID:
-                target_sma20 = sum(bvals, Decimal(0)) / Decimal(len(bvals))
+                target_sma20 = sum(bvals, Fraction()) / len(bvals)
 
         cand_issue: str | None = None
-        if cand == target_day and (d_breadth is None or d_breadth.value is None):
-            cand_issue = d_breadth.issue if d_breadth else "snapshot_batch_missing"
+        own_day = breadth_days.get(cand)
+        if own_day is None or own_day.ratio is None:
+            cand_issue = (own_day.issue if own_day else None) or "candidate_breadth_missing"
         elif (
             idx_close is None
             or len(closes20) < INDEX_MA20_WINDOW
@@ -671,18 +695,28 @@ def evaluate_from_series(
         candidate_issues[cand] = cand_issue
         if cand_issue is not None or idx_close is None:
             raw_states.append(None)
-            continue
+            break
         raw_states.append(_classify_raw(idx_close, closes20, closes60, bvals))
 
-    confirmed = confirm_regime_series(raw_states)
+        if len(raw_states) >= CONFIRM_DAYS and raw_states[-1] == raw_states[-2]:
+            break
+
+    confirmed = confirm_regime_series(raw_states[::-1])
     pos_range = _regime_range(confirmed)
     if confirmed is not None and pos_range is None:
         confirmed = None
 
-    cov_days = [breadth_days[d] for d in days[-(BREADTH_WINDOW + 1) :] if d in breadth_days]
-    sma20_text = format(_quantize4(target_sma20), "f") if target_sma20 is not None else None
+    span = BREADTH_WINDOW + len(raw_states) - 1
+    cov_days = [breadth_days[d] for d in days[-span:] if d in breadth_days]
+    sma20_text = _display_ratio(target_sma20)
     meta: dict[str, Any] = {
         **base_meta,
+        "candidate_count": len(raw_states),
+        "candidates_latest_first": [
+            {"date": d.isoformat(), "state": state.value if state else None, "issue": reason}
+            for (d, reason), state in zip(candidate_issues.items(), raw_states, strict=True)
+        ],
+        "chain_broken": raw_states[-1] is None,
         "index_ma20_valid": target_c20,
         "index_ma60_valid": target_c60,
         "breadth_window_valid": target_b,
@@ -700,7 +734,7 @@ def evaluate_from_series(
     if confirmed is None:
         shortages: list[str] = []
         issue_codes: list[str] = []
-        if d_breadth is None or d_breadth.value is None:
+        if d_breadth is None or d_breadth.ratio is None:
             d_issue = d_breadth.issue if d_breadth else "snapshot_batch_missing"
             issue_codes.append(d_issue or "snapshot_batch_missing")
             if d_breadth is None or d_issue == "snapshot_batch_missing":
@@ -725,7 +759,7 @@ def evaluate_from_series(
             failed_days = [
                 breadth_days[d]
                 for d in reversed(target_win20)
-                if d in breadth_days and breadth_days[d].value is None
+                if d in breadth_days and breadth_days[d].ratio is None
             ]
             sample = ""
             if failed_days:
@@ -739,13 +773,13 @@ def evaluate_from_series(
                 f"（{target_b}/{BREADTH_MIN_VALID}，{COVERAGE_NOTICE}{sample}）"
             )
         if not shortages:
-            prev_day = days[-2]
+            prev_day = days[-len(raw_states)]
             prev_issue = candidate_issues.get(prev_day)
             issue_codes.append("two_day_confirmation_pending")
             detail = (
-                f"前一日 {prev_day} 条件未齐（{prev_issue}）"
+                f"候选日 {prev_day} 条件未齐（{prev_issue}）"
                 if prev_issue
-                else f"前一日 {prev_day} 与当日未形成连续两日同态"
+                else "已证历史内未形成连续两日同态"
             )
             shortages.append(f"{target_day} 双日同态确认不足（{detail}）")
         meta["issue"] = ";".join(issue_codes)
@@ -765,8 +799,9 @@ def read(
     cutoff: dt.datetime,
 ) -> MarketRegimeResult:
     """Single read-only producer for F24/F25 market regime (never writes DB or triggers egress)."""
-    _ = owner
-    if licence is None:
+    from app.marketdata.daily_snapshot import active_licence_id
+
+    if licence is None or active_licence_id(conn, owner, cutoff) != licence:
         return _fail_result(
             day,
             "no_licence",
@@ -798,8 +833,7 @@ def read(
             {"calendar_available_at": _iso_utc(series.calendar_available_at)},
         )
 
-    replay_breadth_count = min(len(open_days), BREADTH_WINDOW + MAX_REPLAY_CANDIDATES - 1)
-    breadth_days_seq = open_days[-replay_breadth_count:]
+    breadth_days_seq = open_days[-(BREADTH_WINDOW + 1):]
     history_days = breadth_days_seq[:-1]
     universes = _listed_sh_sz_universes(conn, breadth_days_seq, cutoff)
     breadth_map, prev_closes = _breadth_from_history_batch(
@@ -811,7 +845,25 @@ def read(
     breadth_map[day] = d_breadth
 
     index_closes = {d: pt.close for d, pt in series.closes.items()}
-    eval_days = open_days[-(INDEX_MA60_WINDOW + MAX_REPLAY_CANDIDATES - 1) :]
+    # Extend only on alternating candidates. Never read through a broken chain.
+    while True:
+        probe = evaluate_from_series(
+            open_days, index_closes, breadth_map, target_day=day,
+            candidate_count=len(breadth_map) - BREADTH_WINDOW + 1,
+        )
+        end = len(open_days) - len(breadth_map)
+        if probe.regime is not None or probe.summary_meta["chain_broken"] or end == 0:
+            break
+        older = open_days[max(0, end - len(breadth_map)):end]
+        history, _ = _breadth_from_history_batch(
+            conn, licence, older, cutoff, _listed_sh_sz_universes(conn, older, cutoff)
+        )
+        breadth_map.update(history)
+
+    count = int(probe.summary_meta["candidate_count"])
+    eval_days = open_days[-(INDEX_MA60_WINDOW + count - 1):]
+    calendar_at = series.calendar_stamps[eval_days[0]]
+    used_days = open_days[-(BREADTH_WINDOW + count - 1):]
     used_index_pts = [series.closes[d] for d in eval_days if d in series.closes]
     index_proof_digest = _digest(
         [
@@ -825,14 +877,13 @@ def read(
         ]
     )
 
-    avail_stamps: list[dt.datetime] = []
+    avail_stamps = [calendar_at]
     recv_stamps: list[dt.datetime] = []
-    if series.calendar_available_at is not None:
-        avail_stamps.append(series.calendar_available_at)
     for pt in used_index_pts:
         avail_stamps.append(pt.projected_at)
         recv_stamps.append(pt.seen_at)
-    for bd in breadth_map.values():
+    for used_day in used_days:
+        bd = breadth_map[used_day]
         if bd.value is not None and bd.available_at is not None:
             avail_stamps.append(bd.available_at)
             recv_stamps.append(bd.available_at)
@@ -847,8 +898,8 @@ def read(
         available_at=latest_avail,
         received_at=latest_recv,
         extra_meta={
-            "calendar_available_at": _iso_utc(series.calendar_available_at),
+            "calendar_available_at": _iso_utc(calendar_at),
             "index_series_digest": index_proof_digest,
         },
-        candidate_count=replay_breadth_count - BREADTH_WINDOW + 1,
+        candidate_count=count,
     )

@@ -244,6 +244,7 @@ function RegimePanel({ m }: { m: MarketOverview }) {
         </div>
         <div className="small" data-testid="market-regime-notices" style={{ marginTop: 6 }}>
           <Tag color="warning">参数未验证｜仅供展示</Tag>
+          <Tag color="warning">宽度阈值 0.50 / 0.40（参数未验证）</Tag>
           <Tag>工程覆盖保护门槛（95%，参数未验证）</Tag>
         </div>
         {regimeGap ? (
