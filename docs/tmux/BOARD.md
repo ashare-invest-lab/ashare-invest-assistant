@@ -985,3 +985,4 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 11:40 MST｜POSTCLOSE-1C-EXPECT-AI3｜DONE｜已核 row_count 与去重名单、seen 与可投影集对应，保持重叠期拒绝；现有脚本待补测，不作实产验收依据｜done/IDLE-FILL-1212/postclose-1c-expect-ai3.md
 - 2026-12-12 11:40 MST｜S2-19BARS-B-EXEC-XCHECK-AI2｜DONE｜只核首槽前中断，独立复算原 19 槽预约、入队、实发及未决均 0，未代替 9 格补后核验｜done/8080-GAP1-1212/xcheck-s2-19bars-b-exec-ai2.md
 - 2026-12-12 11:40 MST｜ANN-EMPTY-AI1｜PASS｜11:39 MST 高档异席 A 核同头 3d73eef0，PG 回归 14 例、对抗 6 例和前端检查通过，CI 尚在跑，未送签｜done/IDLE-FILL-1212/ann-review-ai1.md
+- 2026-12-12 11:42 MST｜S2-19BARS-B｜PASS｜11:42 MST 8080@e879adf0 正式入口按原槽首次串行替换 9/9，实发 9/19，无重试及未决；其余 10 格未入队，复权关闭，转 ai.2 事后核对｜done/8080-GAP1-1212/s2-19bars-b-result-ai0.md
