@@ -1,3 +1,4 @@
+import { ResearchNotice } from '../signals/LifecycleBadge';
 import { Table, Tag } from 'antd';
 import type { ColumnsType } from 'antd/es/table';
 import type { ReactNode } from 'react';
@@ -60,11 +61,14 @@ const focusColumns = (nonTradingDay: boolean, freshness: QuoteFreshnessOptions):
   { title: '持仓占比', key: 'w', width: 80, align: 'right', render: (_, r) => (r.holding ? <span className="num">{r.holding.weight_pct == null ? '—' : `${fmtNum(r.holding.weight_pct)}%`}</span> : <span className="muted">未持有</span>) },
   {
     title: '候选信号', key: 'sg', render: (_, r) => (r.suggestion ? (
+      <>
+      {r.suggestion.actions.map((a) => <ResearchNotice key={a.strategy_key} item={a} />)}
       <Link to={`/suggestions/${r.suggestion.id}`} className="today-sg">
         <ConsensusBadge status={r.suggestion.consensus} />
         {r.suggestion.actions.map((a) => <ActionBadge key={a.strategy_key} action={a.action} strategyName={a.strategy_name} tLeg={a.t_leg} lifecycle={a.lifecycle} />)}
         <Tag color={Object.hasOwn(EXECUTABILITY, r.suggestion.executability_status) ? EXECUTABILITY[r.suggestion.executability_status].color : undefined}>{Object.hasOwn(EXECUTABILITY, r.suggestion.executability_status) ? EXECUTABILITY[r.suggestion.executability_status].text : '未知状态'}</Tag>
       </Link>
+      </>
     ) : <span className="muted">无</span>),
   },
   // T-F36：做 T 视图（只对持仓行；只展示指标，不给动作或数量建议）

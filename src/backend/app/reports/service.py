@@ -312,6 +312,8 @@ def build(
     )
     own: dict[str, Any] = {}
     for row in rows:
+        if (row.holding_context or {}).get("shadow_research"):
+            continue
         strategies = row.strategies or []
         # Existing archives freeze expiry per conclusion, not always on the row.
         # Missing expiry is not permission to invent a freshness TTL.

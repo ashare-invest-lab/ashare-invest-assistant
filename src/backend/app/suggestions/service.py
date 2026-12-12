@@ -48,15 +48,37 @@ def owned(conn: Connection, user_id: uuid.UUID, identifier: uuid.UUID) -> Any:
     return row
 
 
-def view(row: Any) -> dict[str, Any]:
+def view(row: Any, conn: Connection | None = None) -> dict[str, Any]:
+    from app.strategy.runtime import shadow_access
+
     body = (row.holding_context or {}).get("suggestion_view")
     if not isinstance(body, dict):
         raise AppError(ErrorCode.MAINTENANCE, details={"issue": "suggestion_view_not_available"})
+    status = row.status
+    executability = body.get("executability")
+    projected = []
+    for item in body.get("strategies", []):
+        was_shadow = bool((row.holding_context or {}).get("shadow_research"))
+        marked, authorized = False, False
+        if conn is not None and item.get("instance_id") and item.get("strategy_version_id"):
+            marked, authorized = shadow_access(
+                conn,
+                row.user_id,
+                uuid.UUID(str(item["instance_id"])),
+                uuid.UUID(str(item["strategy_version_id"])),
+            )
+        if was_shadow or marked:
+            item = {**item, "shadow_research": True}
+            if not authorized:
+                executability = {**(executability or {}), "status": "blocked"}
+        projected.append(item)
+    body = {**body, "strategies": projected}
     return {
         **body,
+        "executability": executability,
         "engine_policy": body.get("engine_policy"),
         "id": str(row.id),
-        "status": row.status,
+        "status": status,
         "origin": row.origin,
         "name": row.name,
         "created_at": row.created_at.isoformat(),
@@ -65,15 +87,22 @@ def view(row: Any) -> dict[str, Any]:
     }
 
 
-def summary(row: Any) -> dict[str, Any]:
-    body = view(row)
+def summary(row: Any, conn: Connection | None = None) -> dict[str, Any]:
+    body = view(row, conn)
     scores = [s["score"] for s in body["strategies"] if s["score"] is not None]
     return {key: body[key] for key in ["id", "security_code", "name", "created_at", "status"]} | {
         "consensus": body["consensus"]["status"],
         "actions": [
             {
-                key: s[key]
-                for key in ["strategy_key", "strategy_name", "action", "t_leg", "lifecycle"]
+                **{
+                    key: s[key]
+                    for key in ["strategy_key", "strategy_name", "action", "t_leg", "lifecycle"]
+                },
+                **(
+                    {"shadow_research": True, "data_as_of": body["data_as_of"]}
+                    if s.get("shadow_research")
+                    else {}
+                ),
             }
             for s in body["strategies"]
         ],
@@ -192,8 +221,9 @@ def carried_candidate(
             strategy_versions.c.id == item.strategy_version_id
         )
     ).scalar_one()
-    from app.strategy.runtime import runnable
+    from app.strategy.runtime import runnable, shadow_access
 
+    marked, authorized = shadow_access(conn, owner, item.instance_id, item.strategy_version_id)
     role = conn.execute(select(users.c.role).where(users.c.id == owner)).scalar_one()
     return {
         "blocked": bool(reasons)
@@ -203,7 +233,7 @@ def carried_candidate(
         or instance.status != "active"
         or (instance.derived_strategy_version_id or instance.strategy_version_id)
         != item.strategy_version_id
-        or not runnable(version, role),
+        or not (authorized if marked else runnable(version, role)),
         "reason_ids": [str(r) for r in reasons],
     }
 
@@ -325,9 +355,18 @@ def archive_locked(
         strategy = conn.execute(
             select(strategies).where(strategies.c.id == version.strategy_id)
         ).one()
-        from app.strategy.runtime import runnable
+        from app.config import get_settings
+        from app.strategy.runtime import is_authorized_shadow, is_shadow_marked, runnable
 
-        if not runnable(version.lifecycle, user.role):
+        if is_shadow_marked(version, instance):
+            if not is_authorized_shadow(
+                get_settings(), user_id, instance, version, strategy, conn=conn
+            ):
+                raise AppError(
+                    ErrorCode.STRATEGY_VERSION_NOT_RUNNABLE,
+                    details={"lifecycle": version.lifecycle},
+                )
+        elif not runnable(version.lifecycle, user.role):
             raise AppError(
                 ErrorCode.STRATEGY_VERSION_NOT_RUNNABLE, details={"lifecycle": version.lifecycle}
             )
@@ -433,7 +472,16 @@ def archive_locked(
             "version_no": policy.version_no,
             "content_sha256": policy.config["content_sha256"],
         }
-    if prepare_gates is not None:
+    from app.strategy.runtime import shadow_access
+
+    domains = {
+        shadow_access(conn, user_id, c.instance_id, c.strategy_version_id)[0]
+        for c in content.conclusions
+    }
+    if len(domains) > 1:
+        raise ValueError("mixed_shadow_archive")
+    shadow_only = domains == {True}
+    if prepare_gates is not None and not shadow_only:
         prepare_gates(
             [c for c in content.conclusions if c.instance_id not in retained], market.name
         )
@@ -465,12 +513,24 @@ def archive_locked(
         else None
     )
     if (
+        shadow_only
+        and prior
+        and prior.status == "active"
+        and not (prior.holding_context or {}).get("shadow_research")
+    ):
+        return {
+            "suggestion": view(prior, conn),
+            "changed": False,
+            "superseded_id": None,
+            "data_as_of": body["data_as_of"],
+        }
+    if (
         prior
         and prior.status == "active"
         and (prior.holding_context or {}).get("input_hash") == fingerprint
     ):
         return {
-            "suggestion": view(prior),
+            "suggestion": view(prior, conn),
             "changed": False,
             "superseded_id": None,
             "data_as_of": body["data_as_of"],
@@ -518,7 +578,11 @@ def archive_locked(
             snapshot_id=content.snapshot_id,
             engine_policy_id=content.engine_policy_id,
             strategy_version_ids=[c.strategy_version_id for c in content.conclusions],
-            holding_context={"input_hash": fingerprint, "suggestion_view": body},
+            holding_context={
+                "input_hash": fingerprint,
+                "suggestion_view": body,
+                **({"shadow_research": True} if shadow_only else {}),
+            },
             explanation_text=body["explanation"]["text"],
             explanation_source="template",
             generated_by="rules_engine@tb75-v1",
@@ -539,7 +603,7 @@ def archive_locked(
         .values(current_suggestion_id=identifier, status="active", updated_at=content.created_at)
     )
     return {
-        "suggestion": view(owned(conn, user_id, identifier)),
+        "suggestion": view(owned(conn, user_id, identifier), conn),
         "changed": True,
         "superseded_id": str(prior.id) if prior else None,
         "data_as_of": body["data_as_of"],

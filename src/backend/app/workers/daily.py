@@ -51,7 +51,7 @@ from app.signals.locks import LockScope, ScopeChangedError, discover_before_writ
 from app.signals.models import SignalInput
 from app.signals.screen import screen_membership
 from app.signals.service import candidate_inputs_scope
-from app.strategy.runtime import runnable
+from app.strategy.runtime import is_authorized_shadow, is_shadow_marked, runnable
 from app.strategy.universe_norm import board_in_universe, normalize_universe
 from app.workers.assembly import (
     PreparedArchive,
@@ -249,7 +249,7 @@ def _prepare_analysis(
                 "role": role,
             }
         )
-        if not runnable(version.lifecycle, role):
+        if is_shadow_marked(version, instance) or not runnable(version.lifecycle, role):
             issues.append("runtime_lifecycle_blocked:" + str(instance.id))
             continue
         # No real certificate reader/production price source exists here yet. Synthetic
@@ -356,8 +356,8 @@ def _prepare_analysis(
                 market_rules=settings.business.market_rules,
                 factors=instrument.get("factors", []),
                 scalars=instrument.get("scalars", []),
-                lots=instrument.get("lots", []),
-                entry=instrument.get("entry"),
+                lots=instrument.get("lots", []) if "shadow_scalars" not in instrument else [],
+                entry=instrument.get("entry") if "shadow_scalars" not in instrument else None,
                 holding={
                     "qty": position.qty if position else 0,
                     "sellable": position.sellable if position else 0,
@@ -499,6 +499,22 @@ def _strategy_source(
     return DailySource(offline.id, offline.hash, offline.items), ""
 
 
+def _w01_noncore_main_net_only(spec: dict[str, Any]) -> bool:
+    """Return True if f.main_net_20d is referenced only by non-core entry/counter rules."""
+    refs = [r for r in spec.get("rules", []) if "f.main_net_20d" in str(r)]
+    by_id = {r.get("id"): r for r in refs}
+    if len(refs) != 2 or set(by_id) != {"A1", "C2"}:
+        return False
+    a, c = by_id["A1"], by_id["C2"]
+    return (
+        a.get("role") == "entry"
+        and a.get("core") is False
+        and a.get("missing_policy") == "dimension_unknown"
+        and c.get("role") == "counter"
+        and c.get("core", False) is False
+    )
+
+
 def _strategy_targets(
     instance: Row[Any],
     version: Row[Any] | None,
@@ -511,6 +527,9 @@ def _strategy_targets(
     watches: set[str],
     market: dict[str, Row[Any]],
     registry: dict[str, dict[str, Any]],
+    *,
+    shadow_ok: bool = False,
+    strategy_key: str | None = None,
 ) -> list[tuple[str | None, StrategyInput | None, str | None]]:
     from app.strategy.cards.source_reviews import required_features, source_issues
 
@@ -521,7 +540,10 @@ def _strategy_targets(
         return [(code, None, "account_scope_mismatch")]
     if version is None:
         return [(code, None, "version_unavailable")]
-    if not runnable(version.lifecycle, role):
+    if is_shadow_marked(version, instance):
+        if not shadow_ok:
+            return [(code, None, "runtime_lifecycle_blocked:" + str(instance.id))]
+    elif not runnable(version.lifecycle, role):
         return [(code, None, "runtime_lifecycle_blocked:" + str(instance.id))]
     fields = card or {}
     config = version.config
@@ -534,6 +556,12 @@ def _strategy_targets(
         gaps = source_issues(
             registry, required_features(spec, fields), version.lifecycle
         )
+        if (
+            shadow_ok
+            and strategy_key == "sw_ma_trend_pullback"
+            and _w01_noncore_main_net_only(spec)
+        ):
+            gaps = [g for g in gaps if g.get("path") != "f.main_net_20d"]
         if gaps:
             return [
                 (code, None, "runtime_source_gate:" + g["path"] + ":" + g["issue"]) for g in gaps
@@ -595,7 +623,11 @@ def _strategy_plan(
     policy: Row[Any] | None,
     require_report: bool,
 ) -> tuple[StrategyBatch, dict[str, dict[str, Any]]]:
+    from app.cli.seed_shadow_strategies import sync_holdings
+
     batch = StrategyBatch()
+    if strategy_eval_enabled(settings) and owner in settings.shadow_eval_user_ids:
+        sync_holdings(conn, owner, dt.datetime.combine(date, dt.time(17, 30), BEIJING))
     account_id, positions, codes, instances = _analysis_scope(conn, owner, date)
     scope.parents(conn, owner, codes, {i.id for i in instances})
     user = conn.execute(select(users.c.role, users.c.status).where(users.c.id == owner)).first()
@@ -621,14 +653,6 @@ def _strategy_plan(
     targets = []
     for instance in instances:
         version_id = instance.derived_strategy_version_id or instance.strategy_version_id
-        instance_groups.setdefault(version_id, []).append(
-            (
-                str(instance.id),
-                instance.scope,
-                instance.security_code,
-                instance.param_overrides or {},
-            )
-        )
         version = conn.execute(
             select(strategy_versions)
             .join(strategies, strategies.c.id == strategy_versions.c.strategy_id)
@@ -637,15 +661,34 @@ def _strategy_plan(
                 (strategies.c.owner_user_id.is_(None) | (strategies.c.owner_user_id == owner)),
             )
         ).one_or_none()
-        card = (
-            conn.scalar(
-                select(strategy_card_versions.c.fields).where(
-                    strategy_card_versions.c.id == version.card_version_id,
-                )
-            )
-            if version
+        strategy = (
+            conn.execute(
+                select(strategies).where(strategies.c.id == version.strategy_id)
+            ).one_or_none()
+            if version is not None
             else None
         )
+        card_ver = (
+            conn.execute(
+                select(strategy_card_versions).where(
+                    strategy_card_versions.c.id == version.card_version_id,
+                )
+            ).one_or_none()
+            if version is not None and version.card_version_id is not None
+            else None
+        )
+        card = card_ver.fields if card_ver is not None else None
+        if is_shadow_marked(version, instance) and owner not in settings.shadow_eval_user_ids:
+            continue
+        instance_groups.setdefault(version_id, []).append(
+            (
+                str(instance.id),
+                instance.scope,
+                instance.security_code,
+                instance.param_overrides or {},
+            )
+        )
+        shadow_ok = is_authorized_shadow(settings, owner, instance, version, strategy, conn=conn)
         for code, item, gate in _strategy_targets(
             instance,
             version,
@@ -658,6 +701,8 @@ def _strategy_plan(
             watches,
             market,
             registry,
+            shadow_ok=shadow_ok,
+            strategy_key=strategy.key if strategy is not None else None,
         ):
             targets.append(
                 (
@@ -860,6 +905,15 @@ def _prepare_strategy_eval(
             )
         else:
             factors = instrument.get("factors", [])
+        shadow = is_shadow_marked(item.version, item.instance)
+        mask = (
+            shadow
+            and spec.get("key") == "sw_ma_trend_pullback"
+            and _w01_noncore_main_net_only(spec)
+        )
+        scalars = list(instrument.get("scalars", []))
+        if shadow:
+            scalars.extend(instrument.get("shadow_scalars", []))
         result = evaluate_payload(
             source.items,
             snapshot_id=source.id,
@@ -870,14 +924,17 @@ def _prepare_strategy_eval(
             registry=registry,
             market_rules=settings.business.market_rules,
             factors=factors,
-            scalars=instrument.get("scalars", []),
-            lots=instrument.get("lots", []),
-            entry=instrument.get("entry"),
+            scalars=[r for r in scalars if not mask or r["feature_key"] != "f.main_net_20d"],
+            position_weight=instrument.get("position_weight") if shadow else None,
+            lots=instrument.get("lots", []) if shadow or "shadow_scalars" not in instrument else [],
+            entry=instrument.get("entry") if shadow or "shadow_scalars" not in instrument else None,
             holding={
                 "qty": item.position.qty if item.position else 0,
                 "sellable": item.position.sellable if item.position else 0,
             },
         )
+        if shadow:
+            result["gaps"] = sorted(set(result["gaps"]).union(result["inputs_missing"]))
         state, reason = _strategy_outcome(item, result)
         receipt.update(state=state, reason=reason, action=result["action"], gaps=result["gaps"])
         if state != "archived":
@@ -909,6 +966,14 @@ def _prepare_strategy_eval(
         conn, scope, owner, [(s.row.instance_id, s.row.signal) for s in batch.signals]
     )
     for code, rows in assembled.items():
+        from app.strategy.runtime import shadow_access
+
+        formal = [
+            r
+            for r in rows
+            if not shadow_access(conn, owner, r.row.instance_id, r.row.strategy_version_id)[0]
+        ]
+        rows = formal or rows
         batch.archives.append(
             prepare_archive(
                 conn,
@@ -1190,10 +1255,28 @@ def phase(
                 )
             )
             conn.commit()
+            owner_gate: Any = true()
+            if phase == STRATEGY_EVAL:
+                # Keep the original formal domain (including owners without instances).
+                i, v = strategy_instances.c, strategy_versions.c
+                active = select(i.id).where(i.user_id == users.c.id, i.status == "active")
+                formal = active.join(
+                    strategy_versions,
+                    v.id == func.coalesce(i.derived_strategy_version_id, i.strategy_version_id),
+                ).where(
+                    i.risk_settings_snapshot["shadow_batch"].astext.is_(None),
+                    v.config["shadow_research"].astext.is_(None),
+                )
+                owner_gate = (
+                    users.c.id.in_(settings.shadow_eval_user_ids)
+                    | ~active.exists()
+                    | formal.exists()
+                )
             owners = conn.execute(
                 select(users.c.id, users.c.role)
                 .where(
                     users.c.status == "approved",
+                    owner_gate,
                     users.c.id == uuid.UUID(user_id) if user_id else true(),
                 )
                 .order_by(users.c.id)

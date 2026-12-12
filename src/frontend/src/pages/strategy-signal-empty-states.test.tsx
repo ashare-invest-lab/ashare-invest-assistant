@@ -1,3 +1,5 @@
+import { TodayPage } from "./today/TodayPage";
+import { SuggestionIndex } from "./SuggestionIndex";
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
 import { createMemoryRouter, RouterProvider } from 'react-router';
@@ -70,6 +72,8 @@ beforeEach(() => {
 
 function renderAt(path: string, client = makeQueryClient(true)) {
   const router = createMemoryRouter([
+    { path: "/today", element: <TodayPage /> },
+    { path: "/suggestions", element: <SuggestionIndex /> },
     { path: '/strategies', element: <StrategiesPage /> },
     { path: '/strategy-cards', element: <StrategyCardsPage /> },
     { path: '/candidate-signals', element: <CandidateSignalsPage /> },
@@ -317,3 +321,51 @@ describe('终端与共享实例诊断', () => {
     expect(reportRequests).not.toHaveBeenCalled();
   });
 });
+
+it.each(['/strategies', '/suggestions', '/candidate-signals', '/terminal', '/today'])(
+  '%s 仅显式影子实例有常显研究警示、策略链接和数据日期',
+  async (path) => {
+    const research = {
+      id: 'research-example', strategy_key: 'example', strategy_name: '示例研究',
+      lifecycle: 'simulating', shadow_research: true, action: 'reduce', t_leg: null,
+      status: 'active', data_as_of: terminal.server_time, as_of_date: DATE,
+    };
+    const ordinary = { ...research, id: 'ordinary', strategy_key: 'other', shadow_research: false };
+    const actions = [research, ordinary];
+    const suggestion = {
+      id: 'example', status: 'active', created_at: terminal.server_time, name: '示例',
+      security_code: SYMBOL_A, consensus: 'single', actions, top_score: null,
+      executability_status: 'blocked', divergent_dimensions: [],
+    };
+    const focus = { ...row(SYMBOL_A, '虚构甲'), suggestion };
+    const emptyList = { items: [], more: false };
+    const signals = actions.map((r) => ({
+      ...r, security_code: SYMBOL_A, name: '虚构甲', state: 'blocked', horizon: 'short',
+      proposed_action: 'reduce', reason_ids: [], created_at: terminal.server_time,
+      confidence: { level: 'low', value: 0 }, score: null,
+    }));
+    server.use(
+      http.get('/api/v1/strategy-instances', () => HttpResponse.json({ ...empty, items: actions })),
+      http.get('/api/v1/suggestions', () => HttpResponse.json({ ...empty, items: [suggestion] })),
+      http.get('/api/v1/candidate-signals', () => HttpResponse.json({ ...empty, items: signals })),
+      http.get('/api/v1/terminal', () => HttpResponse.json({ ...terminal, rows: [focus] })),
+      http.get('/api/v1/watchlist', () => HttpResponse.json({ items: [], caps: { watchlist: 100, focus: 10 } })),
+      http.get('/api/v1/today', () => HttpResponse.json({
+        ...today, focus: { ...emptyList, items: [focus] },
+        market: { regime: null, regime_position_range: null, data_status: 'fresh' },
+        pending_plan_drafts: emptyList, released_reasons: emptyList, risk_flags: emptyList,
+        invalidations_today: emptyList, alerts: emptyList, plan_triggers: emptyList,
+        data_gaps: emptyList, evidence: [], unread_notifications: 0,
+        reconciliation: { status: 'not_imported', as_of: null, diff_count: 0, important_count: 0 },
+        daily_report: { date: DATE, status: 'not_yet' },
+      })),
+    );
+    renderAt(path);
+    const badge = await screen.findByTestId('shadow-research', {}, { timeout: 5000 });
+    expect(within(badge).getByText('影子/研究｜研究用、未经实盘验证')).toBeVisible();
+    expect(badge).toHaveTextContent(DATE);
+    expect(within(badge).getByRole('link')).toHaveAttribute('href', '/strategies#shadow-example');
+    expect(badge.closest('details')).toBeNull();
+    expect(screen.getAllByTestId('shadow-research')).toHaveLength(1);
+  },
+);

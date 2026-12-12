@@ -17,7 +17,7 @@ import {
   hasSameDayEvalInputGap, INPUT_GAP, INSTANCE_LIST_INCOMPLETE, INSTANCE_READ_ERROR, NO_SIGNAL_YET,
   summarizeInstances, type InstanceSummary,
 } from '../../lib/signalEmptyState';
-import { LifecycleBadge } from './LifecycleBadge';
+import { LifecycleBadge, ResearchNotice } from './LifecycleBadge';
 
 const STATES = ENUMS.candidate_signal_state as readonly CandidateSignalState[];
 const HORIZONS = ENUMS.horizon as readonly Horizon[];
@@ -150,7 +150,7 @@ function SignalsList({ sp, setParam, clearFilters }: {
           },
           {
             title: '策略', key: 'strategy',
-            render: (_v, r) => <span>{r.strategy_name} <LifecycleBadge lifecycle={r.lifecycle} /></span>,
+            render: (_v, r) => r.shadow_research ? <ResearchNotice item={r} /> : <span>{r.strategy_name} <LifecycleBadge lifecycle={r.lifecycle} /></span>,
           },
           { title: '周期', dataIndex: 'horizon', width: 80, render: (h: Horizon) => (labelOf(HORIZON, h) ?? '未知') },
           {

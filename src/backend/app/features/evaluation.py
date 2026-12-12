@@ -156,6 +156,7 @@ def evaluate_payload(
     scalars: list[dict[str, Any]] | None = None,
     holding: dict[str, Any] | None = None,
     lots: list[dict[str, Any]] | None = None,
+    position_weight: dict[str, Any] | None = None,
     entry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     instrument = next(
@@ -171,6 +172,7 @@ def evaluate_payload(
         scalars=scalars,
         registry=registry,
         lots=lots,
+        position_weight=position_weight,
         entry=entry,
     )
     result = RuleEvaluator().evaluate(
