@@ -946,3 +946,5 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 11:09 MST｜AUTH-S2-19BARS@9ad29751｜WIP｜已核主干 ea9a9c2b 授权条款、编排者裁定和 ai.2 签注。仅 ai.0 按 FIX1 39e7aa22d7bb 执行第一阶段，范围限 4 股 19 格同源日线，1A 串行、共账≤19 次、禁重试，异常即停报。ai.2 先核字段与状态，后验全池零残余。未核零残余不进第二阶段，无新端点。
 - 2026-12-12 11:12 MST｜S2-19BARS-PREFLIGHT-AI0｜BLOCK｜11:11 MST 只读复现 4 股 19 格（16 可替换、3 缺行）。旧请求保护初筛 8 日 12 格，至少 1 日 2 格无法证明先前尝试范围，uncertain_days=0 不成立。整批停止，入队 0、实发 0/19、零写库、未装卡，复权关闭。已直报并核送达，ai.0、ai.2 仅只读交叉核数。｜done/8080-GAP1-1212/s2-19bars-preflight-ai0.md
 - 2026-12-12 11:12 MST｜S2-19BARS-ZERO-XCHECK-AI2｜BLOCK｜预对齐另发现 FIX1 审计字段写法有歧义。真实终态须同时满足 kind=replace_result 与 value=committed，逐格唯一，禁止据单键放行。｜错题 #85，done/8080-GAP1-1212/xcheck-s2-19bars-zero-ai2.md
+- 2026-12-12 11:16 MST｜IDLE-FILL-1212@e4940bf5｜WIP｜当轮已发并逐席读回。ai.4 公告空根因与修复 PR，ai.6 查 DU-5/S-02 和 STRAT-LIB-1209、ai.0 研究文档候选，ai.3 今日关注与信号卡缺失提示归因，ai.1 备 12-14 日报和影子信号验收脚本与自测。ai.3 原输入为 Tab 建议，无未发指令。11:16 MST ai.0/1/2/3/4/6 均在处理，ai.5 休息，ai.7 仅最高风险终审。禁动运行树、禁新端点、禁启用策略，作者不自验。｜done/IDLE-FILL-1212/
+- 2026-12-12 11:16 MST｜S2-19BARS-PROTECTION-AI0｜BLOCK｜首席核数 19 格中确定保护 6、未知 4、未命中 9；初筛 12 格中 2 格旧父链已可证。未知 4 格现有证据未能闭合，整批停，ai.2 独立核对中。｜done/8080-GAP1-1212/s2-19bars-protection-ai0.md
