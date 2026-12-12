@@ -297,6 +297,8 @@ describe.each(paths)('%s 共用市场展示', (path) => {
     expect(regime).toHaveTextContent(/市场状态\s*—/);
     expect(regime).toHaveTextContent('参考仓位区间暂不可用');
     expect(regime).not.toHaveTextContent(/参考仓位区间\s*0/);
+    expect(within(regime).getByText('参数未验证｜仅供展示')).toBeVisible();
+    expect(within(regime).getByText('工程覆盖保护门槛（95%，参数未验证）')).toBeVisible();
 
     const gap = screen.getByTestId('market-gap-note');
     expect(gap).toHaveTextContent('无本人行情来源（虚构夹具）');
@@ -305,14 +307,25 @@ describe.each(paths)('%s 共用市场展示', (path) => {
     expect(container.innerHTML).not.toMatch(/NaN|Infinity|undefined/);
   });
 
-  it('未批准 regime 保持 null 与 market.regime/no_source 缺口', async () => {
+  it('未批准 regime 保持 null 与 market.regime/no_source 一级直显缺口及双未验证提示', async () => {
     mount(path, MARKET_OVERVIEW_REGIME_GATED);
     const regime = await screen.findByTestId('regime-panel');
     expect(regime).toHaveTextContent(/市场状态\s*—/);
     expect(regime).toHaveTextContent('参考仓位区间暂不可用');
+    expect(within(regime).getByText('参数未验证｜仅供展示')).toBeVisible();
+    expect(within(regime).getByText('工程覆盖保护门槛（95%，参数未验证）')).toBeVisible();
     const gap = screen.getByTestId('market-gap-note');
     expect(gap).toHaveTextContent('F25/G-02 参数未批准，未生成市场环境结论（虚构夹具）');
     expect(gap.querySelector('[data-reason="no_source"]')).not.toBeNull();
+  });
+
+  it('已知 regime 与参考仓位区间旁常显双未验证提示', async () => {
+    mount(path, { ...base, regime: 'uptrend', regime_position_range: { min_pct: '60', max_pct: '90' } });
+    const regime = await screen.findByTestId('regime-panel');
+    expect(regime).toHaveTextContent('市场状态 上行');
+    expect(regime).toHaveTextContent('参考仓位区间 60–90%');
+    expect(within(regime).getByText('参数未验证｜仅供展示')).toBeVisible();
+    expect(within(regime).getByText('工程覆盖保护门槛（95%，参数未验证）')).toBeVisible();
   });
 
   it('初始指数名单为空时显示独立空态，且不请求指数图', async () => {

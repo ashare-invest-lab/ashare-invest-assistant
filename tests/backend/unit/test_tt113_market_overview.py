@@ -704,7 +704,7 @@ def test_market_overview_empty_state_is_honest(world: OverviewState) -> None:
     regime_gap = next((gap for gap in payload["gaps"] if gap["key"] == "market.regime"), None)
     if is_unwired_empty_state(payload) and regime_gap is None:
         pytest.xfail("T-B210 未实现：空态须含契约 §7 的 market.regime/no_source")
-    assert regime_gap is not None and regime_gap["reason"] == "no_source" and "F25/G-02 参数未批准" in regime_gap["message"]
+    assert regime_gap is not None and regime_gap["reason"] == "no_source" and "参数未验证｜仅供展示" in regime_gap["message"]
     assert all(gap["reason"] == "no_source" for gap in payload["gaps"])
     assert all(gap["reason"] != "pending" for gap in payload["gaps"])
 
@@ -1029,7 +1029,7 @@ def test_market_overview_regime_remains_gated(catalog_status: str, world: Overvi
         pytest.xfail("T-B210 未实现：F25/G-02 未批准时 regime 门控，契约 §7/§9")
     assert regime_gap is not None
     assert regime_gap["reason"] == "no_source"
-    assert "F25/G-02 参数未批准" in regime_gap["message"]
+    assert "参数未验证｜仅供展示" in regime_gap["message"]
 
 
 def test_market_overview_no_licence_or_all_future_is_unavailable(world: OverviewState) -> None:

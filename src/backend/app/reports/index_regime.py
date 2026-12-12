@@ -83,6 +83,142 @@ class IndexRegime:
 
 
 @dataclass(frozen=True)
+class BenchmarkPoint:
+    trade_date: dt.date
+    close: Decimal
+    seen_at: dt.datetime
+    projected_at: dt.datetime
+    bar_hash: str
+
+
+@dataclass(frozen=True)
+class BenchmarkSeries:
+    day_verified_open: bool
+    open_days: tuple[dt.date, ...]
+    calendar_available_at: dt.datetime | None
+    closes: dict[dt.date, BenchmarkPoint]
+
+
+def read_benchmark_series(
+    conn: Connection,
+    licence: uuid.UUID,
+    day: dt.date,
+    cutoff: dt.datetime,
+    *,
+    max_calendar_days: int = 240,
+) -> BenchmarkSeries:
+    """Read continuous verified open days ending at ``day`` and same-licence CSI 300 closes.
+
+    Reuses the exact calendar provenance and ``index_daily_bar_versions``/``raw_payloads``
+    visibility semantics of F50 without exposing F50's regime classification.
+    """
+    calendar = trading_calendar.c
+    cal_rows = conn.execute(
+        select(
+            calendar.date,
+            calendar.is_open,
+            calendar.source,
+            calendar.first_seen_at,
+            calendar.fetched_at,
+        )
+        .where(calendar.date <= day)
+        .order_by(calendar.date.desc())
+        .limit(max_calendar_days)
+    ).all()
+    if not cal_rows or cal_rows[0].date != day or not cal_rows[0].is_open:
+        return BenchmarkSeries(False, (), None, {})
+
+    audit = (
+        _audited_calendar(get_settings().config_dir)
+        if any(row.source is None for row in cal_rows)
+        else None
+    )
+    open_desc: list[dt.date] = []
+    max_cal_at: dt.datetime | None = None
+    prev_date: dt.date | None = None
+    for row in cal_rows:
+        cal_at = _calendar_available(
+            day=row.date,
+            is_open=row.is_open,
+            source=row.source,
+            first_seen_at=row.first_seen_at,
+            fetched_at=row.fetched_at,
+            cutoff=cutoff,
+            audit=audit,
+        )
+        if cal_at is None:
+            if row.date == day:
+                return BenchmarkSeries(False, (), None, {})
+            break
+        if prev_date is not None and prev_date - row.date != dt.timedelta(days=1):
+            break
+        prev_date = row.date
+        max_cal_at = cal_at if max_cal_at is None else max(max_cal_at, cal_at)
+        if row.is_open:
+            open_desc.append(row.date)
+
+    open_days = tuple(reversed(open_desc))
+    open_set = set(open_days)
+    version = index_daily_bar_versions.c
+    projected_at = raw_payloads.c.index_projected_at
+    index_receipts = index_daily_bar_versions.join(
+        raw_payloads, version.raw_payload_id == raw_payloads.c.id,
+    )
+    ranked = (
+        select(
+            version.trade_date,
+            version.close,
+            version.seen_at,
+            version.bar_hash,
+            projected_at,
+            func.row_number()
+            .over(
+                partition_by=version.trade_date,
+                order_by=version.seen_at.desc(),
+            )
+            .label("position"),
+        )
+        .select_from(index_receipts)
+        .where(
+            version.code == BENCHMARK,
+            version.licence_id == licence,
+            version.trade_date >= open_days[0],
+            version.trade_date <= day,
+            version.seen_at <= cutoff,
+            projected_at <= cutoff,
+        )
+        .subquery()
+    )
+    bar_rows = conn.execute(
+        select(
+            ranked.c.trade_date,
+            ranked.c.close,
+            ranked.c.seen_at,
+            ranked.c.bar_hash,
+            ranked.c.index_projected_at,
+        )
+        .where(ranked.c.position == 1)
+        .order_by(ranked.c.trade_date)
+    ).all()
+    closes: dict[dt.date, BenchmarkPoint] = {}
+    for row in bar_rows:
+        if row.trade_date not in open_set:
+            continue
+        if row.seen_at < final_at(row.trade_date):
+            continue
+        if row.close is None or not row.close.is_finite() or row.close <= 0:
+            continue
+        closes[row.trade_date] = BenchmarkPoint(
+            trade_date=row.trade_date,
+            close=row.close,
+            seen_at=row.seen_at,
+            projected_at=row.index_projected_at,
+            bar_hash=row.bar_hash,
+        )
+    return BenchmarkSeries(True, open_days, max_cal_at, closes)
+
+
+@dataclass(frozen=True)
 class AuditedCalendar:
     first: dt.date
     last: dt.date

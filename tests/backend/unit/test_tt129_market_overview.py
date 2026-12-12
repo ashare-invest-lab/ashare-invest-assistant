@@ -273,7 +273,7 @@ def test_http_observed_stock_with_missing_amount_keeps_partial_semantics(
             {
                 "key": "market.regime",
                 "reason": "no_source",
-                "message": "F25/G-02 参数未批准，未生成市场环境结论。",
+                "message": "大盘环境（参数未验证｜仅供展示）：2026-11-13 交易日历缺少可核开市证据",
             },
             {
                 "key": "market.turnover_total",

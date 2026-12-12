@@ -172,6 +172,7 @@ function AccountPanel({ r }: { r: DailyReport }) {
   const hi = range ? clampPct(Number(range.max_pct)) : 0;
   const rec = tagOf(RECONCILIATION, r.reconciliation.status);
   const recTo = r.account_id ? `/portfolio?tab=reconciliation&account_id=${encodeURIComponent(r.account_id)}` : null;
+  const regimeGap = r.gaps.find((g) => g.key === 'market.regime');
   return (
     <section className="panel acct" data-testid="report-account">
       <div className="panel-head">
@@ -191,18 +192,6 @@ function AccountPanel({ r }: { r: DailyReport }) {
             <div><label>当日盈亏</label><b className={`mono ${pctClass(a.pnl_day)}`}>{a.pnl_day === null ? '—（缺少计算基准）' : signed(a.pnl_day)}</b></div>
           </div>
           <ArchivedValuation report={r} />
-          <div className="regime">
-            <div className="small">
-              大盘环境 <Tag color={labelOf(REGIME, r.market.regime) ? 'blue' : undefined}>{r.market.regime ? (labelOf(REGIME, r.market.regime) ?? '未知') : '未知'}</Tag>
-              {range ? `参考仓位区间 ${lo}–${hi}%（模板参数，不是指令）` : '参考仓位区间：缺失'}{a.position_vs_regime ? ` · 当前${(labelOf(VS_REGIME, a.position_vs_regime) ?? '未知')}` : ''}
-            </div>
-            {range && a.position_pct !== null ? (
-              <div className="regime-bar" role="img" aria-label={`当前仓位 ${a.position_pct === null ? '—（缺少资产分母）' : `${fmtNum(a.position_pct, 1)}%`}，参考区间 ${lo}–${hi}%`}>
-                <div className="band" style={{ left: `${lo}%`, width: `${Math.max(0, hi - lo)}%` }} />
-                <div className="mark" style={{ left: `${clampPct(Number(a.position_pct))}%` }} />
-              </div>
-            ) : null}
-          </div>
         </>
       ) : (
         <div className="muted small" data-testid="report-no-account">
@@ -210,6 +199,27 @@ function AccountPanel({ r }: { r: DailyReport }) {
           <Link to="/portfolio/import">去导入交割单 ›</Link>
         </div>
       )}
+      <div className="regime" data-testid="report-market-regime">
+        <div className="small">
+          大盘环境 <Tag color={labelOf(REGIME, r.market.regime) ? 'blue' : undefined}>{r.market.regime ? (labelOf(REGIME, r.market.regime) ?? '未知') : '未知'}</Tag>
+          {range ? `参考仓位区间 ${lo}–${hi}%（模板参数，不是指令）` : '参考仓位区间：缺失'}{a?.position_vs_regime ? ` · 当前${(labelOf(VS_REGIME, a.position_vs_regime) ?? '未知')}` : ''}
+        </div>
+        <div className="small" data-testid="report-regime-notices" style={{ marginTop: 4 }}>
+          <Tag color="warning">参数未验证｜仅供展示</Tag>
+          <Tag>工程覆盖保护门槛（95%，参数未验证）</Tag>
+        </div>
+        {regimeGap ? (
+          <div className="muted small" data-testid="report-regime-gap" style={{ marginTop: 4 }}>
+            缺口：{regimeGap.message}
+          </div>
+        ) : null}
+        {range && a && a.position_pct !== null ? (
+          <div className="regime-bar" role="img" aria-label={`当前仓位 ${a.position_pct === null ? '—（缺少资产分母）' : `${fmtNum(a.position_pct, 1)}%`}，参考区间 ${lo}–${hi}%`}>
+            <div className="band" style={{ left: `${lo}%`, width: `${Math.max(0, hi - lo)}%` }} />
+            <div className="mark" style={{ left: `${clampPct(Number(a.position_pct))}%` }} />
+          </div>
+        ) : null}
+      </div>
     </section>
   );
 }

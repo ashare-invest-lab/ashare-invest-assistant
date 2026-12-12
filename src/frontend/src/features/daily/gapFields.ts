@@ -85,8 +85,10 @@ export function isPlannedFeatureGap(
   return false;
 }
 
-// Keep this helper for MarketPage.tsx:45 (market.breadth.bj_gate secondary fold);
+// Only a confirmed absence from the personal pool makes the BJ gate secondary.
 // market.regime (F25/G-02) has been removed per 8080-3C3D-G1.
-export function isPlannedMarketGap(_gap: Gap): boolean {
-  return false;
+export function isPlannedMarketGap(gap: Gap): boolean {
+  return gap.reason === 'no_source'
+    && gap.key === 'market.breadth.bj_gate'
+    && gap.message.includes('本人池无北交所标的');
 }

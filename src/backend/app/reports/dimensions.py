@@ -38,6 +38,8 @@ from app.reports import adjustment_gaps
 from app.reports.close_limits import LimitObservation
 from app.reports.index_regime import FEATURE as INDEX_REGIME
 from app.reports.index_regime import IndexRegime
+from app.reports.market_regime import FEATURE as MARKET_REGIME
+from app.reports.market_regime import MarketRegimeResult
 from app.reports.models import DailyDimensionAnalysis
 from app.schemas.enums import (
     DataProvider,
@@ -595,7 +597,9 @@ def reported_profits(
 
 def collect(
     conn: Connection, data: dict[str, Any], dimension: str,
-    *, index_signal: IndexRegime | None = None,
+    *,
+    index_signal: IndexRegime | None = None,
+    regime_signal: MarketRegimeResult | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], dict[str, Any]]:
     code, day = data["code"], data["day"]
     evidence, facts, refs, gaps, basis_by_key, stamps = [], [], [], [], {}, []
@@ -604,12 +608,21 @@ def collect(
         unit: str | None
         amount_verified = False
         index_proof = None
+        regime_proof = None
         if key == INDEX_REGIME and index_signal is not None:
             value, unit, at = index_signal.value, "enum", index_signal.available_at
             basis = index_signal.basis()
             local_gaps = [missing(key, index_signal.gap)] if index_signal.gap else []
             if value is not None:
                 index_proof = index_signal.evidence(code + ":dimension")
+        elif key == MARKET_REGIME and regime_signal is not None:
+            value, unit, at = regime_signal.regime, "enum", regime_signal.available_at
+            basis = regime_signal.dimension_basis()
+            local_gaps = (
+                [missing(key, regime_signal.gap_message)] if regime_signal.gap_message else []
+            )
+            if value is not None:
+                regime_proof = regime_signal.evidence(code + ":dimension")
         elif key in {"f.close_qfq", "f.high_qfq", "f.low_qfq", "f.rsi14", "f.amount"}:
             if data["frame_error"]:
                 raise ValueError("daily_frame_invalid")
@@ -639,7 +652,11 @@ def collect(
         else:
             value, unit, at, local_gaps, basis = scalar(conn, data, key)
         limit_verified = value is not None and key in data.get("limit_facts", {})
-        if index_proof is None:
+        if index_proof is not None:
+            proof = index_proof
+        elif regime_proof is not None:
+            proof = regime_proof
+        else:
             # Null evidence describes a missing-source assessment.
             assessment = dt.datetime.combine(day, dt.time.min, BEIJING)
             proof = Evidence(
@@ -658,8 +675,6 @@ def collect(
                     EpistemicType.ESTIMATE if value is not None else EpistemicType.HYPOTHESIS
                 ),
             )
-        else:
-            proof = index_proof
         identifier = proof.id
         evidence.append(proof.model_dump(mode="json"))
         refs.append(
@@ -673,6 +688,8 @@ def collect(
             reading = key + " = " + str(value)
             if index_proof is not None and index_signal is not None:
                 reading = index_signal.text
+            elif regime_proof is not None and regime_signal is not None:
+                reading = regime_signal.text
             facts.append({"text": reading, "expr": None, "evidence_ids": [identifier]})
             if at is not None:
                 stamps.append(at)
@@ -760,6 +777,7 @@ def build_with_suspension(
     now: dt.datetime,
     *,
     index_signal: IndexRegime | None = None,
+    regime_signal: MarketRegimeResult | None = None,
     limit_facts: dict[str, LimitObservation] | None = None,
     post_close_bar_recovery: bool = False,
 ) -> tuple[uuid.UUID, list[dict[str, Any]], list[dict[str, Any]], bool]:
@@ -800,7 +818,10 @@ def build_with_suspension(
     for dimension in GROUPS:
         try:
             with conn.begin_nested():
-                result, proof, basis = collect(conn, data, dimension, index_signal=index_signal)
+                result, proof, basis = collect(
+                    conn, data, dimension,
+                    index_signal=index_signal, regime_signal=regime_signal,
+                )
         except (ValueError, KeyError, TypeError, ArithmeticError, SQLAlchemyError) as exc:
             result = {
                 "dimension": dimension,

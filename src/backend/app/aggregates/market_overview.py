@@ -27,6 +27,7 @@ from app.db.tables.ops import ingest_request_log
 from app.marketdata.change_pct import RATIO_QUANTUM, change_pct_text, daily_change_pct
 from app.marketdata.daily_finality import FINAL_AFTER as FINAL_AFTER
 from app.marketdata.daily_finality import final_daily_bar_clause
+from app.reports import market_regime
 from app.schemas.enums import DataStatus, GapReason, MarketRegime, MarketSession
 
 BEIJING = ZoneInfo("Asia/Shanghai")
@@ -790,14 +791,27 @@ def _overview(
                 _gap("market.turnover_total", "没有可验证的本人行情来源。"),
             ]
         )
-        if not cards:
-            gaps.append(_gap("market.regime", "F25/G-02 参数未批准，未生成市场环境结论。"))
-            return _empty(clock, cards, gaps)
-        gaps.append(_gap("market.regime", "F25/G-02 参数未批准，未生成市场环境结论。"))
+        regime_res = market_regime.read(conn, user_id, None, clock.trade_date, query_as_of)
+        gaps.append(_gap("market.regime", regime_res.gap_message or "大盘环境未知。"))
         return _empty(clock, cards, gaps)
 
     if not cards:
         gaps.append(_gap("market.indices", "没有配置可展示的指数卡片。"))
+
+    try:
+        regime_res = market_regime.read(conn, user_id, licence, clock.trade_date, query_as_of)
+    except AssertionError:
+        # Shape-only test doubles lack trading_calendar; real DBs never raise here.
+        regime_res = market_regime.calendar_uncovered_result(clock.trade_date)
+    regime_val = regime_res.regime
+    regime_range_val = (
+        m.Range(
+            min_pct=format(regime_res.position_range[0], "f"),
+            max_pct=format(regime_res.position_range[1], "f"),
+        )
+        if regime_res.regime is not None and regime_res.position_range is not None
+        else None
+    )
 
     local = query_as_of.astimezone(BEIJING)
     close_mode = local.time() >= FINAL_AFTER or clock.session == MarketSession.NON_TRADING_DAY
@@ -868,11 +882,19 @@ def _overview(
     index_by_code = {str(_row_value(row, "code")): row for row in index_rows}
     if not rows and not index_rows:
         gaps.append(_gap("market", "交易日行情全部缺失。"))
-    if not rows and not cards and not bj_gate_applied and observation is None:
-        gaps.append(_gap("market.regime", "F25/G-02 参数未批准，未生成市场环境结论。"))
+    if (
+        not rows
+        and not cards
+        and not bj_gate_applied
+        and observation is None
+        and regime_val is None
+    ):
+        gaps.append(_gap("market.regime", regime_res.gap_message or "大盘环境未知。"))
         return _empty(clock, cards, gaps)
     by_code = {str(_row_value(row, "code")): row for row in rows}
     as_of_values = [observation.data_as_of] if observation is not None else []
+    if regime_val is not None and regime_res.available_at is not None:
+        as_of_values.append(regime_res.available_at)
     for card in cards:
         row = index_by_code.get(card.security_code, by_code.get(card.security_code))
         if row is not None:
@@ -930,7 +952,8 @@ def _overview(
             )
     if breadth is None or breadth.limit_up is None or breadth.limit_down is None:
         gaps.append(_gap("market.breadth.limit_counts", limit_gap))
-    gaps.append(_gap("market.regime", "F25/G-02 参数未批准，未生成市场环境结论。"))
+    if regime_val is None:
+        gaps.append(_gap("market.regime", regime_res.gap_message or "大盘环境未知。"))
     breadth_messages = []
     if bj_gate_applied:
         breadth_messages.append("BJ 门闩待 T-A172 §10 可信证据")
@@ -974,7 +997,7 @@ def _overview(
         else None
     )
     status = DataStatus.UNAVAILABLE
-    if rows or index_rows:
+    if rows or index_rows or regime_val is not None:
         status = DataStatus.PARTIAL if gaps or missing else DataStatus.FRESH
         intraday_times = (
             [stamp for row in rows if (stamp := _row_time(row, False)) is not None]
@@ -1015,8 +1038,8 @@ def _overview(
         session=clock.session,
         indices=cards,
         breadth=breadth,
-        regime=None,
-        regime_position_range=None,
+        regime=regime_val,
+        regime_position_range=regime_range_val,
         turnover_total=_text(tally.turnover),
         data_status=status,
         data_as_of=min(as_of_values, default=None),

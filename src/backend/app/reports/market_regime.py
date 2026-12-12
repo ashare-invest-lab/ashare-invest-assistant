@@ -1,36 +1,53 @@
 """Read-only F24/F25 market regime derivation (8080-3C3D-G1, display-only, unverified params).
 
 Parameter provenance (plan-g1-ai4.md v2):
-- Thresholds 0.5 / 0.4 and 2-day confirmation are display-only examples (参数未验证｜仅供展示).
-- Engineering coverage guard: SH & SZ each require 100 * valid >= 95 * universe
+- Martin Zweig, *Winning on Wall Street* (1986); StockCharts Breadth Thrust / TeleChart T2103
+  traceability only. A-share denominator includes flat stocks, 20-day SMA, 2-day confirmation:
+  thresholds 0.5 / 0.4 are display-only examples (参数未验证｜仅供展示).
+- Engineering coverage guard: SH and SZ each independently require a complete non-empty
+  listed-stock universe and ``100 * valid >= 95 * universe``
   (工程覆盖保护门槛（95%，参数未验证）).
-- F24 window: latest 20 open trading days with >= 15 valid days (feature_spec.md §F24).
+- F24 window: fixed latest 20 open trading days with ``>= 15`` valid days (feature_spec.md §F24).
 - Historical daily bars are read through a single wrapper ``final_history_bar_clause``
-  delegating to ``daily_finality.final_daily_bar_clause`` (decoupled from N11a).
+  delegating to ``daily_finality.final_daily_bar_clause`` (decoupled from N11a; N11b switches
+  this single hook).
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import json
 import uuid
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
 from sqlalchemy import ColumnElement, Connection, select
 
 from app.config import get_settings
-from app.db.tables.market import daily_bars, quotes_snapshot, securities, trading_calendar
+from app.db.tables.market import (
+    daily_bars,
+    quotes_snapshot,
+    securities,
+    security_listing_status_history,
+)
 from app.db.tables.ops import ingest_request_log
 from app.marketdata.daily_finality import BEIJING, final_daily_bar_clause
 from app.marketdata.index_bars import SOURCE as INDEX_SOURCE
+from app.marketdata.index_bars import final_at as index_final_at
 from app.reports import index_regime
-from app.schemas.enums import MarketRegime
+from app.schemas.enums import DataProvider, EpistemicType, MarketRegime
+from app.signals.models import Evidence
 
+FEATURE = "f.market_regime"
 ALGO_VERSION = "g1-market-regime-v1"
 DISPLAY_NOTICE = "参数未验证｜仅供展示"
 COVERAGE_NOTICE = "工程覆盖保护门槛（95%，参数未验证）"
+EX_RIGHTS_NOTE = "除权日按源前收（V2口径未核）"
+FULL_MARKET_ENDPOINT = "mairui.ssjy_all"
 UP_THRESHOLD = Decimal("0.5")
 DOWN_THRESHOLD = Decimal("0.4")
 COVERAGE_PCT = 95
@@ -39,9 +56,16 @@ BREADTH_MIN_VALID = 15
 INDEX_MA20_WINDOW = 20
 INDEX_MA60_WINDOW = 60
 INDEX_MA60_MIN_VALID = 45
+CONFIRM_DAYS = 2
+MAX_REPLAY_CANDIDATES = 6
 Q4 = Decimal("0.0001")
 _SNAPSHOT_CLOSE_TIME = dt.time(15, 5)
 _MARKET_CLOSE_TIME = dt.time(15, 0)
+LABELS = {
+    MarketRegime.UPTREND: "上行",
+    MarketRegime.RANGE: "震荡",
+    MarketRegime.DOWNTREND: "下行",
+}
 
 
 @dataclass(frozen=True)
@@ -56,6 +80,8 @@ class BreadthDay:
     source: str
     available_at: dt.datetime | None
     issue: str | None = None
+    sh_complete: bool = True
+    sz_complete: bool = True
 
 
 @dataclass(frozen=True)
@@ -65,6 +91,50 @@ class MarketRegimeResult:
     available_at: dt.datetime | None
     gap_message: str | None
     summary_meta: dict[str, Any]
+    received_at: dt.datetime | None = None
+    input_hash: str = ""
+
+    @property
+    def text(self) -> str:
+        if self.regime is None or self.position_range is None:
+            raise ValueError("missing_market_regime")
+        lo, hi = self.position_range
+        sma20 = self.summary_meta.get("breadth_sma20") or "—"
+        b_valid = self.summary_meta.get("breadth_window_valid", 0)
+        i_valid = self.summary_meta.get("index_ma60_valid", 0)
+        return (
+            f"大盘环境（F25，{DISPLAY_NOTICE}）：{LABELS[self.regime]}，"
+            f"参考仓位区间 {format(lo, 'f')}–{format(hi, 'f')}%；"
+            f"近20开市日宽度均值 {sma20}（有效 {b_valid}/{BREADTH_WINDOW} 日，{COVERAGE_NOTICE}），"
+            f"沪深300 60日均线有效 {i_valid}/{INDEX_MA60_WINDOW} 根（{EX_RIGHTS_NOTE}）。"
+        )
+
+    def evidence(self, namespace: str) -> Evidence:
+        if self.regime is None or self.available_at is None or not self.input_hash:
+            raise ValueError("missing_market_regime_evidence")
+        return Evidence(
+            id=f"{namespace}:{FEATURE}:{self.input_hash}",
+            key=FEATURE,
+            value=self.regime,
+            unit="enum",
+            provider=DataProvider.SYSTEM,
+            endpoint=f"reports:market-regime:{ALGO_VERSION}",
+            data_as_of=self.available_at,
+            fetched_at=self.received_at or self.available_at,
+            epistemic_type=EpistemicType.ESTIMATE,
+        )
+
+    def dimension_basis(self) -> dict[str, Any]:
+        return {
+            "algo_version": ALGO_VERSION,
+            "display_notice": DISPLAY_NOTICE,
+            "coverage_notice": COVERAGE_NOTICE,
+            "unverified": True,
+            "input_hash": self.input_hash,
+            "index_ma60_valid": self.summary_meta.get("index_ma60_valid"),
+            "breadth_window_valid": self.summary_meta.get("breadth_window_valid"),
+            "issue": self.summary_meta.get("issue"),
+        }
 
 
 def final_history_bar_clause(
@@ -74,16 +144,110 @@ def final_history_bar_clause(
     return final_daily_bar_clause(trade_date_col, fetched_at_col)
 
 
+def _canonical(value: Any) -> str:  # noqa: ANN401
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str, separators=(",", ":"))
+
+
+def _digest(value: Any) -> str:  # noqa: ANN401
+    return hashlib.sha256(_canonical(value).encode()).hexdigest()
+
+
+def _decimal(value: object) -> Decimal | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = Decimal(str(value))
+    except (InvalidOperation, ValueError):
+        return None
+    return number if number.is_finite() else None
+
+
+def _positive(value: object) -> bool:
+    number = _decimal(value)
+    return number is not None and number > 0
+
+
+def _same_time(raw: object, stamp: dt.datetime) -> bool:
+    if raw is None:
+        return True
+    if not isinstance(raw, str):
+        return False
+    try:
+        parsed = dt.datetime.fromisoformat(raw)
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None and parsed == stamp
+
+
 def _quantize4(value: Decimal) -> Decimal:
     return value.quantize(Q4, rounding=ROUND_HALF_UP)
 
 
+def _iso_utc(stamp: dt.datetime | None) -> str | None:
+    return stamp.astimezone(dt.UTC).isoformat() if stamp is not None else None
+
+
+def _base_meta(day: dt.date) -> dict[str, Any]:
+    return {
+        "algo_version": ALGO_VERSION,
+        "display_notice": DISPLAY_NOTICE,
+        "coverage_notice": COVERAGE_NOTICE,
+        "thresholds": {
+            "breadth_up": str(UP_THRESHOLD),
+            "breadth_down": str(DOWN_THRESHOLD),
+            "confirm_days": CONFIRM_DAYS,
+            "breadth_window": BREADTH_WINDOW,
+            "breadth_min_valid": BREADTH_MIN_VALID,
+            "index_ma20_window": INDEX_MA20_WINDOW,
+            "index_ma60_window": INDEX_MA60_WINDOW,
+            "index_ma60_min_valid": INDEX_MA60_MIN_VALID,
+            "coverage_pct": COVERAGE_PCT,
+            "unverified": True,
+        },
+        "sources": {
+            "index": INDEX_SOURCE,
+            "index_code": index_regime.BENCHMARK,
+            "today_breadth": f"quotes_snapshot:{FULL_MARKET_ENDPOINT}",
+            "history_breadth": "daily_bars:mairui:none",
+            "ex_rights_pre_close_note": EX_RIGHTS_NOTE,
+        },
+        "target_day": day.isoformat(),
+    }
+
+
+def _fail_result(
+    day: dt.date,
+    issue: str,
+    message: str,
+    extra_meta: Mapping[str, Any] | None = None,
+) -> MarketRegimeResult:
+    meta = {**_base_meta(day), **(extra_meta or {}), "regime": None, "issue": issue}
+    return MarketRegimeResult(None, None, None, message, meta, None, _digest(meta))
+
+
+def calendar_uncovered_result(day: dt.date) -> MarketRegimeResult:
+    """Fail-closed result when trading_calendar lacks verifiable open-day proof."""
+    return _fail_result(
+        day,
+        "calendar_uncovered",
+        f"大盘环境（{DISPLAY_NOTICE}）：{day} 交易日历缺少可核开市证据",
+    )
+
+
 def _classify_raw(
-    close: Decimal, ma20: Decimal, ma60: Decimal, breadth_sma20: Decimal,
+    close: Decimal,
+    closes20: Sequence[Decimal],
+    closes60: Sequence[Decimal],
+    bvals: Sequence[Decimal],
 ) -> MarketRegime:
-    if close > ma60 and ma20 > ma60 and breadth_sma20 > UP_THRESHOLD:
+    # Exact cross-multiplication avoids Decimal division rounding at threshold boundaries.
+    n20, n60, nb = len(closes20), len(closes60), len(bvals)
+    sum20 = sum(closes20, Decimal(0))
+    sum60 = sum(closes60, Decimal(0))
+    sum_b = sum(bvals, Decimal(0))
+    if close * n60 > sum60 and sum20 * n60 > sum60 * n20 and sum_b > UP_THRESHOLD * nb:
         return MarketRegime.UPTREND
-    if close < ma60 and ma20 < ma60 and breadth_sma20 < DOWN_THRESHOLD:
+    if close * n60 < sum60 and sum20 * n60 < sum60 * n20 and sum_b < DOWN_THRESHOLD * nb:
         return MarketRegime.DOWNTREND
     return MarketRegime.RANGE
 
@@ -118,180 +282,330 @@ def _regime_range(regime: MarketRegime | None) -> tuple[Decimal, Decimal] | None
     return (Decimal(str(band[0])), Decimal(str(band[1])))
 
 
-def _listed_sh_sz_universe(conn: Connection, day: dt.date) -> tuple[set[str], set[str]]:
+def _coverage_ok(valid: int, total: int, complete: bool) -> bool:
+    return complete and total > 0 and 100 * valid >= COVERAGE_PCT * total
+
+
+@dataclass(frozen=True)
+class _DailyUniverse:
+    sh: frozenset[str]
+    sz: frozenset[str]
+    sh_complete: bool
+    sz_complete: bool
+
+
+def _listed_sh_sz_universes(
+    conn: Connection, days: Sequence[dt.date], cutoff: dt.datetime,
+) -> dict[dt.date, _DailyUniverse]:
+    """Batch PIT SH/SZ listed stock universes for ``days`` (excludes BJ and non-stocks)."""
+    if not days:
+        return {}
+    min_day, max_day = min(days), max(days)
     s = securities.c
-    rows = conn.execute(
-        select(s.code, s.exchange).where(
-            s.type == "stock",
-            s.exchange.in_(("SH", "SZ")),
-            s.listing_status == "listed",
-            (s.list_date.is_(None) | (s.list_date <= day)),
+    stock_rows = conn.execute(
+        select(
+            s.code,
+            s.exchange,
+            s.list_date,
+            s.delist_date,
+            s.listing_status,
+            s.updated_at,
+            s.master_as_of,
+        ).where(s.type == "stock", s.exchange.in_(("SH", "SZ")))
+    ).all()
+    h = security_listing_status_history.c
+    hist_rows = conn.execute(
+        select(h.code, h.listing_status, h.valid_from, h.valid_until, h.recorded_at).where(
+            h.valid_from <= max_day,
+            h.valid_until.is_(None) | (h.valid_until > min_day),
         )
     ).all()
-    sh = {r.code for r in rows if r.exchange == "SH"}
-    sz = {r.code for r in rows if r.exchange == "SZ"}
-    return sh, sz
+    hist_by_code: dict[str, list[Any]] = {}
+    for hr in hist_rows:
+        hist_by_code.setdefault(hr.code, []).append(hr)
+
+    result: dict[dt.date, _DailyUniverse] = {}
+    for day in days:
+        sh: set[str] = set()
+        sz: set[str] = set()
+        sh_complete = sz_complete = True
+        for row in stock_rows:
+            ex = row.exchange
+            matching = [
+                hr
+                for hr in hist_by_code.get(row.code, ())
+                if hr.valid_from <= day and (hr.valid_until is None or hr.valid_until > day)
+            ]
+            if len(matching) > 1:
+                if ex == "SH":
+                    sh_complete = False
+                else:
+                    sz_complete = False
+                continue
+            hist = matching[0] if matching else None
+            if (
+                row.updated_at > cutoff
+                or (row.master_as_of is not None and row.master_as_of > cutoff)
+                or (hist is not None and hist.recorded_at > cutoff)
+            ):
+                if ex == "SH":
+                    sh_complete = False
+                else:
+                    sz_complete = False
+                continue
+            if (row.list_date is not None and row.list_date > day) or (
+                row.delist_date is not None and row.delist_date <= day
+            ):
+                continue
+            status = hist.listing_status if hist is not None else row.listing_status
+            if status in ("delisted", "delisting_period"):
+                continue
+            if status != "listed" or not row.code.endswith("." + ex):
+                if ex == "SH":
+                    sh_complete = False
+                else:
+                    sz_complete = False
+                continue
+            if ex == "SH":
+                sh.add(row.code)
+            else:
+                sz.add(row.code)
+        result[day] = _DailyUniverse(frozenset(sh), frozenset(sz), sh_complete, sz_complete)
+    return result
 
 
-def _coverage_ok(valid: int, total: int) -> bool:
-    return total > 0 and 100 * valid >= COVERAGE_PCT * total
-
-
-def _breadth_from_history(
+def _breadth_from_history_batch(
     conn: Connection,
     licence: uuid.UUID,
-    day: dt.date,
+    days: Sequence[dt.date],
     cutoff: dt.datetime,
-    sh_pool: set[str],
-    sz_pool: set[str],
-) -> BreadthDay:
+    universes: Mapping[dt.date, _DailyUniverse],
+) -> tuple[dict[dt.date, BreadthDay], set[str]]:
+    """Read historical final mairui daily bars in one batch query and return prev-day closes."""
+    if not days:
+        return {}, set()
     b = daily_bars.c
     rows = conn.execute(
-        select(b.code, b.close, b.pre_close, b.volume, b.is_suspended, b.fetched_at)
+        select(b.trade_date, b.code, b.close, b.pre_close, b.volume, b.is_suspended, b.fetched_at)
         .where(
-            b.trade_date == day,
+            b.trade_date.in_(days),
             b.adj_type == "none",
             b.source == "mairui",
             b.source_licence_id == licence,
             b.fetched_at <= cutoff,
             final_history_bar_clause(b.trade_date, b.fetched_at),
         )
+        .order_by(b.trade_date.asc(), b.code.asc(), b.fetched_at.desc())
     ).all()
-    seen: set[str] = set()
-    sh_valid = sz_valid = advancing = 0
-    latest_at: dt.datetime | None = None
+    rows_by_day: dict[dt.date, list[Any]] = {d: [] for d in days}
     for r in rows:
-        if r.code in seen:
-            continue
-        in_sh = r.code in sh_pool
-        in_sz = r.code in sz_pool
-        if not (in_sh or in_sz):
-            continue
-        seen.add(r.code)
-        if r.is_suspended is not False:
-            continue
-        if r.volume is None or r.volume <= 0:
-            continue
-        if r.close is None or r.pre_close is None or r.close <= 0 or r.pre_close <= 0:
-            continue
-        if not (r.close.is_finite() and r.pre_close.is_finite()):
-            continue
-        if in_sh:
-            sh_valid += 1
-        else:
-            sz_valid += 1
-        if r.close > r.pre_close:
-            advancing += 1
-        if latest_at is None or r.fetched_at > latest_at:
-            latest_at = r.fetched_at
-    if not (_coverage_ok(sh_valid, len(sh_pool)) and _coverage_ok(sz_valid, len(sz_pool))):
-        return BreadthDay(
-            day, sh_valid, len(sh_pool), sz_valid, len(sz_pool), advancing, None,
-            "daily_bars", latest_at, "coverage_below_95pct",
+        rows_by_day[r.trade_date].append(r)
+
+    prev_open = days[-1]
+    prev_closes: set[str] = set()
+    out: dict[dt.date, BreadthDay] = {}
+    for day in days:
+        uni = universes[day]
+        seen: set[str] = set()
+        sh_valid = sz_valid = advancing = 0
+        latest_at: dt.datetime | None = None
+        for r in rows_by_day[day]:
+            if r.code in seen:
+                continue
+            in_sh = r.code in uni.sh
+            in_sz = r.code in uni.sz
+            if not (in_sh or in_sz):
+                continue
+            seen.add(r.code)
+            if r.is_suspended is not False:
+                continue
+            close = _decimal(r.close)
+            if day == prev_open and close is not None and close > 0:
+                prev_closes.add(r.code)
+            pre_close = _decimal(r.pre_close)
+            volume = _decimal(r.volume)
+            if close is None or close <= 0 or pre_close is None or pre_close <= 0:
+                continue
+            if volume is None or volume <= 0:
+                continue
+            if in_sh:
+                sh_valid += 1
+            else:
+                sz_valid += 1
+            if close > pre_close:
+                advancing += 1
+            if latest_at is None or r.fetched_at > latest_at:
+                latest_at = r.fetched_at
+        ok = _coverage_ok(sh_valid, len(uni.sh), uni.sh_complete) and _coverage_ok(
+            sz_valid, len(uni.sz), uni.sz_complete
         )
-    total_valid = sh_valid + sz_valid
-    val = _quantize4(Decimal(advancing) / Decimal(total_valid))
-    return BreadthDay(
-        day, sh_valid, len(sh_pool), sz_valid, len(sz_pool), advancing, val,
-        "daily_bars", latest_at, None,
-    )
+        if not ok:
+            issue = (
+                "universe_incomplete"
+                if not (uni.sh_complete and uni.sz_complete)
+                else "coverage_below_95pct"
+            )
+            out[day] = BreadthDay(
+                day, sh_valid, len(uni.sh), sz_valid, len(uni.sz), advancing,
+                None, "daily_bars", latest_at, issue, uni.sh_complete, uni.sz_complete,
+            )
+        else:
+            val = Decimal(advancing) / Decimal(sh_valid + sz_valid)
+            out[day] = BreadthDay(
+                day, sh_valid, len(uni.sh), sz_valid, len(uni.sz), advancing,
+                val, "daily_bars", latest_at, None, uni.sh_complete, uni.sz_complete,
+            )
+    return out, prev_closes
 
 
 def _breadth_from_snapshot(
     conn: Connection,
     licence: uuid.UUID,
     day: dt.date,
-    prev_open: dt.date | None,
     cutoff: dt.datetime,
-    sh_pool: set[str],
-    sz_pool: set[str],
+    uni: _DailyUniverse,
+    prev_closes: set[str],
 ) -> BreadthDay:
+    """Read D-day breadth from the first verifiable 15:05+ full-market close snapshot batch."""
     log = ingest_request_log.c
     close_start = dt.datetime.combine(day, _SNAPSHOT_CLOSE_TIME, BEIJING)
     close_mark = dt.datetime.combine(day, _MARKET_CLOSE_TIME, BEIJING)
-    batch_row = conn.execute(
-        select(log.id, log.finished_at)
+    next_day_start = dt.datetime.combine(day + dt.timedelta(days=1), dt.time.min, BEIJING)
+    receipts = conn.execute(
+        select(log.id, log.requested_at, log.finished_at)
         .where(
             log.licence_id == licence,
-            log.endpoint_key.in_(("mairui.ssjy_all", "/hsrl/ssjy/all")),
+            log.endpoint_key == FULL_MARKET_ENDPOINT,
+            log.requester == "market.close",
             log.status == "done",
             log.http_status == 200,
             log.requested_at >= close_start,
+            log.requested_at < next_day_start,
+            log.finished_at >= log.requested_at,
             log.finished_at <= cutoff,
         )
-        .order_by(log.requested_at.asc(), log.id.asc())
-        .limit(1)
-    ).one_or_none()
-    if batch_row is None:
-        return BreadthDay(
-            day, 0, len(sh_pool), 0, len(sz_pool), 0, None,
-            "quotes_snapshot", None, "snapshot_batch_missing",
-        )
-    q = quotes_snapshot.c
-    snaps = conn.execute(
-        select(q.code, q.price, q.pct_change, q.volume, q.ts, q.fetched_at)
-        .where(
-            q.source_licence_id == licence,
-            q.fetched_at >= close_start,
-            q.fetched_at <= cutoff,
-            q.ts >= close_mark,
-            q.ts <= q.fetched_at,
-        )
+        .order_by(log.requested_at.asc(), log.finished_at.asc(), log.id.asc())
     ).all()
-    prev_closes: set[str] = set()
-    if prev_open is not None:
-        b = daily_bars.c
-        prev_closes = set(
-            conn.scalars(
-                select(b.code).where(
-                    b.trade_date == prev_open,
-                    b.adj_type == "none",
-                    b.source == "mairui",
-                    b.source_licence_id == licence,
-                    b.fetched_at <= cutoff,
-                    b.close.is_not(None),
-                    b.close > 0,
-                    final_history_bar_clause(b.trade_date, b.fetched_at),
-                )
+    q = quotes_snapshot.c
+    selected_batch = None
+    selected_rows: list[Any] = []
+    for receipt in receipts:
+        rows = conn.execute(
+            select(
+                q.code, q.price, q.pct_change, q.volume, q.amount,
+                q.is_suspended, q.ts, q.fetched_at, q.payload,
+            ).where(
+                q.source == "mairui",
+                q.source_licence_id == licence,
+                q.batch_id == receipt.id,
             )
-        )
-    seen: set[str] = set()
-    sh_valid = sz_valid = advancing = 0
-    latest_at: dt.datetime | None = batch_row.finished_at
-    for r in snaps:
-        if r.code in seen:
+        ).all()
+        if not rows:
             continue
-        in_sh = r.code in sh_pool
-        in_sz = r.code in sz_pool
+        # Whole-batch visibility and receive-window integrity.
+        if any(
+            r.fetched_at > cutoff
+            or r.fetched_at > receipt.finished_at
+            or r.fetched_at < receipt.requested_at
+            or r.ts > cutoff
+            for r in rows
+        ):
+            continue
+        has_verifiable_close_row = any(
+            isinstance(r.payload, Mapping)
+            and r.payload.get("endpoint") == FULL_MARKET_ENDPOINT
+            and close_mark <= r.ts < next_day_start
+            and r.ts <= r.fetched_at
+            for r in rows
+        )
+        if has_verifiable_close_row:
+            selected_batch = receipt
+            selected_rows = list(rows)
+            break
+
+    if selected_batch is None:
+        return BreadthDay(
+            day, 0, len(uni.sh), 0, len(uni.sz), 0, None,
+            "quotes_snapshot", None, "snapshot_batch_missing", uni.sh_complete, uni.sz_complete,
+        )
+
+    frequencies = Counter(r.code for r in selected_rows)
+    sh_valid = sz_valid = advancing = 0
+    latest_at: dt.datetime = selected_batch.finished_at
+    for r in selected_rows:
+        if frequencies[r.code] != 1:
+            continue
+        in_sh = r.code in uni.sh
+        in_sz = r.code in uni.sz
         if not (in_sh or in_sz):
             continue
-        seen.add(r.code)
-        if r.code not in prev_closes:
+        payload = r.payload if isinstance(r.payload, Mapping) else None
+        if payload is None or payload.get("endpoint") != FULL_MARKET_ENDPOINT:
             continue
-        if r.volume is None or r.volume <= 0:
+        if not (close_mark <= r.ts < next_day_start and r.ts <= r.fetched_at):
             continue
-        if r.price is None or r.price <= 0 or r.pct_change is None:
+        if payload.get("dm") not in (None, r.code):
             continue
-        if not (r.price.is_finite() and r.pct_change.is_finite()):
+        if payload.get("p") is not None and _decimal(payload.get("p")) != _decimal(r.price):
+            continue
+        if not _same_time(payload.get("t"), r.ts):
+            continue
+        if r.is_suspended is True or payload.get("is_suspended") is True:
+            continue
+        if payload.get("shares_per_unit") not in ("1", "100"):
+            continue
+        if not (_positive(r.price) and _positive(r.volume) and _positive(r.amount)):
+            continue
+        pct = _decimal(r.pct_change)
+        if pct is None:
+            continue
+        raw_yc = payload.get("yc")
+        yc = _decimal(raw_yc)
+        has_pre_close = (yc is not None and yc > 0) or (raw_yc is None and r.code in prev_closes)
+        if not has_pre_close:
             continue
         if in_sh:
             sh_valid += 1
         else:
             sz_valid += 1
-        if r.pct_change > 0:
+        if pct > 0:
             advancing += 1
-        if latest_at is None or r.fetched_at > latest_at:
-            latest_at = r.fetched_at
-    if not (_coverage_ok(sh_valid, len(sh_pool)) and _coverage_ok(sz_valid, len(sz_pool))):
-        return BreadthDay(
-            day, sh_valid, len(sh_pool), sz_valid, len(sz_pool), advancing, None,
-            "quotes_snapshot", latest_at, "coverage_below_95pct",
-        )
-    val = _quantize4(Decimal(advancing) / Decimal(sh_valid + sz_valid))
-    return BreadthDay(
-        day, sh_valid, len(sh_pool), sz_valid, len(sz_pool), advancing, val,
-        "quotes_snapshot", latest_at, None,
+
+    ok = _coverage_ok(sh_valid, len(uni.sh), uni.sh_complete) and _coverage_ok(
+        sz_valid, len(uni.sz), uni.sz_complete
     )
+    if not ok:
+        issue = (
+            "universe_incomplete"
+            if not (uni.sh_complete and uni.sz_complete)
+            else "coverage_below_95pct"
+        )
+        return BreadthDay(
+            day, sh_valid, len(uni.sh), sz_valid, len(uni.sz), advancing,
+            None, "quotes_snapshot", latest_at, issue, uni.sh_complete, uni.sz_complete,
+        )
+    val = Decimal(advancing) / Decimal(sh_valid + sz_valid)
+    return BreadthDay(
+        day, sh_valid, len(uni.sh), sz_valid, len(uni.sz), advancing,
+        val, "quotes_snapshot", latest_at, None, uni.sh_complete, uni.sz_complete,
+    )
+
+
+def _coverage_record(bd: BreadthDay) -> dict[str, Any]:
+    return {
+        "date": bd.trade_date.isoformat(),
+        "source": bd.source,
+        "sh_valid": bd.sh_valid,
+        "sh_total": bd.sh_total,
+        "sz_valid": bd.sz_valid,
+        "sz_total": bd.sz_total,
+        "sh_complete": bd.sh_complete,
+        "sz_complete": bd.sz_complete,
+        "advancing": bd.advancing,
+        "breadth": format(_quantize4(bd.value), "f") if bd.value is not None else None,
+        "available_at": _iso_utc(bd.available_at),
+        "issue": bd.issue,
+    }
 
 
 def evaluate_from_series(
@@ -301,37 +615,30 @@ def evaluate_from_series(
     *,
     target_day: dt.date,
     available_at: dt.datetime | None = None,
+    received_at: dt.datetime | None = None,
+    extra_meta: Mapping[str, Any] | None = None,
+    candidate_count: int | None = None,
 ) -> MarketRegimeResult:
     """Pure deterministic F24/F25 evaluator over ordered open trading days ending at target_day."""
-    base_meta: dict[str, Any] = {
-        "algo_version": ALGO_VERSION,
-        "display_notice": DISPLAY_NOTICE,
-        "coverage_notice": COVERAGE_NOTICE,
-        "thresholds": {"up": str(UP_THRESHOLD), "down": str(DOWN_THRESHOLD), "unverified": True},
-        "coverage_pct": COVERAGE_PCT,
-        "target_day": target_day.isoformat(),
-    }
+    base_meta = {**_base_meta(target_day), **(extra_meta or {})}
     if not days or days[-1] != target_day or len(days) < BREADTH_WINDOW + 1:
         msg = (
-            f"开市日序列不足（{len(days)}/{BREADTH_WINDOW + 1}）；"
-            f"{DISPLAY_NOTICE}；{COVERAGE_NOTICE}"
+            f"大盘环境（{DISPLAY_NOTICE}）：{target_day} 连续已证开市日不足"
+            f"（{len(days)}/{BREADTH_WINDOW + 1}）"
         )
-        return MarketRegimeResult(
-            None, None, available_at, msg, {**base_meta, "issue": "calendar_short"}
-        )
+        return _fail_result(target_day, "calendar_short", msg, extra_meta)
 
     d_breadth = breadth_days.get(target_day)
-    if d_breadth is None or d_breadth.value is None:
-        issue = d_breadth.issue if d_breadth else "breadth_missing"
-        msg = f"{target_day} 当日宽度未通过（{issue}）；{DISPLAY_NOTICE}；{COVERAGE_NOTICE}"
-        return MarketRegimeResult(None, None, available_at, msg, {**base_meta, "issue": issue})
-
-    # Evaluate candidate days (last 2+ open days for 2-day confirmation).
     raw_states: list[MarketRegime | None] = []
-    last_issue: str | None = None
-    last_ma60_count = 0
-    last_breadth_count = 0
-    for idx in range(BREADTH_WINDOW - 1, len(days)):
+    candidate_issues: dict[dt.date, str | None] = {}
+    target_c20 = target_c60 = target_b = 0
+    target_sma20: Decimal | None = None
+    target_win20: Sequence[dt.date] = ()
+
+    start_idx = BREADTH_WINDOW - 1
+    if candidate_count is not None:
+        start_idx = max(start_idx, len(days) - max(CONFIRM_DAYS, candidate_count))
+    for idx in range(start_idx, len(days)):
         cand = days[idx]
         idx_close = index_closes.get(cand)
         win20 = days[idx - INDEX_MA20_WINDOW + 1 : idx + 1]
@@ -343,42 +650,111 @@ def evaluate_from_series(
             for d in win20
             if d in breadth_days and (v := breadth_days[d].value) is not None
         ]
-        last_ma60_count = len(closes60)
-        last_breadth_count = len(bvals)
-        if (
+        if cand == target_day:
+            target_c20, target_c60, target_b = len(closes20), len(closes60), len(bvals)
+            target_win20 = win20
+            if len(bvals) >= BREADTH_MIN_VALID:
+                target_sma20 = sum(bvals, Decimal(0)) / Decimal(len(bvals))
+
+        cand_issue: str | None = None
+        if cand == target_day and (d_breadth is None or d_breadth.value is None):
+            cand_issue = d_breadth.issue if d_breadth else "snapshot_batch_missing"
+        elif (
             idx_close is None
             or len(closes20) < INDEX_MA20_WINDOW
             or len(closes60) < INDEX_MA60_MIN_VALID
         ):
+            cand_issue = f"index_warmup_short:{len(closes60)}/{INDEX_MA60_MIN_VALID}"
+        elif len(bvals) < BREADTH_MIN_VALID:
+            cand_issue = f"breadth_window_short:{len(bvals)}/{BREADTH_MIN_VALID}"
+
+        candidate_issues[cand] = cand_issue
+        if cand_issue is not None or idx_close is None:
             raw_states.append(None)
-            last_issue = f"index_warmup_short:{len(closes60)}/{INDEX_MA60_MIN_VALID}"
             continue
-        if len(bvals) < BREADTH_MIN_VALID:
-            raw_states.append(None)
-            last_issue = f"breadth_window_short:{len(bvals)}/{BREADTH_MIN_VALID}"
-            continue
-        ma20 = sum(closes20, Decimal(0)) / Decimal(len(closes20))
-        ma60 = sum(closes60, Decimal(0)) / Decimal(len(closes60))
-        sma20 = sum(bvals, Decimal(0)) / Decimal(len(bvals))
-        raw_states.append(_classify_raw(idx_close, ma20, ma60, sma20))
+        raw_states.append(_classify_raw(idx_close, closes20, closes60, bvals))
 
     confirmed = confirm_regime_series(raw_states)
-    meta = {
+    pos_range = _regime_range(confirmed)
+    if confirmed is not None and pos_range is None:
+        confirmed = None
+
+    cov_days = [breadth_days[d] for d in days[-(BREADTH_WINDOW + 1) :] if d in breadth_days]
+    sma20_text = format(_quantize4(target_sma20), "f") if target_sma20 is not None else None
+    meta: dict[str, Any] = {
         **base_meta,
-        "index_ma60_valid": last_ma60_count,
-        "breadth_window_valid": last_breadth_count,
-        "target_coverage": {
-            "sh": f"{d_breadth.sh_valid}/{d_breadth.sh_total}",
-            "sz": f"{d_breadth.sz_valid}/{d_breadth.sz_total}",
-            "source": d_breadth.source,
-        },
-        "confirmed": confirmed.value if confirmed else None,
+        "index_ma20_valid": target_c20,
+        "index_ma60_valid": target_c60,
+        "breadth_window_valid": target_b,
+        "breadth_sma20": sma20_text,
+        "daily_coverage": [_coverage_record(bd) for bd in cov_days],
+        "regime": confirmed.value if confirmed else None,
+        "position_range": (
+            {"min_pct": format(pos_range[0], "f"), "max_pct": format(pos_range[1], "f")}
+            if pos_range is not None
+            else None
+        ),
+        "available_at": _iso_utc(available_at) if confirmed is not None else None,
     }
+
     if confirmed is None:
-        reason = last_issue or "two_day_confirmation_pending"
-        msg = f"大盘环境未确认（{reason}）；{DISPLAY_NOTICE}；{COVERAGE_NOTICE}"
-        return MarketRegimeResult(None, None, available_at, msg, {**meta, "issue": reason})
-    return MarketRegimeResult(confirmed, _regime_range(confirmed), available_at, None, meta)
+        shortages: list[str] = []
+        issue_codes: list[str] = []
+        if d_breadth is None or d_breadth.value is None:
+            d_issue = d_breadth.issue if d_breadth else "snapshot_batch_missing"
+            issue_codes.append(d_issue or "snapshot_batch_missing")
+            if d_breadth is None or d_issue == "snapshot_batch_missing":
+                shortages.append(f"{target_day} 缺少15:05起全市场定版快照批")
+            else:
+                shortages.append(
+                    f"{target_day} 当日定版快照覆盖不足"
+                    f"（沪 {d_breadth.sh_valid}/{d_breadth.sh_total}、"
+                    f"深 {d_breadth.sz_valid}/{d_breadth.sz_total}，{COVERAGE_NOTICE}）"
+                )
+        idx_progress = (
+            f"20日 {target_c20}/{INDEX_MA20_WINDOW}、60日 {target_c60}/{INDEX_MA60_MIN_VALID}"
+        )
+        if target_day not in index_closes:
+            issue_codes.append(f"index_warmup_short:{target_c60}/{INDEX_MA60_MIN_VALID}")
+            shortages.append(f"{target_day} 缺少沪深300当日收盘终值（{idx_progress}）")
+        elif target_c20 < INDEX_MA20_WINDOW or target_c60 < INDEX_MA60_MIN_VALID:
+            issue_codes.append(f"index_warmup_short:{target_c60}/{INDEX_MA60_MIN_VALID}")
+            shortages.append(f"{target_day} 沪深300指数预热不足（{idx_progress}）")
+        if target_b < BREADTH_MIN_VALID:
+            issue_codes.append(f"breadth_window_short:{target_b}/{BREADTH_MIN_VALID}")
+            failed_days = [
+                breadth_days[d]
+                for d in reversed(target_win20)
+                if d in breadth_days and breadth_days[d].value is None
+            ]
+            sample = ""
+            if failed_days:
+                lf = failed_days[0]
+                sample = (
+                    f"，如 {lf.trade_date} 沪 {lf.sh_valid}/{lf.sh_total}、"
+                    f"深 {lf.sz_valid}/{lf.sz_total}"
+                )
+            shortages.append(
+                f"{target_day} 近20开市日宽度有效不足"
+                f"（{target_b}/{BREADTH_MIN_VALID}，{COVERAGE_NOTICE}{sample}）"
+            )
+        if not shortages:
+            prev_day = days[-2]
+            prev_issue = candidate_issues.get(prev_day)
+            issue_codes.append("two_day_confirmation_pending")
+            detail = (
+                f"前一日 {prev_day} 条件未齐（{prev_issue}）"
+                if prev_issue
+                else f"前一日 {prev_day} 与当日未形成连续两日同态"
+            )
+            shortages.append(f"{target_day} 双日同态确认不足（{detail}）")
+        meta["issue"] = ";".join(issue_codes)
+        msg = f"大盘环境（{DISPLAY_NOTICE}）：{'；'.join(shortages)}"
+        return MarketRegimeResult(None, None, None, msg, meta, None, _digest(meta))
+
+    meta["issue"] = None
+    digest = _digest(meta)
+    return MarketRegimeResult(confirmed, pos_range, available_at, None, meta, received_at, digest)
 
 
 def read(
@@ -391,68 +767,88 @@ def read(
     """Single read-only producer for F24/F25 market regime (never writes DB or triggers egress)."""
     _ = owner
     if licence is None:
-        msg = f"缺少有效数据证照；{DISPLAY_NOTICE}；{COVERAGE_NOTICE}"
-        return MarketRegimeResult(
-            None, None, None, msg, {"algo_version": ALGO_VERSION, "issue": "no_licence"}
+        return _fail_result(
+            day,
+            "no_licence",
+            f"大盘环境（{DISPLAY_NOTICE}）：缺少本人可用数据证照（{day}）",
         )
 
-    c = trading_calendar.c
-    open_days = list(
-        reversed(
-            list(
-                conn.scalars(
-                    select(c.date)
-                    .where(c.is_open.is_(True), c.date <= day)
-                    .order_by(c.date.desc())
-                    .limit(INDEX_MA60_WINDOW + 1)
-                )
-            )
+    series = index_regime.read_benchmark_series(conn, licence, day, cutoff)
+    if not series.day_verified_open:
+        return calendar_uncovered_result(day)
+
+    if cutoff < index_final_at(day):
+        return _fail_result(
+            day,
+            "before_close_cutoff",
+            f"大盘环境（{DISPLAY_NOTICE}）：{day} 尚未到当日15:30指数收盘终值与15:05定版快照时点",
+            {"calendar_available_at": _iso_utc(series.calendar_available_at)},
         )
+
+    open_days = series.open_days
+    if len(open_days) < BREADTH_WINDOW + 1:
+        msg = (
+            f"大盘环境（{DISPLAY_NOTICE}）：{day} 连续已证开市日不足"
+            f"（{len(open_days)}/{BREADTH_WINDOW + 1}）"
+        )
+        return _fail_result(
+            day,
+            "calendar_short",
+            msg,
+            {"calendar_available_at": _iso_utc(series.calendar_available_at)},
+        )
+
+    replay_breadth_count = min(len(open_days), BREADTH_WINDOW + MAX_REPLAY_CANDIDATES - 1)
+    breadth_days_seq = open_days[-replay_breadth_count:]
+    history_days = breadth_days_seq[:-1]
+    universes = _listed_sh_sz_universes(conn, breadth_days_seq, cutoff)
+    breadth_map, prev_closes = _breadth_from_history_batch(
+        conn, licence, history_days, cutoff, universes
     )
-    if not open_days or open_days[-1] != day:
-        msg = f"交易日历未覆盖 {day}；{DISPLAY_NOTICE}；{COVERAGE_NOTICE}"
-        return MarketRegimeResult(
-            None, None, None, msg, {"algo_version": ALGO_VERSION, "issue": "calendar_uncovered"}
-        )
+    d_breadth = _breadth_from_snapshot(
+        conn, licence, day, cutoff, universes[day], prev_closes
+    )
+    breadth_map[day] = d_breadth
 
-    # Reuse index_regime benchmark index close reader (same licence, 15:30 final, <= cutoff).
-    idx_res = index_regime.read(conn, licence, day, cutoff)
-    b = daily_bars.c
-    idx_rows = conn.execute(
-        select(b.trade_date, b.close, b.fetched_at)
-        .where(
-            b.code == index_regime.BENCHMARK,
-            b.adj_type == "none",
-            b.source == INDEX_SOURCE,
-            b.source_licence_id == licence,
-            b.trade_date.in_(open_days),
-            b.fetched_at <= cutoff,
-            b.close.is_not(None),
-            b.close > 0,
-        )
-    ).all()
-    index_closes: dict[dt.date, Decimal] = {}
-    latest_at = idx_res.available_at
-    for r in idx_rows:
-        if r.close.is_finite():
-            index_closes[r.trade_date] = r.close
-            if latest_at is None or r.fetched_at > latest_at:
-                latest_at = r.fetched_at
+    index_closes = {d: pt.close for d, pt in series.closes.items()}
+    eval_days = open_days[-(INDEX_MA60_WINDOW + MAX_REPLAY_CANDIDATES - 1) :]
+    used_index_pts = [series.closes[d] for d in eval_days if d in series.closes]
+    index_proof_digest = _digest(
+        [
+            {
+                "date": pt.trade_date.isoformat(),
+                "bar_hash": pt.bar_hash,
+                "seen_at": _iso_utc(pt.seen_at),
+                "projected_at": _iso_utc(pt.projected_at),
+            }
+            for pt in used_index_pts
+        ]
+    )
 
-    # Compute breadth over the latest 21 open trading days (20-day window + prior confirmation day).
-    breadth_window_days = open_days[-(BREADTH_WINDOW + 1) :]
-    breadth_map: dict[dt.date, BreadthDay] = {}
-    for pos, d in enumerate(breadth_window_days):
-        sh_pool, sz_pool = _listed_sh_sz_universe(conn, d)
-        if d == day:
-            prev_open = breadth_window_days[pos - 1] if pos > 0 else None
-            bd = _breadth_from_snapshot(conn, licence, d, prev_open, cutoff, sh_pool, sz_pool)
-        else:
-            bd = _breadth_from_history(conn, licence, d, cutoff, sh_pool, sz_pool)
-        breadth_map[d] = bd
-        if bd.available_at is not None and (latest_at is None or bd.available_at > latest_at):
-            latest_at = bd.available_at
+    avail_stamps: list[dt.datetime] = []
+    recv_stamps: list[dt.datetime] = []
+    if series.calendar_available_at is not None:
+        avail_stamps.append(series.calendar_available_at)
+    for pt in used_index_pts:
+        avail_stamps.append(pt.projected_at)
+        recv_stamps.append(pt.seen_at)
+    for bd in breadth_map.values():
+        if bd.value is not None and bd.available_at is not None:
+            avail_stamps.append(bd.available_at)
+            recv_stamps.append(bd.available_at)
 
+    latest_avail = max(avail_stamps) if avail_stamps else None
+    latest_recv = max(recv_stamps) if recv_stamps else latest_avail
     return evaluate_from_series(
-        open_days, index_closes, breadth_map, target_day=day, available_at=latest_at
+        eval_days,
+        index_closes,
+        breadth_map,
+        target_day=day,
+        available_at=latest_avail,
+        received_at=latest_recv,
+        extra_meta={
+            "calendar_available_at": _iso_utc(series.calendar_available_at),
+            "index_series_digest": index_proof_digest,
+        },
+        candidate_count=replay_breadth_count - BREADTH_WINDOW + 1,
     )
