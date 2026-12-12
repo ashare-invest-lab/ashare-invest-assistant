@@ -253,7 +253,7 @@ BJ 门闩的收口依据是 PR #182 的 `docs/T-A172` 分支 `docs/contracts/dai
 MK-01 验收（按入口）：
 
 - `aggregates.service.market`：全空、部分输入、跨日选择和重复来源分别断言 gap 去重、稳定 message、单一 T* 与北京时间时点。
-- `GET /market/overview`：断言重复 `key+reason` 只返回一条，`trade_date`、`session`、`data_as_of` 与 Asia/Shanghai 计算一致。无输入仍为既有空态和错误码。
+- `GET /market/overview`：断言逐码 `market.indices.<code>` 仅按 `(key, reason, message)` 去重，价格与时点齐全但前收未验证且原包金额异常时，同码同因的两条不同消息均可见。其他键按 `(key, reason)` 去重。断言 `trade_date`、`session`、`data_as_of` 与 Asia/Shanghai 计算一致。无输入仍为既有空态和错误码。
 
 ## 7. regime 规则
 
