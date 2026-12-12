@@ -939,3 +939,4 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 11:01 MST｜DECIDE-IDXUNIT-SZ2-KEEP@f36054c3｜KEEP-FOLD｜维持原阈值与深市两指数折叠。低优先派 ai.0 仅读库内已有麦蕊及通达信历史，ai.4 独立核对；不新增端点、不外呼、不改代码或运行树。仅多日同口径倍率稳定且非作者签核才另提，否则长期折叠，记板即止。
 - 2026-12-12 11:01 MST｜S2-19BARS-XCHECK-AI2-1212-READINESS-ADDENDUM｜BLOCK｜ai.2 复核确认单页校验已有，单一 19 槽账与禁止重试需显式流程。区分全池拒绝与普通单股结果，原卡不放行。｜done/8080-GAP1-1212/xcheck-s2-19bars-ai2.md
 - 2026-12-12 11:03 MST｜IDXUNIT-SZ2-MULTIDAY-AI0-1212｜KEEP-FOLD｜8080@e879adf0，11:02 MST ai.0 本机只读核现有历史。深证成指、创业板指的麦蕊终值各 4 日，通达信同日配对各 0，五个倍率均无法判定稳定性。已转 ai.4 核末版 b85a24655d9b。｜done/8080-FULLAUDIT-1212/idxunit-sz2-multiday-ai0.md
+- 2026-12-12 11:04 MST｜S2-19BARS-PLAN-FIX1-AI1｜BLOCK｜修订稿 39e7aa22d7bb 补逐格串行、固定 19 槽、发前共账、禁止重试及双窗监测。作者未证实程序跨批共用额度和全池拒绝即时停报。已转 ai.2 按原裁定分阶段核流程与实际缺口，无现场执行。｜done/8080-GAP1-1212/s2-19bars-plan-fix1-ai1.md
