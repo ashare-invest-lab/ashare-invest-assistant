@@ -1357,3 +1357,8 @@ ai.3 不换 mcode，改为 Antigravity 的 Gemini 4 Carbon high：`agy --dangero
 - ai.0 和 ai.4 在下一次开新会话时（正在做的单子不中断），先把 Codex 升到 0.177.3 或更高，然后改用 gpt-6.3-astra：常规任务用 medium 或 high，最难的用 xhigh。不得再用 gpt-6.2-*。实测 ChatGPT 账号只支持 6.3-astra。
 - 05:35 补（用户 t2548u）：停用 luna，最轻的活也用 gpt-6.3-astra/low。推理档位按任务难度选 low、medium、high、max。ultra（会自动拆出子任务并行）和 persistent（长时间连续干活）默认禁用，要用须经编排者批准。
 - 05:40 再补（用户 t2549u，取代前两条）：简单和常规的活用 gpt-6.2-sol（low 或 medium），难活用 gpt-6.3-astra（high 或 max）。luna 和 6.2-astra 停用。ultra 和 persistent 须经编排者批准。
+
+## 2026-12-12 06:55 MST｜BOARD-SYNC-1212（编排者裁定）
+- 现象：04:33 至 06:53 MST 组长持续推进（XCHECK-STAGE2PREP、COMBINED-EXEC-ORDER、1ca9260b 复核），但 BOARD 只记了 06:07 一条「已读」，编排者无法从 BOARD 判断进展；#972/#975/#976 合入 2h+ 仍未同步 8080。
+- 裁定 1：每个阶段性结果（核收 PASS/FAIL、开 PR、合入、续派）当轮写一行进 BOARD，窗格里的进度不算记录。
+- 裁定 2：合入后当轮同步 8080（用户 t2531u：不攒批）。如确有必须等后续 PR 一起切的理由（例如容器重建会打断在途 outbox），先在 BOARD 写一行「不能先切的具体理由＋预计切换时间」，否则立即切 58762686→当前 main 并走查。
