@@ -263,7 +263,7 @@ def build(
         )
     report_account = None
     used_times: list[dt.datetime] = []
-    extension: dict[str, Any] = {"combined_account": totals(group.values())}
+    extension: dict[str, Any] = {"combined_account": totals(group.values())} if group else {}
     if account is not None:
         valuation = totals([account])
         gaps.extend(account.gaps)

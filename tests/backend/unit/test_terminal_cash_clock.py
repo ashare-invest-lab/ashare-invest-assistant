@@ -415,6 +415,7 @@ def test_projection_rejects_unreconstructable_ledger(rows, clock, case):
                      .values(rebuilt_at=late))
     account = value_account(conn, rows.owner, rows.account, day, clock.now)
     assert account.total is account.cash is account.pnl_day is None
+    assert not account.positions
     service.build(conn, rows.owner, day, late, post_close_bar_recovery=True)
     row = service.latest(conn, rows.owner, day)
     assert row.body["account"] is None

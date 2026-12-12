@@ -25,19 +25,23 @@ def active_ids(conn: Connection, owner: UUID) -> list[UUID]:
     )
 
 
-def _visible(conn: Connection, owner: UUID, aid: UUID, day: dt.date, cut: dt.datetime) -> bool:
+def _visible(
+    conn: Connection, owner: UUID, aid: UUID, day: dt.date, cut: dt.datetime,
+    *, quantities_only: bool = False,
+) -> bool:
     # Reverts delete cash movements and events. Check their batches even for an empty ledger.
     return bool(
         conn.scalar(
             text("""
       SELECT EXISTS (SELECT FROM app.accounts WHERE id=:a AND user_id=:u
-          AND base_currency='CNY' AND created_at<=:cut)
+          AND base_currency='CNY' AND (:qty OR created_at<=:cut))
         AND NOT EXISTS (SELECT FROM app.import_batches WHERE account_id=:a
           AND status IN ('committed','reverted') AND (
-            user_id<>:u OR reverted_at>:cut OR committed_at>:cut OR created_at>:cut
+            user_id<>:u OR reverted_at>:cut OR committed_at>:cut
+            OR (NOT :qty AND created_at>:cut)
             OR (status='reverted' AND reverted_at IS NULL)))
         AND NOT EXISTS (SELECT FROM app.trades WHERE account_id=:a AND
-          (user_id<>:u OR created_at>:cut OR voided_at>:cut OR
+          (user_id<>:u OR (NOT :qty AND created_at>:cut) OR voided_at>:cut OR
            (voided_at IS NULL AND (trade_date>:day OR traded_at>:cut))))
         AND NOT EXISTS (SELECT FROM app.holdings WHERE account_id=:a
           AND (rebuilt_at>:cut OR last_trade_at>:cut))
@@ -45,8 +49,9 @@ def _visible(conn: Connection, owner: UUID, aid: UUID, day: dt.date, cut: dt.dat
         AND NOT EXISTS (SELECT FROM app.broker_position_snapshots s
           JOIN app.import_batches b ON b.id=s.import_batch_id
           WHERE s.account_id=:a AND b.status='committed' AND
-          (s.currency<>'CNY' OR b.committed_at IS NULL OR s.as_of IS NULL
-           OR s.created_at>:cut OR s.as_of>:cut OR b.user_id<>:u OR b.account_id<>:a
+          (s.currency<>'CNY' OR s.as_of>:cut
+           OR (NOT :qty AND (b.committed_at IS NULL OR s.as_of IS NULL OR s.created_at>:cut))
+           OR b.user_id<>:u OR b.account_id<>:a
            OR b.kind<>'positions' OR b.reverted_at IS NOT NULL))
         AND NOT EXISTS (SELECT FROM app.account_events e
           LEFT JOIN app.import_batches b ON b.id=e.import_batch_id
@@ -59,7 +64,7 @@ def _visible(conn: Connection, owner: UUID, aid: UUID, day: dt.date, cut: dt.dat
             (b.user_id<>:u OR b.account_id<>:a OR b.kind<>'cash_movements'
              OR b.status<>'committed' OR b.reverted_at IS NOT NULL OR b.committed_at IS NULL))))
     """),
-            {"a": aid, "u": owner, "day": day, "cut": cut},
+            {"a": aid, "u": owner, "day": day, "cut": cut, "qty": quantities_only},
         )
     )
 
@@ -82,11 +87,21 @@ def value_account(
     from app.reports.report_pnl_evidence import inputs_visible
 
     if not _visible(conn, owner, aid, day, cut):
+        # Only live lists may retain quantities when historical creation clocks
+        # are unprovable. Never use this path for archives or after a mutation.
+        if final_cut is None and _visible(conn, owner, aid, day, cut, quantities_only=True):
+            reference = _account(conn, aid, cut.astimezone(BEIJING).date(), cut)
+            reference.cash = reference.cash_available = None
+            reference.cash_as_of = None
+            reference.cash_available_basis = None
+            reference.positions_verified = False
+            reference.gaps.append(_gap("account", "仅展示持仓，缺少估值截点的完整入账凭据。"))
+            return reference
         return _Acc(
             positions_verified=False,
             gaps=[_gap("account", "账户账本已变更或超出估值截点，无法还原。")],
         )
-    acc = _account(conn, aid, day, cut)
+    acc = _account(conn, aid, cut.astimezone(BEIJING).date(), cut)
     if acc.cash_as_of:
         acc.cash_as_of = acc.cash_as_of.astimezone(BEIJING)
     codes = (

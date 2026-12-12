@@ -29,12 +29,13 @@ from typing import Annotated, Any, Final
 
 from fastapi import APIRouter, Header, Response
 from pydantic import BaseModel
-from sqlalchemy import Connection, func, select
+from sqlalchemy import Connection, func, literal, select
 
 from app.api.v1.accounts import owned_account, user_account_ids
 from app.api.v1.imports import ETAG_RESPONSES, etag_response
 from app.api.v1.trades import names_from_imports
 from app.auth.deps import AuthDep, EngineDep
+from app.common.errors import AppError, ErrorCode
 from app.db.read_snapshot import repeatable_read
 from app.db.tables.accounts import (
     broker_position_snapshot_items,
@@ -273,6 +274,17 @@ def _account(
             .order_by(func.coalesce(s.as_of, s.created_at).desc())
         )
     snap = conn.execute(snapshots.order_by(s.version_no.desc()).limit(1)).first()
+    if snap is None and valuation_at is not None:
+        # Legacy unbatched statements can describe quantities, never a cash receipt.
+        snap = conn.execute(
+            select(broker_position_snapshots, literal(True).label("assumed_time"))
+            .where(
+                s.account_id == account_id, s.import_batch_id.is_(None),
+                func.coalesce(s.as_of, s.created_at) <= valuation_at, s.created_at <= valuation_at,
+            )
+            .order_by(func.coalesce(s.as_of, s.created_at).desc(), s.version_no.desc())
+            .limit(1)
+        ).first()
     items: dict[str, Any] = {}
     snap_day: dt.date | None = None
     snap_at: dt.datetime | None = None
@@ -436,8 +448,15 @@ def build_portfolio(
     from app.aggregates.calendar import market_clock
     from app.config import get_settings
 
-    today = (market_clock(conn, now, get_settings().business.market_rules).trade_date
-             if account_ids else now.date())
+    calendar_missing = False
+    today = now.date()
+    if account_ids:
+        try:
+            today = market_clock(conn, now, get_settings().business.market_rules).trade_date
+        except AppError as exc:
+            if exc.code != ErrorCode.CALENDAR_NOT_COVERED:
+                raise
+            calendar_missing = True
     by_code: dict[str, list[_Pos]] = {}
     gaps: list[dict[str, str]] = []
     group = []
@@ -449,6 +468,12 @@ def build_portfolio(
         if owner is None:
             raise ValueError("missing account owner")
         acc = value_account(conn, owner, aid, today, now)
+        if calendar_missing:
+            acc.pnl_day = None
+            acc.gaps.append({
+                "key": "account.calendar", "reason": "no_source",
+                "message": "交易日历未覆盖当前日期，无法确认最新收盘日。",
+            })
         group.append(acc)
         for item in acc.gaps:
             if item not in gaps:
@@ -584,9 +609,16 @@ def build_portfolio(
             }
         )
     # #31 ②：exposure.sector 缺口不单独降级；估算行（cb / unknown / no_price）都已列缺口
-    if any(g["key"] != "exposure.sector" for g in gaps) or any(r["estimated"] for r in rows):
+    informational = {"exposure.sector", "account.calendar"}
+    if len(group) == 1 and rows and all(m["source"] == "broker" for m in summary["marks"]):
+        # A broker reference alone does not establish day PnL or spendable cash.
+        informational.update(("account.cash_available", "account.pnl_day"))
+    if calendar_missing and price_times and not any(r["estimated"] for r in rows):
+        # A quoted snapshot cannot be certified as current across a calendar hole.
+        status = DataStatus.STALE
+    elif any(g["key"] not in informational for g in gaps) or any(r["estimated"] for r in rows):
         status = DataStatus.PARTIAL
-    elif price_times and min(price_times) < latest_close_at(conn, now):
+    elif calendar_missing or (price_times and min(price_times) < latest_close_at(conn, now)):
         status = DataStatus.STALE
     else:
         status = DataStatus.FRESH

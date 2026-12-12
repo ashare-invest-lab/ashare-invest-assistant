@@ -321,3 +321,41 @@ def test_unknown_security_with_zero_cost_and_cash_has_no_weight(rows, monkeypatc
     gaps = {g["key"] for g in value["gaps"]}
     assert {"positions.unknown_security", "positions.weight_pct"} <= gaps
     assert "positions.cost" not in gaps
+
+
+def test_unbatched_statement_keeps_quantities_without_proving_cash(rows, clock):
+    from app.db.tables.market import trading_calendar
+
+    conn = rows.conn
+    aid, sid = uuid4(), uuid4()
+    stamp = fixture.PRIOR_CLOSE_AT
+    conn.execute(insert(accounts).values(
+        id=aid, user_id=rows.owner, name="历史持仓", created_at=stamp,
+    ))
+    conn.execute(insert(broker_position_snapshots).values(
+        id=sid, account_id=aid, as_of=stamp, created_at=stamp, version_no=1,
+        cash_balance=100, cash_available=100,
+    ))
+    conn.execute(insert(broker_position_snapshot_items).values(
+        snapshot_id=sid, security_code=CODE, quantity=1, sellable_quantity=1,
+        broker_cost_price=1, last_price_ref=1,
+    ))
+    conn.execute(trading_calendar.delete().where(trading_calendar.c.date == fixture.DAY))
+    result = read(rows, aid)
+    assert [p["qty"] for p in result["positions"]] == ["1"]
+    assert result["data_status"] == "stale"
+    assert any(g["key"] == "account.calendar" for g in result["gaps"])
+    assert all(result[k] is None for k in ("cash", "cash_available", "total_assets", "pnl_day"))
+
+
+def test_creation_clock_alone_keeps_live_quantity_but_not_frozen_valuation(rows, clock):
+    from app.aggregates.account_valuation import value_account
+
+    conn, aid = rows.conn, rows.account
+    late = fixture.slice1.at(fixture.DAY, "18:01")
+    conn.execute(accounts.update().where(accounts.c.id == aid).values(created_at=late))
+    live = value_account(conn, rows.owner, aid, fixture.DAY, clock.now)
+    assert live.positions[CODE].qty == fixture.QUANTITY
+    assert live.cash is live.cash_available is live.total is live.pnl_day is None
+    frozen = value_account(conn, rows.owner, aid, fixture.DAY, clock.now, final_cut=late)
+    assert not frozen.positions and frozen.cash is None
