@@ -2253,3 +2253,84 @@ def test_index_bars_backfill_cli_codes_subset_and_cold_cache_guards(
         ) == 1
         assert f"refused={expected}" in capsys.readouterr().out
     assert calls == []
+
+    # 4. Cached directory missing requested benchmark code -> both dry-run and apply refuse with 0 calls.
+    import uuid as _uuid
+
+    def put_directory(items: list[dict[str, str]], at: dt.datetime) -> None:
+        key = index_bars.request_key(licence, "initial", LIST_PATH, "")
+        req_id = _uuid.uuid4()
+        with engine.begin() as conn:
+            conn.execute(
+                insert(ingest_request_log).values(
+                    id=req_id, requester=bench.KIND, priority="P2", dataset="index_directory",
+                    endpoint_key="index_bars.list", symbols_count=1, dedup_key=key,
+                    status="done", http_status=200, licence_id=licence,
+                    requested_at=at, finished_at=at,
+                )
+            )
+            conn.execute(
+                insert(raw_payloads).values(
+                    endpoint=LIST_PATH, params_hash=key, fetched_at=at,
+                    body=items, body_hash=index_bars._body_hash(items),
+                    status="ok", request_id=req_id,
+                )
+            )
+
+    partial_dir = [
+        {"dm": c, "mc": _SIX_NAMES[c], "jys": c[-2:]}
+        for c in bench.CODES if c != index_bars.BENCHMARK
+    ]
+    put_directory(partial_dir, dt.datetime.combine(FIRST, dt.time(17, 16), bench.BEIJING))
+    for extra_args in ([], ["--apply"]):
+        assert cli_mod.main(
+            ["--start", str(FIRST), "--end", str(FIRST), *extra_args],
+            engine=engine, settings=settings, clock=lambda: closed_at,
+        ) == 1
+        assert "refused=index_directory_cache_cold" in capsys.readouterr().out
+    assert calls == []
+
+    # 5. Midnight rollover before wire send (closed->closed, closed->open, closed->uncovered):
+    #    wire_allowed() must reject (wire==0) and drop reservation without charging daily quota.
+    full_dir = [{"dm": c, "mc": _SIX_NAMES[c], "jys": c[-2:]} for c in bench.CODES]
+    put_directory(full_dir, dt.datetime.combine(FIRST, dt.time(17, 17), bench.BEIJING))
+    sunday = closed_day + dt.timedelta(days=1)
+    monday = closed_day + dt.timedelta(days=2)
+    tuesday = closed_day + dt.timedelta(days=3)
+    with engine.begin() as conn:
+        conn.execute(insert(trading_calendar), [
+            {"date": sunday, "is_open": False},
+            {"date": monday, "is_open": True},
+        ])
+    for start_day, next_day in (
+        (closed_day, sunday),    # closed -> closed
+        (sunday, monday),        # closed -> open
+        (tuesday - dt.timedelta(days=1), tuesday),  # open/uncovered boundary check via closed_day
+    ):
+        if start_day == monday:
+            # Test closed -> uncovered using a fresh closed day whose next day is uncovered.
+            start_day = closed_day + dt.timedelta(days=4)
+            next_day = start_day + dt.timedelta(days=1)
+            with engine.begin() as conn:
+                conn.execute(insert(trading_calendar).values(date=start_day, is_open=False))
+            receipt.write_text(json.dumps({
+                "kind": bench.KIND, "endpoint": bench.SCOPE,
+                "user_id": str(owner), "licence_id": str(licence),
+                "not_before": dt.datetime.combine(FIRST, dt.time(), bench.BEIJING).isoformat(),
+                "expires_at": dt.datetime.combine(next_day + dt.timedelta(days=2), dt.time(), bench.BEIJING).isoformat(),
+                "quota_basis": "rate_only", "quota_reference": "fixture",
+                "max_calls_per_licence_day": bench.DAILY_CAP,
+            }))
+            _forge_root_readonly(monkeypatch, receipt)
+        before_mid = dt.datetime.combine(start_day, dt.time(23, 59, 59), bench.BEIJING)
+        after_mid = dt.datetime.combine(next_day, dt.time(0, 0, 1), bench.BEIJING)
+        ticks = iter([before_mid, before_mid, before_mid, before_mid])
+        rc = cli_mod.main(
+            ["--start", str(FIRST), "--end", str(FIRST), "--apply"],
+            engine=engine, settings=settings, clock=lambda: next(ticks, after_mid),
+        )
+        out = capsys.readouterr().out.strip()
+        assert rc == 1 and "refused=" in out
+        assert calls == []
+        with engine.connect() as conn:
+            assert bench.daily_used_endpoints(conn, bench._grant(receipt, before_mid), start_day) == []

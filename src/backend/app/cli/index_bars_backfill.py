@@ -23,6 +23,8 @@ from app.ingest.index_bars import (
     HISTORY_PATH,
     LIST_PATH,
     IndexCollector,
+    _body_hash,
+    _directory,
     plan_window,
     request_key,
 )
@@ -84,28 +86,37 @@ def _is_closed_day(conn: Connection, at: dt.datetime) -> bool:
     return True
 
 
-def _has_cached_directory(conn: Connection, grant: Grant, at: dt.datetime) -> bool:
+def _has_cached_directory(
+    conn: Connection, grant: Grant, at: dt.datetime, codes: tuple[str, ...],
+) -> bool:
     r, log = raw_payloads.c, ingest_request_log.c
     link = (r.request_id == log.id) & (r.params_hash == log.dedup_key)
-    return (
-        conn.scalar(
-            select(r.id)
-            .select_from(raw_payloads.join(ingest_request_log, link))
-            .where(
-                r.endpoint == LIST_PATH,
-                r.status == "ok",
-                r.fetched_at <= at,
-                log.licence_id == grant.licence,
-                log.endpoint_key == "index_bars.list",
-                log.dataset == "index_directory",
-                log.status == "done",
-                log.http_status == 200,
-                log.finished_at == r.fetched_at,
-            )
-            .limit(1)
+    found = conn.execute(
+        select(r.id, r.fetched_at, r.body, r.body_hash)
+        .select_from(raw_payloads.join(ingest_request_log, link))
+        .where(
+            r.endpoint == LIST_PATH,
+            r.status == "ok",
+            r.fetched_at <= at,
+            log.licence_id == grant.licence,
+            log.endpoint_key == "index_bars.list",
+            log.dataset == "index_directory",
+            log.status == "done",
+            log.http_status == 200,
+            log.finished_at == r.fetched_at,
         )
-        is not None
-    )
+        .order_by(r.fetched_at.desc(), r.id.desc())
+        .limit(1)
+    ).one_or_none()
+    if found is None:
+        return False
+    if found.body is None or found.body_hash != _body_hash(found.body):
+        raise IndexBackfillError("index_receipt_hash_conflict")
+    try:
+        verified = _directory(found.body, "__unused_secret__", codes)
+    except ValueError:
+        return False
+    return set(codes).issubset(item["dm"] for item in verified)
 
 
 def _resolve_codes(raw_codes: str | None, grant_path: Path) -> tuple[str, ...]:
@@ -231,7 +242,7 @@ def main(
             _check_closed_day(conn, now)
             if not benchmark_close._licence_authorised(conn, grant, now):
                 raise IndexBackfillError("index_licence_not_authorised")
-            if not _has_cached_directory(conn, grant, now):
+            if not _has_cached_directory(conn, grant, now, codes):
                 raise IndexBackfillError("index_directory_cache_cold")
             used_today = benchmark_close.daily_used_endpoints(conn, grant, today)
         remaining = max(0, grant.cap - len(used_today))
@@ -268,7 +279,9 @@ def main(
 
         def authorised(conn: Connection, at: dt.datetime) -> bool:
             return (
-                not verification_is_offline()
+                at.tzinfo is not None
+                and at.astimezone(BEIJING).date() == today
+                and not verification_is_offline()
                 and benchmark_close._grant(path, at) == grant
                 and benchmark_close._licence_authorised(conn, grant, at)
                 and not _in_protected_window(conn, at)
