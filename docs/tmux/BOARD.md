@@ -919,3 +919,5 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 10:48 MST｜SYNC-1212E-APPLY-AI0-1212｜WIP｜10:45:53 MST 刷新后已取新备，10:47 MST 仍在校验，旧头 b4034395 的 busy=0 不放行。ai.0 预计校验通过约 10:49 MST 完成，保持先探针后登录。
 - 2026-12-12 10:48 MST｜8080-GAP1-S2-19BARS-PLAN-AI1-1212｜WIP｜ai.1 卡已落盘，已交 ai.2 在 ea9a9c2b 离线反证并核最终稿，未放行实发。｜done/8080-GAP1-1212/s2-19bars-plan-ai1.md
 - 2026-12-12 10:48 MST｜1214-REVIEW-TIMING-PREP-AI6｜DONE｜#968–983 初表已收，续补能精确计算的时长，区分波次记录和单张合入时间，缺失不外推。｜done/SYNC-1212E/review-timing-ai6.md
+- 2026-12-12 10:48 MST｜1214-REVIEW-TIMING-PREP-AI6 补｜DONE｜双板可算精确时长 12/16；#978–981 仅有波次合入，#978/#979/#981 缺开单，#976 退回数缺。ai.6 下一步核 E 三报告先后。｜done/SYNC-1212E/review-timing-ai6.md
+- 2026-12-12 10:48 MST｜S2-19BARS-XCHECK-AI2-1212 核正｜PREP-PASS｜ai.2 已按 ea9a9c2b 重核预备门，补逐页回执、实发记账和有效终值检查，原稿错误基准已纠正，正式反证另记。｜错题 #81
