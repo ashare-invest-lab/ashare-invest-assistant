@@ -19,11 +19,19 @@ python3 docs/tmux/scripts/board_lint --git-diff <OLD_SHA> <NEW_SHA> --path docs/
 bash docs/tmux/scripts/test_board_lint.sh
 ```
 
-## 推前 hook（未安装、未改 Git 配置）
+## 推送前检查
 
-组长核后仅在本工作树启用，二选一：
+已在 `.worktrees/tmux-board` 启用工作树专属 `pre-push`。只检查推往 `refs/heads/tmux/board` 的新增记录。历史行保持原样，其他工作树沿用原配置。
+
+同一工作树可用下列命令核查安装范围及实际路径。
+
 ```bash
-git config core.hooksPath docs/tmux/scripts/hooks   # A
-# B. 或复制/软链到 .git/hooks/pre-push
+git config --show-scope --get core.hooksPath
+git rev-parse --git-path hooks/pre-push
 ```
-只检查相对上游新增的 BOARD 行；存量不合格行不阻断、不改。本工具文件本地提交、未推送。
+
+重建看板工作树后，先确认分支为 `tmux/board`，仓库已启用 `extensions.worktreeConfig`，并确认没有其他生效的 hook 需要保留。在该工作树根目录执行：
+
+```bash
+git config --worktree core.hooksPath "$PWD/docs/tmux/scripts/hooks"
+```

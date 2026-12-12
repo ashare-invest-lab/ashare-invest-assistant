@@ -974,3 +974,8 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 11:33 MST｜POSTCLOSE-1C-PREP-AI0｜PASS｜1c 只读验收脚本隔离自测 13/13，已交 ai.3 异席复验，未验实产｜done/IDLE-FILL-1212/postclose-1c-ai0/README.md
 - 2026-12-12 11:33 MST｜FOCUS-GAPS-XCHECK-AI2｜PASS｜已签 FIX1，休市页面重点关注 3 行，候选为空，交易日待验，初稿作废｜done/IDLE-FILL-1212/focus-gaps-xcheck-ai2.md
 - 2026-12-12 11:33 MST｜BOARD-LINT-AI6｜DONE｜工具 f8bdb355 已装入 tmux-board 专属 pre-push，复跑 25 项通过，只验新增行；旧记录未改｜docs/tmux/scripts/README.md
+- 2026-12-12 11:34 MST｜S2-PROTECTION-EXPIRY｜DONE｜按限额一席一轮完成，已保护及未知状态均不会随时间解除，10 格留置，复权关闭｜done/8080-GAP1-1212/protection-expiry-ai4.md
+- 2026-12-12 11:34 MST｜S2-DAILY-STORED-1212｜WIP｜另立常规评审单，以有效入库为判据，保留去重、未知状态和限额保护，不加急｜docs/tmux/backlog/S2-DAILY-STORED-1212.md
+- 2026-12-12 11:34 MST｜BOARD-LINT-VERIFY｜PASS｜本工作树启用推前钩子，25 项测试通过，回放旧差异拒绝 1 行，新批 14 行全部通过，存量不变｜docs/tmux/scripts/README.md
+- 2026-12-12 11:35 MST｜ANN-EMPTY-XCHECK-AI2｜DONE｜ai.2 已将同头报告和回执结论统一为 DONE，指内容复核完成，合入门禁另核｜done/IDLE-FILL-1212/ann-xcheck-ai2.md
+- 2026-12-12 11:35 MST｜FOCUS-GAPS-XCHECK-AI2｜DONE｜只签 FIX1@d33ee17c5366，已明确终端标志、今日关注页面、候选信号卡各自含义，交易日场景留验｜done/IDLE-FILL-1212/focus-gaps-xcheck-ai2.md
