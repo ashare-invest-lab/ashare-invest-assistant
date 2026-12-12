@@ -157,7 +157,7 @@ describe('市场概览 /market', () => {
     await waitFor(() => expect(within(sector).getByText('银行（示例）')).toBeInTheDocument());
     fireEvent.click(within(sector).getByText('概念'));
     await waitFor(() => expect(within(sector).getByText('人工智能（示例）')).toBeInTheDocument());
-    expect(await screen.findByTestId('intraday')).toBeInTheDocument();
+    expect(await screen.findByTestId('kline')).toBeInTheDocument();
     expect(onlyLocalApi(urls)).toBe(true);
   });
 
