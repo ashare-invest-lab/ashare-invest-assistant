@@ -67,6 +67,7 @@ describe('F-11 四端点 data_as_of=null 不崩', { timeout: 25_000 }, () => {
     server.use(http.get(`${API}/securities/:code/fund-flows`, () => noData({})));
     renderAt(`/stocks/${code}?tab=fund-flow`);
     const tab = await screen.findByTestId('tab-fund-flow', {}, { timeout: 10_000 });
+    expect(tab.querySelector('strong')).toHaveTextContent('定稿未验证｜仅供展示');
     for (const label of ['近 5 日主力净流入', '近 20 日', '近 60 日']) {
       expect(within(tab).getByText(label).parentElement?.textContent).toBe(label + '—');
     }

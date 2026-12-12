@@ -376,6 +376,7 @@ def build(
         conn, codes, licence, date, cutoff, roster_root=roster_root,
         **({"same_day_cutoff": bar_cutoff} if post_close_bar_recovery else {}),
     )
+    fund_flow_summary: dict[str, Any] = {}
     announcements: dict[str, Any] = {}
     stocks: list[dict[str, Any]] = []
     for code in codes:
@@ -388,6 +389,7 @@ def build(
             conn, user_id, identifier, code, date, now,
             index_signal=index_signal, regime_signal=regime_signal,
             limit_facts=limits.get(code), announcements=announcements,
+            fund_flow_summary=fund_flow_summary,
             **({"post_close_bar_recovery": True} if post_close_bar_recovery else {}),
         )
         if suspended:
@@ -583,6 +585,7 @@ def build(
     fingerprint = {
         "account_valuation": extension,
         "analysis": own_analysis,
+        "fund_flow": fund_flow_summary,
         "body": {k: v for k, v in body.items() if k != "generated_at"},
         "market_regime": regime_summary,
         "positions": {
@@ -622,6 +625,7 @@ def build(
             status="building",
             summary={
                 "input_hash": digest,
+                "fund_flow": fund_flow_summary,
                 "market_regime": regime_summary,
                 "announcements": announcements,
                 "account_valuation": extension,

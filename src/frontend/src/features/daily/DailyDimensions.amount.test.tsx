@@ -55,6 +55,7 @@ function open(code: string) {
 
 it.each(['123456789012345.5600', '0.0000'])('金额 %s 保留原始精度，金额和待核在同一事实行', (value) => {
   render(<DailyDimensions stock={stock(A, value, [gap('f.amount')])} evidence={[reading(A, value)]} />);
+  expect(screen.getByText(/定稿未验证｜仅供展示/)).toBeVisible();
   const { capital, disclosure } = open(A);
   const label = within(capital).getByText('成交额 ' + value + '（单位待核） · 估算');
   expect(label).toBeVisible();

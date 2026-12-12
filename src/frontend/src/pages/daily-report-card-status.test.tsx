@@ -346,12 +346,11 @@ it('G11 混合当日运行缺口与 已接入 3B 与 3C/3D 待接入特征占位
     stockGap('999991.SH', 'fundamental.f.ocf_to_np_ttm_pit', unavailable),
     stockGap('999992.SH', 'fundamental.f.pe_ttm_pit', unavailable),
   ];
+  runtimeGaps.push(stockGap('999991.SH', 'capital.f.main_net_20d', unverified));
+  runtimeGaps.push(stockGap('999992.SH', 'capital.f.main_net_20d', unverified));
   const plannedGaps = [
-    // 3C (3 keys) + second stock to verify multi-stock deduplication
-    stockGap('999991.SH', 'capital.f.main_net_20d', unverified),
     stockGap('999991.SH', 'sector_market.f.ind_rs20', unverified),
     stockGap('999991.SH', 'sector_market.f.sw_l1', unverified),
-    stockGap('999992.SH', 'capital.f.main_net_20d', unverified),
   ];
   const allGaps = [...runtimeGaps, ...valuationGaps, suspendedGap, ...plannedGaps];
   await mount(report([stock()], { gaps: allGaps }));
@@ -361,10 +360,10 @@ it('G11 混合当日运行缺口与 已接入 3B 与 3C/3D 待接入特征占位
   const alert = within(alertEl);
   expect(alert.getByText('数据缺口 20 项（缺失不臆测；相关维度标为“未知”）')).toBeVisible();
   expect(alert.getByTestId('report-gap-runtime-summary')).toHaveTextContent(
-    '当日运行缺口 16 项 · 涉及 3 只股票 · 日线 4 项 · 策略装配 1 项 · 市场 1 项 · 六维事实 10 项',
+    '当日运行缺口 18 项 · 涉及 3 只股票 · 日线 4 项 · 策略装配 1 项 · 市场 1 项 · 六维事实 12 项',
   );
   expect(alert.getByTestId('report-gap-planned-summary')).toHaveTextContent(
-    '未立项/待接入特征占位 4 项 · 涉及 2 只股票（资金流 / 申万行业尚未接入生产源，默认折叠，不计为已就绪） · 另有停牌说明 1 项（不计入缺口）',
+    '未立项/待接入特征占位 2 项 · 涉及 1 只股票（申万行业尚未接入生产源，默认折叠，不计为已就绪） · 另有停牌说明 1 项（不计入缺口）',
   );
 
   const details = alert.getByTestId('report-gap-details');
@@ -392,11 +391,12 @@ it('G11 混合当日运行缺口与 已接入 3B 与 3C/3D 待接入特征占位
   expect(plannedTier).not.toHaveAttribute('open');
   expect(within(plannedTier).queryByText('stocks.999991.SH.fundamental.f.pe_ttm_pit')).toBeNull();
   expect(within(plannedTier).queryByText('stocks.999991.SH.sector_market.f.market_regime')).toBeNull();
-  expect(within(plannedTier).getByText('stocks.999991.SH.capital.f.main_net_20d')).not.toBeVisible();
+  expect(within(plannedTier).getByText('stocks.999991.SH.sector_market.f.ind_rs20')).not.toBeVisible();
+  expect(runtimeTier.getByText('stocks.999991.SH.capital.f.main_net_20d')).toBeVisible();
 
-  await userEvent.click(within(plannedTier).getByText('查看未立项/待接入特征占位（4 项 · 2 只股票 · 尚未接入生产源）'));
+  await userEvent.click(within(plannedTier).getByText('查看未立项/待接入特征占位（2 项 · 1 只股票 · 尚未接入生产源）'));
   expect(plannedTier).toHaveAttribute('open');
-  for (const name of ['待接入 · 资金', '待接入 · 板块与大盘']) {
+  for (const name of ['待接入 · 板块与大盘']) {
     expect(within(plannedTier).getByRole('region', { name })).toBeVisible();
   }
   for (const gap of plannedGaps) {
