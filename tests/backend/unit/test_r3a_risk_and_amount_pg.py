@@ -40,7 +40,7 @@ from app.workers import jobs
 from tests.backend.unit.test_gbe_gap_582_market_overview_pg import pg_engine as pg_engine
 from tests.backend.unit.test_report_close_limits import CODE, DAY, SETTINGS, seed
 
-PARSER_SHA = "0820c6ee037b02ffa4c691a6974516b8d6cd96866b896ad47193c1309edbe623"
+PARSER_SHA = "8eb7028d6078996f715c63a1353e30825751f2a372e32aaf4b476c60c400a935"
 
 
 def at(hour, minute, second=0, *, day=DAY):
