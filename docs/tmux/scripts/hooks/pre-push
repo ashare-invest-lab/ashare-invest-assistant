@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# tmux/board pre-push：仅拦 refs/heads/tmux/board，只验 docs/tmux/BOARD.md 的新增行。
+# 严格：每个新增行须五列（新增空白行也拒）；上游对象取不到或 diff 失败即拒推。
+# 不安装、不改 Git 配置；由组长核后在 .worktrees/tmux-board 本工作树启用。
+set -euo pipefail
+
+ZERO=0000000000000000000000000000000000000000
+ROOT="$(git rev-parse --show-toplevel)"
+LINT="$ROOT/docs/tmux/scripts/board_lint"
+BOARD_PATH="docs/tmux/BOARD.md"
+
+if [ ! -f "$LINT" ]; then
+  echo "board-lint: 找不到 $LINT，拒推" >&2
+  exit 2
+fi
+
+rc=0
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ "$remote_ref" = "refs/heads/tmux/board" ] || continue  # 只检查目标 ref
+  [ "$local_sha" = "$ZERO" ] && continue                   # 删除分支放行
+  base="$remote_sha"
+  if [ "$base" = "$ZERO" ]; then
+    if base="$(git rev-parse --verify --quiet refs/remotes/origin/tmux/board)"; then
+      :
+    else
+      echo "board-lint: 新 tmux/board 分支且无 origin/tmux/board，拒推" >&2
+      rc=1
+      continue
+    fi
+  fi
+  if ! git cat-file -e "$base:$BOARD_PATH" 2>/dev/null; then
+    echo "board-lint: 上游 $base 无 $BOARD_PATH（对象不可取），拒推" >&2
+    rc=1
+    continue
+  fi
+  if ! python3 "$LINT" --git-diff "$base" "$local_sha" --path "$BOARD_PATH"; then
+    echo "board-lint: 拒推；只改 docs/tmux/BOARD.md 的新增行，存量不改。" >&2
+    rc=1
+  fi
+done < /dev/stdin
+
+exit "$rc"
