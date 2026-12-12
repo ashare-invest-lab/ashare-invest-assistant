@@ -303,6 +303,8 @@ class CandidateWriteConnection:
 
     def __init__(self, instance, version, content, restrictions, responses):
         self.instance = instance
+        self.version = version
+        self.shadow_version_pending = False
         self.keys = {
             users: [(instance.user_id,)],
             securities: [(content.security_code,)],
@@ -338,6 +340,19 @@ class CandidateWriteConnection:
         if not self.discovering:
             if isinstance(statement, Insert):
                 return QueryResult()
+            # shadow_access repeats the binding lookup outside discovery. Its instance
+            # query has no owner predicate, unlike the earlier owned() lookup.
+            if self.shadow_version_pending:
+                assert statement.compare(
+                    select(strategy_versions).where(strategy_versions.c.id == self.version.id)
+                )
+                self.shadow_version_pending = False
+                return QueryResult([self.version])
+            if isinstance(statement, Select) and statement.compare(
+                select(strategy_instances).where(strategy_instances.c.id == self.instance.id)
+            ):
+                self.shadow_version_pending = True
+                return QueryResult([self.instance])
             response = next(self.responses, None)
             if response is not None:
                 return response

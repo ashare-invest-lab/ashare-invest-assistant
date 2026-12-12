@@ -723,3 +723,46 @@ def test_independent_database_bindings(
                     ) == (True, True)
                 ids.update(conn.scalars(select(strategy_card_versions.c.id)))
         assert len(ids) == 6
+
+
+def test_shadow_candidate_rejects_revocation_and_intraday_origin(
+    isolated_pg: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 会让它失败的错误实现：撤权后仍写影子候选，或允许获授权的影子实例从盘中事件写入。
+    from app.db.tables.signals import candidate_signals
+    from app.signals.service import write_candidate
+    from app.strategy.runtime import shadow_access
+
+    from tests.backend.unit.test_tb239b_restriction_recheck import _write_content
+
+    with isolated_pg.begin() as conn:
+        owner, _ = _seed_user_and_account(conn)
+        enable_shadow_strategies(conn, owner)
+        inst = conn.execute(
+            select(strategy_instances).where(
+                strategy_instances.c.user_id == owner,
+                strategy_instances.c.horizon == "short",
+            )
+        ).one()
+        content, facts = _write_content(uuid.uuid4())
+        for authorized, event_id in ((False, None), (True, uuid.uuid4())):
+            cfg = Settings(
+                _env_file=None,
+                app_env="test",
+                post_close_strategy_eval_enabled=True,
+                shadow_eval_user_ids=(owner,) if authorized else (),
+            )
+            monkeypatch.setattr("app.config.get_settings", lambda cfg=cfg: cfg)
+            assert shadow_access(conn, owner, inst.id, inst.strategy_version_id) == (True, authorized)
+            result = write_candidate(
+                conn,
+                user_id=owner,
+                instance_id=inst.id,
+                content=content,
+                facts=facts,
+                market_rules=cfg.business.market_rules,
+                same_template_cooldown_days=3,
+                origin_signal_event_id=event_id,
+            )
+            assert result == {"id": None, "diagnostic": "version_not_runnable"}
+            assert conn.execute(select(candidate_signals.c.id)).first() is None
