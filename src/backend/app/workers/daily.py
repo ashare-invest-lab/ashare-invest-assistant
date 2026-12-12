@@ -51,7 +51,7 @@ from app.signals.locks import LockScope, ScopeChangedError, discover_before_writ
 from app.signals.models import SignalInput
 from app.signals.screen import screen_membership
 from app.signals.service import candidate_inputs_scope
-from app.strategy.runtime import runnable
+from app.strategy.runtime import is_authorized_shadow, is_shadow_marked, runnable
 from app.strategy.universe_norm import board_in_universe, normalize_universe
 from app.workers.assembly import (
     PreparedArchive,
@@ -249,7 +249,7 @@ def _prepare_analysis(
                 "role": role,
             }
         )
-        if not runnable(version.lifecycle, role):
+        if is_shadow_marked(version, instance) or not runnable(version.lifecycle, role):
             issues.append("runtime_lifecycle_blocked:" + str(instance.id))
             continue
         # No real certificate reader/production price source exists here yet. Synthetic
@@ -499,6 +499,22 @@ def _strategy_source(
     return DailySource(offline.id, offline.hash, offline.items), ""
 
 
+def _w01_noncore_main_net_only(spec: dict[str, Any]) -> bool:
+    """Return True if f.main_net_20d is referenced only by non-core entry/counter rules."""
+    rules = spec.get("rules", [])
+    for rule in rules:
+        text = str(rule)
+        if "f.main_net_20d" not in text:
+            continue
+        role = rule.get("role")
+        if role == "entry" and rule.get("core", True) is False:
+            continue
+        if role == "counter":
+            continue
+        return False
+    return True
+
+
 def _strategy_targets(
     instance: Row[Any],
     version: Row[Any] | None,
@@ -511,6 +527,9 @@ def _strategy_targets(
     watches: set[str],
     market: dict[str, Row[Any]],
     registry: dict[str, dict[str, Any]],
+    *,
+    shadow_ok: bool = False,
+    strategy_key: str | None = None,
 ) -> list[tuple[str | None, StrategyInput | None, str | None]]:
     from app.strategy.cards.source_reviews import required_features, source_issues
 
@@ -521,7 +540,10 @@ def _strategy_targets(
         return [(code, None, "account_scope_mismatch")]
     if version is None:
         return [(code, None, "version_unavailable")]
-    if not runnable(version.lifecycle, role):
+    if is_shadow_marked(version, instance):
+        if not shadow_ok:
+            return [(code, None, "runtime_lifecycle_blocked:" + str(instance.id))]
+    elif not runnable(version.lifecycle, role):
         return [(code, None, "runtime_lifecycle_blocked:" + str(instance.id))]
     fields = card or {}
     config = version.config
@@ -534,6 +556,12 @@ def _strategy_targets(
         gaps = source_issues(
             registry, required_features(spec, fields), version.lifecycle
         )
+        if (
+            shadow_ok
+            and strategy_key == "sw_ma_trend_pullback"
+            and _w01_noncore_main_net_only(spec)
+        ):
+            gaps = [g for g in gaps if g.get("path") != "f.main_net_20d"]
         if gaps:
             return [
                 (code, None, "runtime_source_gate:" + g["path"] + ":" + g["issue"]) for g in gaps
@@ -637,14 +665,25 @@ def _strategy_plan(
                 (strategies.c.owner_user_id.is_(None) | (strategies.c.owner_user_id == owner)),
             )
         ).one_or_none()
-        card = (
-            conn.scalar(
-                select(strategy_card_versions.c.fields).where(
+        strategy = (
+            conn.execute(
+                select(strategies).where(strategies.c.id == version.strategy_id)
+            ).one_or_none()
+            if version is not None
+            else None
+        )
+        card_ver = (
+            conn.execute(
+                select(strategy_card_versions).where(
                     strategy_card_versions.c.id == version.card_version_id,
                 )
-            )
-            if version
+            ).one_or_none()
+            if version is not None and version.card_version_id is not None
             else None
+        )
+        card = card_ver.fields if card_ver is not None else None
+        shadow_ok = is_authorized_shadow(
+            settings, owner, instance, version, strategy, card_version=card_ver
         )
         for code, item, gate in _strategy_targets(
             instance,
@@ -658,6 +697,8 @@ def _strategy_plan(
             watches,
             market,
             registry,
+            shadow_ok=shadow_ok,
+            strategy_key=strategy.key if strategy is not None else None,
         ):
             targets.append(
                 (

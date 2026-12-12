@@ -8,9 +8,11 @@ import { LIFECYCLE_BADGE } from '../../i18n/signalLabels';
 export function LifecycleBadge({ lifecycle }: { lifecycle: Lifecycle }) {
   const b = labelOf(LIFECYCLE_BADGE, lifecycle);
   if (!b) return labelOf(LIFECYCLE, lifecycle) ? null : <Tag data-testid="lifecycle-badge">未知</Tag>;
+  const base = labelOf(LIFECYCLE, lifecycle) ?? '未知';
+  const text = lifecycle === 'simulating' ? `${base} · 影子/研究｜研究用、未经实盘验证` : base;
   return (
     <Tooltip title={b.tip}>
-      <Tag color={b.color} data-testid="lifecycle-badge">{(labelOf(LIFECYCLE, lifecycle) ?? '未知')}</Tag>
+      <Tag color={b.color} data-testid="lifecycle-badge">{text}</Tag>
     </Tooltip>
   );
 }
