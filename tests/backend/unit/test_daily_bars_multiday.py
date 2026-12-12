@@ -306,8 +306,8 @@ def test_local_day_audit_failures_preserve_evidence(local_cell, monkeypatch, fau
     elif fault == "before_commit":
         store = reference.DailyReferenceAudit.store
 
-        def rollback_after_update(self, *args):
-            assert store(self, *args).replaced == 1
+        def rollback_after_update(self, *args, pages):
+            assert store(self, *args, pages=pages).replaced == 1
             raise DailyBarsPlanError("fixture_rollback")
 
         monkeypatch.setattr(reference.DailyReferenceAudit, "store", rollback_after_update)
@@ -385,9 +385,9 @@ def test_commit_boundary_only_records_definite_rollback(local_cell, monkeypatch,
         store = reference.DailyReferenceAudit.store
         commit = w.engine.dialect.do_commit
 
-        def remember_connection(self, conn, *args):
+        def remember_connection(self, conn, *args, pages):
             nonlocal target
-            result = store(self, conn, *args)
+            result = store(self, conn, *args, pages=pages)
             assert result.replaced == 1
             target = conn.connection
             return result

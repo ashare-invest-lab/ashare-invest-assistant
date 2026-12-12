@@ -132,6 +132,7 @@ def prepare(
     scalars: list[dict[str, Any]] | None = None,
     registry: dict[str, dict[str, Any]],
     lots: list[dict[str, Any]] | None = None,
+    position_weight: dict[str, Any] | None = None,
     entry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """T-B70 unadjusted CNY/share rows -> qfq@as_of, using only then-visible inputs.
@@ -171,14 +172,16 @@ def prepare(
     for row in instrument["bars"]:
         if (
             row["trade_date"] <= day
-            and instant(row["first_seen_at"]) <= as_of
+            and instant(row.get("final_fetched_at", row["first_seen_at"])) <= as_of
             and row.get("is_final") is True
         ):
             if row["trade_date"] in bars:
                 raise ValueError("duplicate_daily_bar")
             bars[row["trade_date"]] = row
     observations = [instant(row["available_at"]) for row in known_factors]
-    observations.extend(instant(row["first_seen_at"]) for row in bars.values())
+    observations.extend(
+        instant(row.get("final_fetched_at", row["first_seen_at"])) for row in bars.values()
+    )
     gaps = {
         row["trade_date"]: row["reason"]
         for row in instrument.get("gaps", [])
@@ -257,6 +260,8 @@ def prepare(
         )
     features["f.rsi14"] = rsi
     context: dict[str, Any] = {}
+    if position_weight and instant(position_weight["available_at"]) <= as_of:
+        context["ctx.position_weight"] = Decimal(str(position_weight["value"]))
     if lots:
         eligible = [
             lot for lot in lots if lot["date"] <= day and instant(lot["available_at"]) <= as_of

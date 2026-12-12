@@ -600,6 +600,11 @@ def candidate_rows(
             if columns == ("date",):
                 return _Result(BUY_DAY + dt.timedelta(days=1))
             return _Result(SimpleNamespace(date=BUY_DAY, is_open=True))
+        # 本户只挂正式实例，影子绑定查询必须精确限定本人。
+        from app.api.v1.candidate_signals import _shadow_bindings
+
+        if statement.compare(_shadow_bindings(OWNER)):
+            return _Result()
         # 本夹具无冷静期。只匹配本人列表查询的完整投影、连接和筛选。
         cooling = getattr(table, "right", None)
         if cooling is not None and tuple(cooling.c.keys()) == (
@@ -921,7 +926,10 @@ def test_rv05_http_rc1_price_stop_triggers_on_buy_day(
     bought_at = dt.datetime(2026, 1, 5, 9, 30, tzinfo=BEIJING)
     bar = {"open": Decimal(10), "close": Decimal(10), "high": Decimal(11), "low": Decimal(8)}
     raw, qfq = (
-        SimpleNamespace(**bar, _mapping=bar, trade_date=bought_at.date(), adj_type=adj, fetched_at=CUTOFF)
+        SimpleNamespace(
+            **bar, _mapping=bar, trade_date=bought_at.date(), adj_type=adj, fetched_at=CUTOFF,
+            source=None, source_licence_id=None,
+        )
         for adj in ("none", "qfq")
     )
     stored = []

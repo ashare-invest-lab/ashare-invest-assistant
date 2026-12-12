@@ -1,3 +1,4 @@
+import { ResearchNotice } from './signals/LifecycleBadge';
 import { tagOf } from '../lib/explanations';
 import { Link, useSearchParams } from 'react-router';
 import { Alert, Input, Select, Table, Tag } from 'antd';
@@ -74,7 +75,7 @@ export function SuggestionIndex() {
         { title: '证券 / 详情', key: 'security', render: (_, s) => <Link to={`/suggestions/${s.id}`}>{s.name} <span className="mono">{s.security_code}</span></Link> },
         { title: '生成时间', key: 'at', render: (_, s) => fmtTime(s.created_at) },
         { title: '状态', key: 'status', render: (_, s) => <Tag color={tagOf(SUGGESTION_STATUS, s.status).color}>{tagOf(SUGGESTION_STATUS, s.status).text}</Tag> },
-        { title: '各策略候选信号', key: 'actions', render: (_, s) => <div className="badges">{s.actions.map((a) => <ActionBadge key={a.strategy_key} action={a.action} strategyName={a.strategy_name} tLeg={a.t_leg} lifecycle={a.lifecycle} />)}</div> },
+        { title: '各策略候选信号', key: 'actions', render: (_, s) => <div className="badges">{s.actions.map((a) => <span key={a.strategy_key}><ResearchNotice item={a} /><ActionBadge action={a.action} strategyName={a.strategy_name} tLeg={a.t_leg} lifecycle={a.lifecycle} /></span>)}</div> },
         { title: '共识', key: 'consensus', render: (_, s) => <ConsensusBadge status={s.consensus} /> },
         { title: '满足度', key: 'score', render: (_, s) => s.top_score ?? '—' },
         { title: '可执行性', key: 'executability', render: (_, s) => tagOf(EXECUTABILITY, s.executability_status).text },

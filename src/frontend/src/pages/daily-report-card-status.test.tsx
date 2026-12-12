@@ -85,6 +85,7 @@ it.each([
   const quote = card.getByTestId('stc-close');
   expect(quote).toHaveTextContent('归档行情（未复权） · 收盘价 12.0000 · 涨跌幅 0.00%');
   expect(card.getByText('本期未归档策略建议')).toBeVisible();
+  expect(card.getByText(/公告风险 · 参数未验证.*K-1 已知局限/)).toBeVisible();
   const dimensions = within(card.getByTestId(`dimensions-${CODE}`));
   await userEvent.click(dimensions.getByText(/六维事实与缺口/));
   for (const dimension of ENUMS.dimension) {
@@ -334,6 +335,7 @@ it('G11 混合当日运行缺口与 已接入 3B 与 3C/3D 待接入特征占位
     stockGap('999991.SH', 'fundamental.f.np_yoy_latest', unavailable),
     // G1 已接通生产口：f.market_regime 移出待接入白名单，归入当日运行缺口
     stockGap('999991.SH', 'sector_market.f.market_regime', unavailable),
+    stockGap('999991.SH', 'news.f.ann_risk_count_10d', unverified),
   ];
   const suspendedGap = stockGap('999992.SH', 'bars', '合成停牌说明', 'suspended');
   const valuationGaps = [
@@ -345,11 +347,10 @@ it('G11 混合当日运行缺口与 已接入 3B 与 3C/3D 待接入特征占位
     stockGap('999992.SH', 'fundamental.f.pe_ttm_pit', unavailable),
   ];
   const plannedGaps = [
-    // 3C (4 keys) + second stock to verify multi-stock deduplication
+    // 3C (3 keys) + second stock to verify multi-stock deduplication
     stockGap('999991.SH', 'capital.f.main_net_20d', unverified),
     stockGap('999991.SH', 'sector_market.f.ind_rs20', unverified),
     stockGap('999991.SH', 'sector_market.f.sw_l1', unverified),
-    stockGap('999991.SH', 'news.f.ann_risk_count_10d', unverified),
     stockGap('999992.SH', 'capital.f.main_net_20d', unverified),
   ];
   const allGaps = [...runtimeGaps, ...valuationGaps, suspendedGap, ...plannedGaps];
@@ -360,10 +361,10 @@ it('G11 混合当日运行缺口与 已接入 3B 与 3C/3D 待接入特征占位
   const alert = within(alertEl);
   expect(alert.getByText('数据缺口 20 项（缺失不臆测；相关维度标为“未知”）')).toBeVisible();
   expect(alert.getByTestId('report-gap-runtime-summary')).toHaveTextContent(
-    '当日运行缺口 15 项 · 涉及 3 只股票 · 日线 4 项 · 策略装配 1 项 · 市场 1 项 · 六维事实 9 项',
+    '当日运行缺口 16 项 · 涉及 3 只股票 · 日线 4 项 · 策略装配 1 项 · 市场 1 项 · 六维事实 10 项',
   );
   expect(alert.getByTestId('report-gap-planned-summary')).toHaveTextContent(
-    '未立项/待接入特征占位 5 项 · 涉及 2 只股票（资金流 / 申万行业 / 公告风险 / 综合环境尚未接入生产源，默认折叠，不计为已就绪） · 另有停牌说明 1 项（不计入缺口）',
+    '未立项/待接入特征占位 4 项 · 涉及 2 只股票（资金流 / 申万行业尚未接入生产源，默认折叠，不计为已就绪） · 另有停牌说明 1 项（不计入缺口）',
   );
 
   const details = alert.getByTestId('report-gap-details');
@@ -384,6 +385,7 @@ it('G11 混合当日运行缺口与 已接入 3B 与 3C/3D 待接入特征占位
   expect(runtimeTier.getByText('stocks.999991.SH.fundamental.f.np_yoy_latest')).toBeVisible();
   expect(runtimeTier.getByText('stocks.999991.SH.sector_market.f.market_regime')).toBeVisible();
   expect(runtimeTier.getByText('f.market_regime_idx')).toBeVisible();
+  expect(runtimeTier.getByText('stocks.999991.SH.news.f.ann_risk_count_10d')).toBeVisible();
   for (const gap of valuationGaps) expect(runtimeTier.getByText(gap.key)).toBeVisible();
 
   const plannedTier = alert.getByTestId('report-gap-tier-planned');
@@ -392,9 +394,9 @@ it('G11 混合当日运行缺口与 已接入 3B 与 3C/3D 待接入特征占位
   expect(within(plannedTier).queryByText('stocks.999991.SH.sector_market.f.market_regime')).toBeNull();
   expect(within(plannedTier).getByText('stocks.999991.SH.capital.f.main_net_20d')).not.toBeVisible();
 
-  await userEvent.click(within(plannedTier).getByText('查看未立项/待接入特征占位（5 项 · 2 只股票 · 尚未接入生产源）'));
+  await userEvent.click(within(plannedTier).getByText('查看未立项/待接入特征占位（4 项 · 2 只股票 · 尚未接入生产源）'));
   expect(plannedTier).toHaveAttribute('open');
-  for (const name of ['待接入 · 资金', '待接入 · 板块与大盘', '待接入 · 消息']) {
+  for (const name of ['待接入 · 资金', '待接入 · 板块与大盘']) {
     expect(within(plannedTier).getByRole('region', { name })).toBeVisible();
   }
   for (const gap of plannedGaps) {
@@ -405,7 +407,7 @@ it('G11 混合当日运行缺口与 已接入 3B 与 3C/3D 待接入特征占位
 it('仅有待接入特征占位且无运行缺口时，仍保留总缺口数并明确提示运行链无缺口', async () => {
   const gaps = [
     stockGap('999991.SH', 'sector_market.f.sw_l1', '六维事实缺口：unit_identity_or_frozen_producer_unverified'),
-    stockGap('999991.SH', 'news.f.ann_risk_count_10d', '六维事实缺口：unit_identity_or_frozen_producer_unverified'),
+    stockGap('999991.SH', 'sector_market.f.ind_rs20', '六维事实缺口：unit_identity_or_frozen_producer_unverified'),
   ];
   await mount(report([stock()], { gaps }));
   const alert = within(screen.getByTestId('report-gaps'));

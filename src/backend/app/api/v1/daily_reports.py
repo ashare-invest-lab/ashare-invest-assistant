@@ -15,10 +15,9 @@ from app.auth.deps import AuthDep, EngineDep, SettingsDep
 from app.common.errors import AppError, ErrorCode
 from app.common.pagination import PageParams, build_page, decode_cursor, page_params
 from app.db.read_snapshot import repeatable_read
-from app.db.tables.market import daily_bars
 from app.db.tables.realtime import daily_reports
 from app.marketdata.daily_amount_unit import ENDPOINT, load_amount_unit, proved_amount_unit
-from app.marketdata.daily_finality import final_at
+from app.marketdata.daily_finality import effective_daily_bars, final_at
 from app.reports.fund_flow_observation import Observation, observe
 from app.reports.models import (
     DailyReport,
@@ -175,7 +174,7 @@ def late_closes(
         codes = [code for code, close in stocks.items() if scope is not None or close is None]
         if licence is None or not codes:
             return result
-        b = daily_bars.c
+        b = effective_daily_bars(conn, now).c
         cutoff = report_bar_cutoff(date, report.generated_at)
         rows = conn.execute(
             select(b.code, b.close, b.amount, b.fetched_at).where(

@@ -12,9 +12,10 @@ from pydantic import Field
 from sqlalchemy import Connection, Numeric, Row, cast, literal, select
 
 from app.common.errors import AppError, ErrorCode
-from app.db.tables.market import daily_bars, quotes_snapshot, securities, trading_calendar
+from app.db.tables.market import quotes_snapshot, securities, trading_calendar
 from app.db.tables.ops import ingest_request_log
 from app.marketdata.change_pct import change_pct_text, daily_change_pct
+from app.marketdata.daily_finality import effective_daily_bars
 from app.marketdata.subresource_read import DecimalText, Gap, Shape
 from app.schemas.enums import DataStatus, GapReason, SecurityType
 
@@ -51,7 +52,7 @@ def _daily_closes(
 ) -> dict[str, Row[*tuple[Any, ...]]]:
     from app.marketdata.daily_finality import FINAL_AFTER, final_daily_bar_clause
 
-    v = daily_bars.c
+    v = effective_daily_bars(conn, now).c
     local_now = now.astimezone(BEIJING)
     latest_close_date = local_now.date()
     if local_now.time() < FINAL_AFTER:
@@ -83,7 +84,7 @@ def _daily_closes(
 def _suspended_today(
     conn: Connection, codes: tuple[str, ...], licence: uuid.UUID, now: dt.datetime
 ) -> set[str]:
-    v = daily_bars.c
+    v = effective_daily_bars(conn, now).c
     rows = conn.execute(select(v.code).where(
         v.code.in_(codes),
         v.source == "mairui",

@@ -817,6 +817,161 @@ def test_market_get_uses_visible_index_close_versions(db, monkeypatch, tmp_path)
     assert {c.security_code: c.price for c in get(at=STAMP + dt.timedelta(days=1, hours=2)).indices}[INDEX] == "20"
 
 
+def test_index_amount_phase_b_releases_only_verified_sh_four_and_rejects_invalid(
+    db, monkeypatch, tmp_path,
+) -> None:
+    # 会让它失败的错误实现：放行未唯一核实的深市两只指数、对沪市四指数乘错倍率或未清单位缺口，
+    # 或放行极端科学计数/布尔/重复日/错证/未完成原包而不退回异常缺口。
+    from app.aggregates.market_overview import (
+        VERIFIED_INDEX_AMOUNT_CNY_CODES,
+        _raw_amount_value,
+    )
+
+    sh_000001 = "000001.SH"  # real-code-allow: 000001.SH 理由=IDXUNIT 阶段 B 沪市已核实唯一倍率1指数白名单验收
+    sh_000300 = "000300.SH"  # real-code-allow: 000300.SH 理由=IDXUNIT 阶段 B 沪市已核实唯一倍率1指数白名单验收
+    sh_000905 = "000905.SH"  # real-code-allow: 000905.SH 理由=IDXUNIT 阶段 B 沪市已核实唯一倍率1指数白名单验收
+    sh_000688 = "000688.SH"  # real-code-allow: 000688.SH 理由=IDXUNIT 阶段 B 沪市已核实唯一倍率1指数白名单验收
+    sz_399001 = "399001.SZ"  # real-code-allow: 399001.SZ 理由=IDXUNIT 阶段 B 核验深证成指亚元尾差未唯一放行仍折叠
+    sz_399006 = "399006.SZ"  # real-code-allow: 399006.SZ 理由=IDXUNIT 阶段 B 核验创业板指双口径未验证仍折叠
+    verified = (sh_000001, sh_000300, sh_000905, sh_000688)
+    folded = (sz_399001, sz_399006)
+    assert VERIFIED_INDEX_AMOUNT_CNY_CODES == frozenset(verified)
+    assert all(code not in VERIFIED_INDEX_AMOUNT_CNY_CODES for code in (*folded, INDEX))
+
+    # Pure bounded-decimal guards on _raw_amount_value (prevent 1e999999 / 1e-999999 / bool / dup).
+    assert _raw_amount_value("not-a-list", DAY) is None
+    assert _raw_amount_value([{"t": str(DAY), "a": "1"}, {"t": str(DAY), "a": "2"}], DAY) is None
+    for bad in (
+        None, True, False, "", "bad", "0", "-1", "NaN", "Infinity",
+        "1e999999", "1e-999999", "1e17", "1e-7", "9" * 41,
+    ):
+        assert _raw_amount_value([{"t": str(DAY), "a": bad}], DAY) is None
+    assert _raw_amount_value([{"t": str(DAY), "a": "469911555007.80"}], DAY) == Decimal(
+        "469911555007.80"
+    )
+
+    engine, _ = db
+    previous_day = DAYS[-2]
+    all_codes = (*verified, *folded, INDEX)
+    sample_amounts = {
+        sh_000001: "851878483470",
+        sh_000300: "469911555007.80",
+        sh_000905: "336650518647",
+        sh_000688: "134881270009",
+        sz_399001: "862334786079",
+        sz_399006: "391944805816",
+        INDEX: "123456.78",
+    }
+    with engine.begin() as conn:
+        seed(conn)
+        conn.execute(delete(securities))
+        for code in all_codes:
+            seed_security(conn, code, kind="index")
+        seed_security(conn, STOCK, kind="stock")
+        owner, licence = seed_owner(conn)
+        _, other_licence = seed_owner(conn)
+
+    def wire(path: str, supplied: str, query: str = "", *, decimal: bool = False):
+        assert supplied == "synthetic" and decimal
+        if path == "/hsindex/list/":
+            return 200, [
+                {
+                    "dm": code,
+                    "jys": code[-2:].lower(),
+                    "mc": "沪深300" if code == sh_000300 else f"合成指数{i}",
+                }
+                for i, code in enumerate(all_codes)
+            ]
+        code = path.split("/")[3]
+        return 200, [
+            {"t": str(previous_day), "a": sample_amounts[code], **dict.fromkeys("ohlc", Decimal(10))},
+            {"t": str(DAY), "a": sample_amounts[code], **dict.fromkeys("ohlc", Decimal(12))},
+        ]
+
+    monkeypatch.setattr(egress, "get_settings", lambda: Settings(_env_file=None, app_env="test"))
+    ingest = IngestConfig.model_validate(yaml.safe_load((ROOT / "config/ingest.yaml").read_text()))
+    collector = IndexCollector(
+        engine, core=IngestCore(ingest.licences, engine=engine), owner=owner, licence_id=licence,
+        secret="synthetic", clock=lambda: STAMP, stop=tmp_path / "STOP", halt=tmp_path / "HALT", sender=wire,
+    )
+    window = IndexWindow(previous_day, DAY, "history")
+    outcome = collector.collect(window, authorised_start=previous_day, codes=all_codes)
+    assert outcome.revisions == len(all_codes) * 2, outcome
+
+    clock = MarketClock(trade_date=DAY, session=MarketSession.CLOSED)
+
+    def get(user=owner, at=STAMP + dt.timedelta(hours=2)):
+        with monkeypatch.context() as mp:
+            return read_three_entries(engine, user, mp, tmp_path, now=at, clock=clock)
+
+    overview = get()
+    cards = {c.security_code: c for c in overview.indices}
+    gaps_by_code = {
+        code: [g.message for g in overview.gaps if g.key == f"market.indices.{code}"]
+        for code in all_codes
+    }
+    # 1. Verified SH 4 indices release multiplier-1 CNY amount with zero index-card gaps.
+    for code in verified:
+        assert cards[code].amount == sample_amounts[code]
+        assert gaps_by_code[code] == []
+    # 2. Unverified SZ 2 indices & fictional unverified index stay amount=None + folded notice.
+    for code in (*folded, INDEX):
+        assert cards[code].amount is None
+        assert gaps_by_code[code] == ["指数成交额单位核实中。"]
+
+    # 3. Corrupted / extreme / foreign / failed / late raw payload on a verified SH index fails closed.
+    with engine.connect() as conn:
+        v = index_daily_bar_versions.c
+        raw_id = conn.scalar(select(v.raw_payload_id).where(v.code == sh_000300, v.trade_date == DAY))
+        assert raw_id is not None
+        req_id = conn.scalar(select(raw_payloads.c.request_id).where(raw_payloads.c.id == raw_id))
+        assert req_id is not None
+
+    for bad_body in (
+        [{"t": str(previous_day), "a": "1"}, {"t": str(DAY), "a": "1e999999"}],
+        [{"t": str(previous_day), "a": "1"}, {"t": str(DAY), "a": "1e-999999"}],
+        [{"t": str(previous_day), "a": "1"}, {"t": str(DAY), "a": True}],
+        [{"t": str(previous_day), "a": "1"}, {"t": str(DAY), "a": "0"}],
+        [{"t": str(previous_day), "a": "1"}, {"t": str(DAY), "a": "1"}, {"t": str(DAY), "a": "2"}],
+    ):
+        with engine.begin() as conn:
+            conn.execute(update(raw_payloads).where(raw_payloads.c.id == raw_id).values(body=bad_body))
+        bad_ov = get()
+        bad_card = {c.security_code: c for c in bad_ov.indices}[sh_000300]
+        assert bad_card.amount is None
+        assert [g.message for g in bad_ov.gaps if g.key == f"market.indices.{sh_000300}"] == [
+            "指数成交额原包字段缺失或异常。"
+        ]
+
+    # Restore valid body, then break licence/status/fetched_at to confirm strict receipt provenance.
+    valid_body = [
+        {"t": str(previous_day), "a": sample_amounts[sh_000300]},
+        {"t": str(DAY), "a": sample_amounts[sh_000300]},
+    ]
+    with engine.begin() as conn:
+        conn.execute(update(raw_payloads).where(raw_payloads.c.id == raw_id).values(body=valid_body))
+    assert {c.security_code: c for c in get().indices}[sh_000300].amount == sample_amounts[sh_000300]
+
+    with engine.begin() as conn:
+        conn.execute(update(ingest_request_log).where(ingest_request_log.c.id == req_id).values(licence_id=other_licence))
+    assert {c.security_code: c for c in get().indices}[sh_000300].amount is None
+    with engine.begin() as conn:
+        conn.execute(update(ingest_request_log).where(ingest_request_log.c.id == req_id).values(licence_id=licence))
+        conn.execute(
+            update(raw_payloads)
+            .where(raw_payloads.c.id == raw_id)
+            .values(status="failed", index_projected_at=None)
+        )
+    assert {c.security_code: c for c in get().indices}[sh_000300].amount is None
+    with engine.begin() as conn:
+        conn.execute(
+            update(raw_payloads)
+            .where(raw_payloads.c.id == raw_id)
+            .values(status="ok", fetched_at=STAMP + dt.timedelta(days=1))
+        )
+    assert {c.security_code: c for c in get().indices}[sh_000300].amount is None
+
+
 def test_repeatable_read_downgrade_fails_closed(db) -> None:
     engine, _ = db
     migration = runpy.run_path(str(ROOT / "src/backend/migrations/versions/0055_mairui_index_bars.py"))

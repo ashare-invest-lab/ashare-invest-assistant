@@ -19,7 +19,12 @@ from app.db.tables.licences import user_data_licences
 from app.db.tables.market import daily_bars, securities, trading_calendar
 from app.marketdata import index_bars, weekly
 from app.marketdata.bars_read import BarsQuery, IndexBarsPayload, PlaceholderBarsReader
-from app.marketdata.daily_finality import final_at, final_daily_bar_clause, is_final_daily_bar
+from app.marketdata.daily_finality import (
+    effective_daily_bars,
+    final_at,
+    final_daily_bar_clause,
+    is_final_daily_bar,
+)
 from app.marketdata.daily_snapshot import FINAL_AFTER, active_licence_id, report_bar_cutoff
 from app.marketdata.owned_minute_read import read_owned_minutes
 from app.reports import adjustment_gaps
@@ -194,6 +199,16 @@ def _scale_price(value: Decimal, factor: Decimal, base: Decimal) -> str:
     return format(Decimal(exact.numerator) / Decimal(exact.denominator), "f")
 
 
+def _factor_bar(row: Row[Any]) -> dict[str, Any]:
+    """Carry both clocks on a replacement so S2 can recheck its decision cutoff."""
+    raw = {"trade_date": row.trade_date.isoformat(), "close": format(row.close, "f"),
+           "is_final": True}
+    first = row._mapping["first_seen_at"]
+    if first != row.fetched_at:
+        raw.update(first_seen_at=first.isoformat(), final_fetched_at=row.fetched_at.isoformat())
+    return raw
+
+
 def _read_owned_daily_qfq(
     conn: Connection,
     owner: uuid.UUID,
@@ -209,6 +224,7 @@ def _read_owned_daily_qfq(
         return _qfq_fallback(content, "adjust_not_run")
     today_bj = now.astimezone(BEIJING).date()
     upper_day = min(query.end, today_bj) if query.end is not None else today_bj
+    daily_bars = effective_daily_bars(conn, now)
     base_where = (
         daily_bars.c.code == code,
         daily_bars.c.adj_type == "none",
@@ -258,17 +274,11 @@ def _read_owned_daily_qfq(
         if stamp < dt.datetime.combine(row.trade_date, FINAL_AFTER, BEIJING):
             return _qfq_fallback(content, "adjust_no_bars")
         if any(
-            getattr(row, field) is None
+            row._mapping[field] is None
             for field in ("open", "high", "low", "close", "volume", "amount")
         ):
             return _qfq_fallback(content, "adjust_no_bars")
-        raw_bars.append(
-            {
-                "trade_date": row.trade_date.isoformat(),
-                "close": format(row.close, "f"),
-                "is_final": True,
-            }
-        )
+        raw_bars.append(_factor_bar(row))
     if not any(row.is_suspended is not True for row in page):
         return _qfq_fallback(content, "adjust_no_bars")
     cutoff = report_bar_cutoff(anchor, now)
@@ -432,6 +442,7 @@ def _read_owned_weekly_qfq(
         return _qfq_fallback(content, "adjust_not_run")
     today = now.astimezone(BEIJING).date()
     upper = min(query.end, today) if query.end is not None else today
+    daily_bars = effective_daily_bars(conn, now)
     b, cal = daily_bars.c, trading_calendar.c
     owned = (
         b.code == code, b.adj_type == "none", b.source == "mairui", b.source_licence_id == lid,
@@ -493,8 +504,7 @@ def _read_owned_weekly_qfq(
     if rows.keys() != due or any(not _valid_weekly_day(row) for row in rows.values()):
         return _qfq_fallback(content, "adjust_no_bars")
     raw = [
-        {"trade_date": day.isoformat(), "close": format(row.close, "f"), "is_final": True}
-        for day, row in rows.items() if row.is_suspended is False
+        _factor_bar(row) for row in rows.values() if row.is_suspended is False
     ]
     factors = select_window_qfq_factors(
         conn, owner, lid, code, raw, first_day=proof_start, anchor=anchor, cutoff=cutoff,
@@ -579,6 +589,7 @@ class OwnedDailyBarsReader(PlaceholderBarsReader):
                 if is_index:
                     return _qfq_fallback(content, "adjust_held")
                 return _read_owned_daily_qfq(conn, owner, lid, code, query, now, content)
+            daily_bars = effective_daily_bars(conn, now)
             stmt = select(daily_bars).where(
                 daily_bars.c.code == code,
                 daily_bars.c.adj_type == "none",
@@ -626,7 +637,7 @@ class OwnedDailyBarsReader(PlaceholderBarsReader):
                 for price in prices
             )
             missing_fields = [
-                field for field in ("volume", "amount") if getattr(row, field) is None
+                field for field in ("volume", "amount") if row._mapping[field] is None
             ]
             price_only_allowed = is_index or row.code.endswith(".BJ")
             if not complete_prices or (missing_fields and not price_only_allowed):

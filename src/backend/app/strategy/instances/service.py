@@ -84,9 +84,9 @@ def operate(
 ) -> Row[Any]:
     row = owned(conn, user_id, instance_id, lock=True)
     actual = row.derived_strategy_version_id or row.strategy_version_id
-    lifecycle = conn.execute(
-        select(versions.c.lifecycle).where(versions.c.id == actual)
-    ).scalar_one()
+    from app.strategy.runtime import is_shadow_marked
+
+    version = conn.execute(select(versions).where(versions.c.id == actual)).one()
     state = InstanceState(
         status=InstanceStatus(row.status),
         origin=InstanceOrigin(row.origin),
@@ -97,7 +97,12 @@ def operate(
         updated_at=row.updated_at,
     )
     transition = apply_user_op(
-        state, op, now=dt.datetime.now(dt.UTC), lifecycle=Lifecycle(lifecycle), note=note
+        state,
+        op,
+        now=dt.datetime.now(dt.UTC),
+        lifecycle=Lifecycle(version.lifecycle),
+        shadow=is_shadow_marked(version, row),
+        note=note,
     )
     if transition.changed:
         target = transition.state

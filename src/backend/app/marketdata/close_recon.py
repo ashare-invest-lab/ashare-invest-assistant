@@ -8,10 +8,11 @@ import uuid
 
 from sqlalchemy import Connection, Engine, insert, select, text
 
-from app.db.tables.market import daily_bars, trading_calendar
+from app.db.tables.market import trading_calendar
 from app.db.tables.realtime import pipeline_runs
 from app.marketdata.close_recon_alert import STEP
-from app.marketdata.daily_bars import TDX_LOCAL_SOURCE, _approved_owners, daily_universe
+from app.marketdata.daily_bars import _approved_owners, daily_universe
+from app.marketdata.daily_finality import effective_daily_bars, final_at
 from app.marketdata.daily_snapshot import BEIJING, active_licence_id
 
 KIND = "daily_batch"
@@ -23,11 +24,13 @@ log = logging.getLogger(__name__)
 
 def _coverage(
     conn: Connection, codes: list[str], trade_date: dt.date, now: dt.datetime, licence: uuid.UUID
-) -> tuple[set[str], set[str]]:
+) -> tuple[set[str], set[str], set[str]]:
+    early: set[str] = set()
     present: set[str] = set()
     suspended: set[str] = set()
     if not codes:
-        return present, suspended
+        return present, suspended, early
+    daily_bars = effective_daily_bars(conn, now)
     bar = daily_bars.c
     cutoff = dt.datetime.combine(trade_date, CLOSE_AFTER, BEIJING)
     rows = conn.execute(
@@ -36,17 +39,18 @@ def _coverage(
         )
     )
     for row in rows:
-        if row.is_suspended is True:
+        if (row.source != "mairui" or row.source_licence_id != licence
+                or row.adj_type != "none"):
+            continue
+        if cutoff <= row.fetched_at < final_at(trade_date):
+            early.add(row.code)
+        elif row.is_suspended is True:
             suspended.add(row.code)
-        elif (
-            row.adj_type == "none"
-            and row.fetched_at > cutoff
-            and row.source != TDX_LOCAL_SOURCE
-            and (row.source != "mairui" or row.source_licence_id == licence)
-            and all(price is not None for price in (row.open, row.high, row.low, row.close))
+        elif row.is_suspended is False and row.fetched_at >= final_at(trade_date) and all(
+            price is not None for price in (row.open, row.high, row.low, row.close)
         ):
             present.add(row.code)
-    return present, suspended - present
+    return present, suspended - present, early
 
 
 def run_close_recon(engine: Engine, trade_date: dt.date, slot: str, now: dt.datetime) -> int:
@@ -80,6 +84,7 @@ def run_close_recon(engine: Engine, trade_date: dt.date, slot: str, now: dt.date
                 continue
 
             codes: list[str] = []
+            early: set[str] = set()
             present: set[str] = set()
             suspended: set[str] = set()
             bj_gate: list[str] = []
@@ -93,7 +98,7 @@ def run_close_recon(engine: Engine, trade_date: dt.date, slot: str, now: dt.date
                 if licence is None:
                     unavailable = "licence_unavailable"
                 else:
-                    present, suspended = _coverage(conn, codes, trade_date, now, licence)
+                    present, suspended, early = _coverage(conn, codes, trade_date, now, licence)
                     gaps = sorted(set(codes) - present - suspended)
                     bj_gate = [code for code in gaps if code.endswith(".BJ")]
                     missing = [code for code in gaps if not code.endswith(".BJ")]
@@ -119,6 +124,7 @@ def run_close_recon(engine: Engine, trade_date: dt.date, slot: str, now: dt.date
                         "checked_at": now.astimezone(BEIJING).isoformat(),
                         "expected": len(codes),
                         "present": len(present),
+                        **({"early_not_final": sorted(early)} if early else {}),
                         "missing": missing,
                         "suspended": sorted(suspended),
                         "bj_gate": bj_gate,

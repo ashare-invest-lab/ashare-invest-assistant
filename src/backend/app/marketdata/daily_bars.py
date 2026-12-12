@@ -7,7 +7,7 @@ import hashlib
 import json
 import logging
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import asdict, dataclass, field
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
@@ -23,6 +23,7 @@ from app.bj_offline_volume import _BJ, _QUALIFIED_RE, _bj_write_unconfirmed, qua
 from app.common.errors import AppError
 from app.config import Settings
 from app.db.tables.market import (
+    daily_bar_final_evidence,
     daily_bars,
     index_daily_bar_versions,
     raw_payloads,
@@ -35,7 +36,7 @@ from app.db.tables.realtime import pipeline_runs
 from app.db.tables.research import watchlist_items
 from app.db.tables.users import users
 from app.ingest.tdx_local import AMOUNT_ABS_TOL, AMOUNT_REL_TOL
-from app.marketdata.daily_finality import EARLY_FINAL, is_final_daily_bar
+from app.marketdata.daily_finality import BAR_VALUES, EARLY_FINAL, is_final_daily_bar
 from app.marketdata.local_daily_reference import replaceable_local_day
 from app.reports.service import covered
 from app.schemas.enums import GapReason
@@ -182,6 +183,8 @@ class UpsertStats:
         default=(None, None), repr=False, compare=False
     )
     withdrawn: int = 0
+    final_confirmed: int = 0
+    final_revised: int = 0
 
     def reconcile_after_transaction(self, *, committed: bool) -> None:
         """事务拥有者在提交成功或回滚后调用；不能把 UPDATE 成功当成提交成功。"""
@@ -444,6 +447,40 @@ def upsert_mairui_hfq_bar(
     return stats._hfq_closes
 
 
+@dataclass(frozen=True)
+class PageReceipts:
+    times: Mapping[tuple[str, dt.date, str], dt.datetime]
+    receipt_id: uuid.UUID
+    pipeline_run_id: uuid.UUID | None = None
+    outbox_id: uuid.UUID | None = None
+
+
+def _append_final(
+    conn: Connection, row: RowMapping, bar: DailyBar, received: dt.datetime,
+    pages: PageReceipts | None, *, same: bool,
+) -> str:
+    """The unique indexes arbitrate concurrent first receipts, including offline sources."""
+    evidence = daily_bar_final_evidence
+    key = {k: row[k] for k in ("code", "trade_date", "adj_type", "source", "source_licence_id")}
+    values = _bar_key(bar)
+    # Canonicalize signed zero before hashing the column-precision values.
+    canonical = [abs(v) if isinstance(v, Decimal) and not v else v for v in values]
+    fingerprint = hashlib.sha256(json.dumps(canonical, default=str).encode()).hexdigest()
+    relation = "confirms" if same else "revises"
+    inserted = conn.execute(pg_insert(evidence).values(
+        **key, **dict(zip(BAR_VALUES, values, strict=True)),
+        relation=relation, content_fingerprint=fingerprint,
+        fetched_at=received, base_fetched_at=row["fetched_at"],
+        receipt_id=pages.receipt_id if pages else None,
+        pipeline_run_id=pages.pipeline_run_id if pages else None,
+        outbox_id=pages.outbox_id if pages else None,
+    ).on_conflict_do_nothing().returning(evidence.c.id)).all()
+    if inserted:
+        return relation
+    first, = conn.execute(select(evidence.c.content_fingerprint).filter_by(**key)).mappings()
+    return "unchanged" if first["content_fingerprint"] == fingerprint else "conflict"
+
+
 def upsert_daily_bars(
     conn: Connection,
     result: FetchResult | None = None,
@@ -458,6 +495,7 @@ def upsert_daily_bars(
     index_projection: IndexDailyProjection | None = None,
     withdraw_local: bool = False,
     price_only: bool = False,
+    pages: PageReceipts | None = None,
 ) -> UpsertStats:
     """追加日线、对账替换、按 key/match 更新麦蕊 source_licence_id，或写单条麦蕊后复权日线。
 
@@ -687,6 +725,7 @@ def upsert_daily_bars(
         raise ValueError("result and fetched_at are required for daily bars")
 
     inserted = unchanged = conflicts = replaced = 0
+    confirmed = revised = 0
     issues: list[str] = []
     replacement_results: list[dict[str, object]] = []
     if not result.bars:
@@ -790,7 +829,28 @@ def upsert_daily_bars(
                     else:
                         reconcile_sink(dict(result_record, value="skipped"))
                     continue
-                if _bar_key(bar) == _value_key(row):
+                same = _bar_key(bar) == _value_key(row)
+                if (
+                    source in {"mairui", "fake", "tdx_local"} and source == row["source"]
+                    and (source == "mairui") == (licence_id is not None)
+                    and licence_id == row["source_licence_id"]
+                    and not is_final_daily_bar(bar.trade_date, row["fetched_at"])
+                ):
+                    # A direct upsert represents one response. Batched callers must supply
+                    # every page timestamp. Never substitute the batch end for a missing key.
+                    received = (pages.times[(bar.code, bar.trade_date, bar.adj_type)]
+                                if pages is not None else fetched_at)
+                    if is_final_daily_bar(bar.trade_date, received):
+                        outcome = _append_final(conn, row, bar, received, pages, same=same)
+                        if outcome == "confirms":
+                            confirmed += 1
+                            continue
+                        if outcome == "revises":
+                            revised += 1
+                            issues.append(f"daily_bar_final_revised:{bar.code}:{bar.trade_date}")
+                            continue
+                        same = outcome == "unchanged"
+                if same:
                     unchanged += 1
                 else:
                     conflicts += 1
@@ -802,6 +862,8 @@ def upsert_daily_bars(
         issues=tuple(sorted(set(issues))),
         replaced=replaced,
         blocked_bj_unconfirmed=blocked_bj,
+        final_confirmed=confirmed,
+        final_revised=revised,
         _replacement_results=tuple(replacement_results),
         _reconcile_sink=reconcile_sink,
     )
@@ -1242,7 +1304,8 @@ def _run_fetch(
     issues = sorted(set(missing_issues) | set(upsert.issues))
     suspended = sum(1 for bar in kept if bar.is_suspended)
     status = (
-        "partial" if upsert.conflicts or missing_pairs or upsert.blocked_bj_unconfirmed else "ok"
+        "partial" if upsert.conflicts or missing_pairs or upsert.blocked_bj_unconfirmed
+        or upsert.final_revised else "ok"
     )
     stats = _empty_stats(
         uid,
@@ -1255,6 +1318,8 @@ def _run_fetch(
         suspended=suspended,
         issues=issues,
     )
+    if upsert.final_confirmed or upsert.final_revised:
+        stats.update(final_confirmed=upsert.final_confirmed, final_revised=upsert.final_revised)
     # Unowned fake runs aggregate multiple owners; keep per-target details private.
     if uid is not None:
         details = target_results(raw, codes, open_days, fetched_at)

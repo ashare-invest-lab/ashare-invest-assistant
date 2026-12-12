@@ -145,7 +145,7 @@ export function ReportGapDetails({ gaps, gapCount }: { gaps: Gap[]; gapCount: nu
   }
   const plannedSummaryParts = [
     `未立项/待接入特征占位 ${plannedCount} 项`,
-    `涉及 ${plannedCodes.size} 只股票（资金流 / 申万行业 / 公告风险 / 综合环境尚未接入生产源，默认折叠，不计为已就绪）`,
+    `涉及 ${plannedCodes.size} 只股票（资金流 / 申万行业尚未接入生产源，默认折叠，不计为已就绪）`,
   ];
   if (suspendedCount > 0) plannedSummaryParts.push(`另有停牌说明 ${suspendedCount} 项（不计入缺口）`);
 

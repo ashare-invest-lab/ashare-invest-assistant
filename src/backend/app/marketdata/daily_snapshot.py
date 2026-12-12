@@ -15,14 +15,14 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from app.common.errors import AppError, ErrorCode
 from app.db.tables.licences import user_data_licence_holds as licence_holds
 from app.db.tables.licences import user_data_licence_status as licence_status
-from app.db.tables.market import daily_bars, securities, trading_calendar
+from app.db.tables.market import securities, trading_calendar
 from app.db.tables.realtime import pipeline_runs
 from app.db.tables.reviews import data_snapshots
 from app.features.horizon_adjust_identity import horizon_hash_v1
 from app.features.horizon_adjust_publication import report_selection
 from app.features.horizon_zero_events import identifier, stamp
 from app.marketdata.daily_bars import TDX_LOCAL_SOURCE, daily_universe
-from app.marketdata.daily_finality import BACKFILL_LATEST_START, final_at
+from app.marketdata.daily_finality import BACKFILL_LATEST_START, effective_daily_bars, final_at
 from app.marketdata.daily_finality import FINAL_AFTER as FINAL_AFTER
 from app.marketdata.owned_financial_versions import latest_np_yoy_scalars
 from app.marketdata.owned_readers import ReadScope
@@ -65,7 +65,7 @@ def visible_final_bar_times(
     if not codes or (licence := active_licence_id(conn, owner, now)) is None:
         return {}
     cutoff = same_day_bar_cutoff(day, now, post_close_bar_recovery=post_close_bar_recovery)
-    b = daily_bars.c
+    b = effective_daily_bars(conn, cutoff).c
     rows = conn.execute(select(b.code, b.fetched_at).where(
         b.code.in_(codes), b.trade_date == day, b.adj_type == "none", b.source == "mairui",
         b.source_licence_id == licence, b.fetched_at >= final_at(day),
@@ -192,6 +192,7 @@ def _bar_item(row: object) -> dict[str, Any]:
     fetched = _col(row, "fetched_at")
     if not isinstance(fetched, dt.datetime):
         raise TypeError("fetched_at")
+    first = getattr(row, "_mapping", {}).get("first_seen_at", fetched)
     trade_date = _col(row, "trade_date")
     if not isinstance(trade_date, dt.date):
         raise TypeError("trade_date")
@@ -204,7 +205,8 @@ def _bar_item(row: object) -> dict[str, Any]:
         "pre_close": _as_str(_col(row, "pre_close")),
         "volume": _as_str(_col(row, "volume")),
         "amount": _as_str(_col(row, "amount")),
-        "first_seen_at": _iso(fetched),
+        "first_seen_at": _iso(first),
+        **({"final_fetched_at": _iso(fetched)} if first != fetched else {}),
         "is_final": fetched >= _at(trade_date, FINAL_AFTER),
     }
 
@@ -246,7 +248,11 @@ def _load_boards(conn: Connection, codes: list[str]) -> dict[str, str | None]:
     return {row.code: row.board for row in rows}
 
 
-def _load_bars(conn: Connection, codes: list[str], trade_date: dt.date) -> dict[str, list[Any]]:
+def _load_bars(
+    conn: Connection, codes: list[str], trade_date: dt.date,
+    cutoff: dt.datetime, day_cutoff: dt.datetime,
+) -> dict[str, list[Any]]:
+    daily_bars = effective_daily_bars(conn, cutoff, recovery=(trade_date, day_cutoff))
     grouped: dict[str, list[Any]] = {code: [] for code in codes}
     if not codes:
         return grouped
@@ -377,6 +383,198 @@ class DailySource:
     known_events: dict[str, Any] | None = None
 
 
+def _position_inputs(
+    conn: Connection,
+    owner: uuid.UUID,
+    account: uuid.UUID,
+    raw: dict[str, Any],
+    close: Decimal,
+    day: dt.date,
+    cutoff: dt.datetime,
+) -> None:
+    """Reconcile remaining FIFO quantities before using any entry prices."""
+    from app.db.tables.accounts import broker_position_snapshots, holdings, import_batches, trades
+
+    code = raw["security_code"]
+    h = holdings.c
+    qty = conn.scalar(
+        select(h.quantity).where(
+            h.account_id == account, h.security_code == code, h.quantity > 0, h.rebuilt_at <= cutoff
+        )
+    )
+    if not qty:
+        return
+    snap = broker_position_snapshots.c
+    assets = conn.scalar(
+        select(snap.total_assets_ref)
+        .outerjoin(import_batches, import_batches.c.id == snap.import_batch_id)
+        .where(
+            snap.account_id == account,
+            snap.as_of <= cutoff,
+            snap.created_at <= cutoff,
+            or_(
+                snap.import_batch_id.is_(None),
+                (import_batches.c.status == "committed") & (import_batches.c.created_at <= cutoff),
+            ),
+        )
+        .order_by(snap.as_of.desc(), snap.version_no.desc())
+        .limit(1)
+    )
+    if assets and assets.is_finite() and assets >= qty * close > 0:
+        raw["position_weight"] = {
+            "value": str(qty * close / assets),
+            "available_at": cutoff.isoformat(),
+        }
+    t = trades.c
+    lots: list[dict[str, Any]] = []
+    for trade in conn.execute(
+        select(t.side, t.quantity, t.price, t.trade_date)
+        .where(
+            t.user_id == owner,
+            t.account_id == account,
+            t.security_code == code,
+            t.trade_date <= day,
+            t.created_at <= cutoff,
+            or_(t.traded_at.is_(None), t.traded_at <= cutoff),
+            t.voided_at.is_(None),
+        )
+        .order_by(t.trade_date, t.traded_at, t.created_at, t.id)
+    ):
+        left = trade.quantity
+        if left <= 0 or trade.price <= 0:
+            return
+        if trade.side == "buy":
+            lots.append(
+                {
+                    "date": str(trade.trade_date),
+                    "price": str(trade.price),
+                    "qty": left,
+                    "available_at": cutoff.isoformat(),
+                }
+            )
+        elif trade.side == "sell":
+            while lots and left > 0:
+                used = min(left, lots[0]["qty"])
+                left -= used
+                lots[0]["qty"] -= used
+                if not lots[0]["qty"]:
+                    lots.pop(0)
+            if left:
+                return
+        else:
+            return
+    factors = {
+        r["date"]
+        for r in raw.get("report_adjustment", {}).get("factors", [])
+        if r.get("value") is not None
+    }
+    if sum(lot["qty"] for lot in lots) == qty and all(lot["date"] in factors for lot in lots):
+        raw["lots"] = [{**lot, "qty": str(lot["qty"])} for lot in lots]
+        raw["entry"] = raw["lots"][0]
+
+
+def _freeze_strategy_inputs(
+    conn: Connection,
+    owner: uuid.UUID,
+    licence: uuid.UUID,
+    instruments: list[dict[str, Any]],
+    grouped: dict[str, list[Any]],
+    day: dt.date,
+    cutoff: dt.datetime,
+) -> None:
+    from app.aggregates.market_limits import VerifiedLimitDay, verified_limit_days
+    from app.aggregates.service import select_account
+    from app.db.tables.strategy import strategy_instances
+    from app.reports.index_regime import read
+    from app.strategy.runtime import SHADOW_BATCH
+
+    account = select_account(conn, owner, None)
+    inst = strategy_instances.c
+    if not account or not conn.scalar(
+        select(inst.id)
+        .where(
+            inst.account_id == account,
+            inst.user_id == owner,
+            inst.status == "active",
+            inst.risk_settings_snapshot["shadow_batch"].astext == SHADOW_BATCH,
+        )
+        .limit(1)
+    ):
+        return
+    bars = {
+        r.code: r._mapping
+        for i in instruments
+        for r in grouped[i["security_code"]]
+        if r.trade_date == day
+        and r.source == "mairui"
+        and r.source_licence_id == licence
+        and final_at(day) <= r.fetched_at <= cutoff
+    }
+    stocks = {
+        r.code: dict(r._mapping)
+        for r in conn.execute(
+            select(securities).where(
+                securities.c.code.in_(bars),
+                securities.c.master_source == "exchange",
+                securities.c.master_as_of <= cutoff,
+                securities.c.list_date_basis == "listing",
+                securities.c.list_date <= day,
+            )
+        )
+    }
+    limits = verified_limit_days(conn, list(stocks.values()), bars, day, cutoff, licence=licence)
+    regime = read(conn, licence, day, cutoff)
+    cal = trading_calendar.c
+    for raw in instruments:
+        code = raw["security_code"]
+        if code not in bars:
+            continue
+        values: dict[str, tuple[str, object]] = {}
+        if regime.value:
+            values["f.market_regime_idx"] = ("enum", regime.value.value)
+        if code in stocks:
+            start = stocks[code]["list_date"]
+            calendar = dict(
+                conn.execute(
+                    select(cal.date, cal.is_open).where(
+                        cal.date.between(start, day),
+                        cal.source.in_(("mairui", "reference")),
+                        cal.first_seen_at <= cutoff,
+                        cal.fetched_at <= cutoff,
+                    )
+                ).all()
+            )
+            sessions = _sessions(calendar, start, day)
+            if sessions and sessions[0] == str(start) and sessions[-1] == str(day):
+                values["f.list_days"] = ("trading_days", len(sessions))
+        bar = bars[code]
+        prices = [bar[field] for field in ("open", "high", "low", "close")]
+        if (
+            bar["is_suspended"] is False
+            and bar["volume"]
+            and bar["volume"] > 0
+            and all(v and v.is_finite() and v > 0 for v in prices)
+        ):
+            _position_inputs(conn, owner, account, raw, bar["close"], day, cutoff)
+            proof = limits.get(code)
+            if isinstance(proof, VerifiedLimitDay) and all(
+                proof.lower <= v <= proof.upper for v in prices
+            ):
+                for key, limit in (("up", proof.upper), ("down", proof.lower)):
+                    values[f"f.limit_{key}_price"] = ("CNY_per_share", str(limit))
+                    values[f"f.limit_locked_{key}"] = ("bool", all(v == limit for v in prices))
+        raw["shadow_scalars"] = [
+            {
+                "feature_key": k,
+                "unit": u,
+                "value": v,
+                "date": str(day),
+                "available_at": cutoff.isoformat(),
+            }
+            for k, (u, v) in values.items()
+        ]
+
+
 def prepare_owned_snapshot(
     conn: Connection, owner: uuid.UUID, trade_date: dt.date, *, now: dt.datetime | None = None,
     post_close_bar_recovery: bool = False,
@@ -389,7 +587,6 @@ def prepare_owned_snapshot(
         return None, ()
 
     boards = _load_boards(conn, codes)
-    grouped = _load_bars(conn, codes, trade_date)
     as_of = _at(trade_date, ANALYZE_AS_OF)
     final_after = _at(trade_date, FINAL_AFTER)
     instruments: list[dict[str, Any]] = []
@@ -404,6 +601,7 @@ def prepare_owned_snapshot(
     )
     # Financial point-in-time never widens with the bars: it stays at the report window.
     fin_cutoff = report_bar_cutoff(trade_date, now)
+    grouped = _load_bars(conn, codes, trade_date, fin_cutoff, day_cutoff)
     selected, batch_id = report_selection(conn, owner, active, codes, trade_date, fin_cutoff)
     financial_scalars = latest_np_yoy_scalars(conn, owner, active, codes, as_of=fin_cutoff)
     valuations = latest_valuation_scalars(
@@ -502,6 +700,8 @@ def prepare_owned_snapshot(
             )
         ]
         freeze(conn, owner, active, licensed, sessions, fin_cutoff, selected=selected)
+        if licensed:
+            _freeze_strategy_inputs(conn, owner, active, licensed, grouped, trade_date, fin_cutoff)
 
     items: dict[str, Any] = {
         "schema_version": OWNED_VERSION,

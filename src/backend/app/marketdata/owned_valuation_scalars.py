@@ -21,7 +21,6 @@ from sqlalchemy import Connection, and_, or_, select
 from app.config import get_settings
 from app.db.tables.horizon import horizon_input_versions
 from app.db.tables.market import (
-    daily_bars,
     financial_report_versions,
     raw_payloads,
     reader_ingest_batches,
@@ -33,7 +32,7 @@ from app.features.horizon_adjust_identity import MAIRUI as MAIRUI_RIGHTS
 from app.features.horizon_adjust_identity import version_intact
 from app.features.horizon_adjust_publication import ReportCandidate, report_selection
 from app.financial_basis import CDR_UNIT_SIGNOFF, load_share_classes, share_class_at, v5g_conditions
-from app.marketdata.daily_finality import BEIJING, final_at
+from app.marketdata.daily_finality import BEIJING, effective_daily_bars, final_at
 from app.marketdata.financial_report_receipts import (
     REPORT_VALUE_FIELDS,
     ReportType,
@@ -518,7 +517,7 @@ def _closes(
                 parts = issue.split(":")
                 if len(parts) == 2 or parts[-1] == str(day):
                     known_conflicts.add(parts[1])
-    b = daily_bars.c
+    b = effective_daily_bars(conn, cutoff).c
     rows = conn.execute(
         select(b.code, b.close, b.fetched_at).where(
             b.code.in_(codes),

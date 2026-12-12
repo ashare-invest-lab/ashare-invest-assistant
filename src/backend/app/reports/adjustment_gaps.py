@@ -8,7 +8,6 @@ from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 
 from app.db.tables.horizon import horizon_input_versions
-from app.db.tables.market import daily_bars
 from app.db.tables.realtime import pipeline_runs
 from app.features.horizon_adjust_factors import Payload
 from app.features.horizon_adjust_identity import version_intact
@@ -20,7 +19,7 @@ from app.features.horizon_adjust_publication import (
 )
 from app.features.horizon_zero_events import hex_digest, identifier
 from app.marketdata.daily_bars import daily_universe
-from app.marketdata.daily_finality import final_daily_bar_clause
+from app.marketdata.daily_finality import effective_daily_bars, final_daily_bar_clause
 from app.marketdata.daily_snapshot import AdjustmentContext, active_licence_id, report_bar_cutoff
 
 UNBOUND = "adjust_licence_unbound"
@@ -100,7 +99,7 @@ def _original_factor(
 def _has_final_bar(
     conn: Connection, code: str, day: date, licence: UUID, cutoff: datetime,
 ) -> bool:
-    c = daily_bars.c
+    c = effective_daily_bars(conn, cutoff).c
     return conn.scalar(select(c.code).where(
         c.code == code,
         c.trade_date == day,

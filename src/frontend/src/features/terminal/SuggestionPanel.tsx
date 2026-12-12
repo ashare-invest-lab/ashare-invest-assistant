@@ -1,3 +1,4 @@
+import { ResearchNotice } from '../../pages/signals/LifecycleBadge';
 import { labelOf, tagOf } from '../../lib/explanations';
 import { RiskFlagView } from '../../components/RiskFlagView';
 import { Button, Tag, Tooltip } from 'antd';
@@ -81,6 +82,7 @@ export function SuggestionPanel({
           const rs = (reasons.data?.items ?? []).filter((r) => r.signal_id === s.candidate_signal_id && r.status === 'active');
           return (
             <div key={s.strategy_version_id} className="strat-mini">
+        <ResearchNotice item={{ ...s, data_as_of: sg.data_as_of }} />
               <div className="sm-head">
                 <ActionBadge action={s.action} tLeg={s.t_leg} lifecycle={s.lifecycle} size="lg" />
                 <span className="sm-name">{s.strategy_name}</span>

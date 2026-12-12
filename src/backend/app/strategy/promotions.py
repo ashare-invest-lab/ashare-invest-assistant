@@ -76,6 +76,10 @@ def prepare(
     )
     if version is None:
         raise AppError(ErrorCode.NOT_FOUND)
+    from app.strategy.runtime import is_shadow_marked
+
+    if is_shadow_marked(version):
+        raise AppError(ErrorCode.STRATEGY_VERSION_NOT_RUNNABLE)
     config = version.config
     spec = config.get(
         "spec",

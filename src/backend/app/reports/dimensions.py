@@ -21,12 +21,13 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from app.common.errors import AppError, ErrorCode
 from app.db.tables.accounts import accounts
-from app.db.tables.market import daily_bars, trading_calendar
+from app.db.tables.market import trading_calendar
 from app.db.tables.reviews import data_snapshots
 from app.db.tables.strategy import feature_catalog
 from app.features.horizon_zero_events import identifier
 from app.features.pipeline import FEATURE_SET_VERSION, instant, prepare
 from app.marketdata.daily_amount_unit import load_amount_unit, proved_amount_unit
+from app.marketdata.daily_finality import effective_daily_bars
 from app.marketdata.owned_valuation_scalars import (
     CALC_VERSION,
     PE,
@@ -52,6 +53,7 @@ from app.signals.models import Evidence
 
 BEIJING = ZoneInfo("Asia/Shanghai")
 SCHEMA = "p2n04-analysis-v1"
+ANNOUNCEMENT_RISK = "f.ann_risk_count_10d"
 GROUPS = {
     "technical": ("f.close_qfq", "f.high_qfq", "f.low_qfq", "f.rsi14"),
     "capital": ("f.amount", "f.main_net_20d"),
@@ -65,7 +67,7 @@ GROUPS = {
     ),
     "sentiment": ("f.limit_up_count_20d", "f.is_limit_up_close", "f.is_limit_down_close"),
     "sector_market": ("f.sw_l1", "f.market_regime_idx", "f.market_regime", "f.ind_rs20"),
-    "news": ("f.ann_risk_count_10d",),
+    "news": (ANNOUNCEMENT_RISK,),
 }
 #: 0300 数据口径裁定（0952，2026-12-04 09:54 MST）：基本面位置另列最近两期已公告的归母净利润原值。
 PROFIT_KEY = "financials.net_profit"
@@ -117,7 +119,7 @@ def _daily_amount_basis(
     """Bind an owned frame observation to its normalized source row at generation."""
     from app.marketdata.daily_snapshot import active_licence_id, same_day_bar_cutoff
 
-    bar = daily_bars.c
+    bar = effective_daily_bars(conn, seen).c
     active = active_licence_id(conn, owner, now)
     source = conn.execute(
         select(bar.source).where(
@@ -286,12 +288,12 @@ def load_inputs(
             r
             for r in raw["bars"]
             if r.get("is_final") is True
-            and instant(r["first_seen_at"]) <= cutoff
+            and instant(r.get("final_fetched_at", r["first_seen_at"])) <= cutoff
             and (
                 not post_close_bar_recovery or r["trade_date"] == str(day)
-                or instant(r["first_seen_at"]) <= standard_cutoff
+                or instant(r.get("final_fetched_at", r["first_seen_at"])) <= standard_cutoff
             )
-            and instant(r["first_seen_at"])
+            and instant(r.get("final_fetched_at", r["first_seen_at"]))
             >= dt.datetime.combine(dt.date.fromisoformat(r["trade_date"]), FINAL_AFTER, BEIJING)
         ],
     )
@@ -307,7 +309,7 @@ def load_inputs(
         amount = frame["features"].get("f.amount")
         if amount is not None and frame["visible_dates"] and frame["visible_dates"][-1] == str(day):
             observation = next(r for r in raw["bars"] if r["trade_date"] == str(day))
-            seen = instant(observation["first_seen_at"])
+            seen = instant(observation.get("final_fetched_at", observation["first_seen_at"]))
             visible = seen <= bar_cutoff
             if visible and sources[0]["kind"] == OWNED_VERSION:
                 visible, amount_basis = _daily_amount_basis(
@@ -447,7 +449,7 @@ def _valuation_pit(
             return False
         return any(
             bar.get("trade_date") == str(day) and bar.get("is_final") is True
-            and instant(bar["first_seen_at"]) == price
+            and instant(bar.get("final_fetched_at", bar["first_seen_at"])) == price
             and bar.get("close") is not None
             and Decimal(str(bar["close"])) == Decimal(basis["close_raw"])
             for bar in data.get("raw", {}).get("bars", [])
@@ -475,9 +477,15 @@ def scalar(
         side = "涨停" if key == "f.is_limit_up_close" else "跌停"
         issue = f"当日收盘价与适用的{side}价尚未核对，无法确认收盘是否{side}"
         return None, None, None, [missing(key, issue)], {}
-    if key in {"f.main_net_20d", "f.ind_rs20", "f.sw_l1", "f.ann_risk_count_10d"}:
+    if key == ANNOUNCEMENT_RISK:
+        from app.marketdata.owned_announcements import observation as announcement_observation
+
+        receipt = announcement_observation(conn, data["owner"], data["code"], day, cutoff)
+        issues = [missing(key, receipt["gap"])] if "gap" in receipt else []
+        return receipt["count"], "条", instant(receipt["cutoff"]), issues, receipt
+    if key in {"f.main_net_20d", "f.ind_rs20", "f.sw_l1"}:
         # These producers/identity/unit/frozen receipts are not supplied by a bare
-        # value; do not silently turn a raw scalar into a validated F21/F23 result.
+        # value; do not silently turn a raw scalar into a validated F21 result.
         return None, None, None, [missing(key, "unit_identity_or_frozen_producer_unverified")], {}
     entry = registry.get(key)
     candidates = []
@@ -780,6 +788,7 @@ def build_with_suspension(
     regime_signal: MarketRegimeResult | None = None,
     limit_facts: dict[str, LimitObservation] | None = None,
     post_close_bar_recovery: bool = False,
+    announcements: dict[str, Any] | None = None,
 ) -> tuple[uuid.UUID, list[dict[str, Any]], list[dict[str, Any]], bool]:
     """Also report whether the selected owned inputs confirm suspension for the day."""
     if (
@@ -863,6 +872,10 @@ def build_with_suspension(
         dimensions.append(result)
         evidence.extend(proof)
         bases[dimension] = basis
+        if announcements is not None and dimension == "news":
+            announcements[code] = basis.get(
+                ANNOUNCEMENT_RISK, {"count": None, "gap": "announcement_source_error"}
+            )
     body = {
         "schema_version": SCHEMA,
         "mapping_version": "P2N-01/7.11.1",

@@ -458,6 +458,31 @@ describe.each(paths)('%s 共用市场展示', (path) => {
     expect(beta).not.toHaveTextContent(/09:42|缺少虚构成交额来源/);
   });
 
+  it('已放行指数展示真实元成交额且无单位核实折叠，未放行指数保持破折号与折叠提示', async () => {
+    trackIndexBars();
+    const verifiedCard: MarketIndexQuote = { ...indexAlpha, amount: '851878483470' };
+    const foldedCard: MarketIndexQuote = {
+      ...indexGamma, security_code: '999994.SZ', name: '虚构未放行指数', amount: null,
+    };
+    mount(path, {
+      ...base,
+      indices: [verifiedCard, foldedCard],
+      data_status: 'partial',
+      gaps: [
+        { key: `market.indices.${foldedCard.security_code}`, reason: 'no_source', message: '指数成交额单位核实中。' },
+      ],
+    });
+    const strip = await screen.findByRole('list', { name: '主要指数' });
+    const [okEl, foldEl] = within(strip).getAllByRole('listitem');
+    expect(okEl).toHaveTextContent('成交 8518.78亿');
+    expect(within(okEl).queryByText('单位核实中')).toBeNull();
+    expect(foldEl).toHaveTextContent('成交 —');
+    const details = foldEl.querySelector('details') as HTMLDetailsElement;
+    expect(details).not.toBeNull();
+    expect(details.open).toBe(false);
+    expect(within(foldEl).getByText('单位核实中')).toBeVisible();
+  });
+
   it('稀疏 1m 原样传图，不插值或补零', async () => {
     const bars: Bar[] = ['09:31', '09:33'].map((t) => ({ t: `2026-11-02T${t}:00+08:00`, open: '10', high: '11', low: '9', close: '10', pre_close: null, volume: '1', amount: '10', avg_price: null, is_final: true }));
     server.use(http.get('/api/v1/securities/:code/bars', ({ request }) => {
