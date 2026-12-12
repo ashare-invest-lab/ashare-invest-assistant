@@ -1356,3 +1356,4 @@ ai.3 不换 mcode，改为 Antigravity 的 Gemini 4 Carbon high：`agy --dangero
 ## 编排者 2026-12-12 05:30 MST｜Codex 换 6.3（用户 t2547u：不再用 6.2）
 - ai.0 和 ai.4 在下一次开新会话时（正在做的单子不中断），先把 Codex 升到 0.177.3 或更高，然后改用 gpt-6.3-astra：常规任务用 medium 或 high，最难的用 xhigh。不得再用 gpt-6.2-*。实测 ChatGPT 账号只支持 6.3-astra。
 - 05:35 补（用户 t2548u）：停用 luna，最轻的活也用 gpt-6.3-astra/low。推理档位按任务难度选 low、medium、high、max。ultra（会自动拆出子任务并行）和 persistent（长时间连续干活）默认禁用，要用须经编排者批准。
+- 05:40 再补（用户 t2549u，取代前两条）：简单和常规的活用 gpt-6.2-sol（low 或 medium），难活用 gpt-6.3-astra（high 或 max）。luna 和 6.2-astra 停用。ultra 和 persistent 须经编排者批准。
