@@ -35,11 +35,14 @@ from sqlalchemy import (
     delete,
     event,
     insert,
+    literal,
     select,
     text,
     update,
 )
 from sqlalchemy.engine.interfaces import DBAPICursor
+from sqlalchemy.sql.functions import Function
+from sqlalchemy.sql.visitors import replacement_traverse
 
 from app.db.tables.accounts import broker_position_snapshots, import_batches
 from app.db.tables.licences import user_data_licences
@@ -1928,28 +1931,47 @@ def test_draft_prelock_allows_pause_actor_fk(batch):
         assert waiter.result(WATCHDOG) == "paused"
 
 
+def _add_before_cooling_deadline(
+    batch: Batch,
+    conn: Connection,
+    at: dt.datetime,
+    until: dt.datetime,
+    valid_until: dt.datetime,
+) -> Conclusion:
+    _id(
+        conn,
+        user_restrictions,
+        user_id=batch.user,
+        kind="cooling_off",
+        target_type="security",
+        target_id=CODE,
+        created_at=at,
+        until=until,
+    )
+
+    def replace_clock(element):
+        if isinstance(element, Function) and element.name == "clock_timestamp":
+            return literal(at)
+        return None
+
+    def admission_clock(conn, clause, multi, params, options):
+        return replacement_traverse(clause, {}, replace_clock), multi, params
+
+    # 只控制准入 SQL 内嵌的时钟。归档及后续查询使用 PG 实时钟。
+    with _listen(conn, "before_execute", admission_clock, retval=True):
+        return batch.add(at=at, valid_until=valid_until, connection=conn)
+
+
 def test_archive_releases_cooling_expired_after_admission(batch):
+    """会让它失败的错误实现：归档沿用准入时的冷却阻断而不按当前数据库时钟重判，
+    截止之后仍留下 blocked 候选和 active 原因。
+    """
     at = recent_session(batch)
+    until = at + dt.timedelta(minutes=5)
     with batch.world.engine.begin() as conn:
-        until = conn.scalar(text("SELECT clock_timestamp() + interval '1 second'"))
-        _id(
-            conn,
-            user_restrictions,
-            user_id=batch.user,
-            kind="cooling_off",
-            target_type="security",
-            target_id=CODE,
-            created_at=at,
-            until=until,
-        )
-        row = batch.add(at=at, valid_until=_bj(8), connection=conn)
+        row = _add_before_cooling_deadline(batch, conn, at, until, _bj(8))
         sid = row.candidate_signal_id
         assert service.owned_signal(conn, batch.user, sid).state == "blocked"
-        _wait_for(
-            lambda: conn.scalar(
-                text("SELECT clock_timestamp() >= :until"), {"until": until}
-            )
-        )
         first = assembly.archive_conclusions(
             conn, batch.user, CODE, [row], batch.policy, settings=batch.world.settings
         )
@@ -1965,7 +1987,7 @@ def test_archive_releases_cooling_expired_after_admission(batch):
     )
     assert saved.seq_no == 1 and saved.executability == expected
     assert signal.state == reason.status == "released"
-    assert reason.release_evidence["scheduled_at"] == until.isoformat()
+    assert dt.datetime.fromisoformat(reason.release_evidence["scheduled_at"]) == until
     assert (
         batch.world.client(batch.owner)
         .get(f"/api/v1/candidate-signals/{sid}")
@@ -2366,26 +2388,16 @@ def test_daily_and_import_reverse_strategies(batch):
 
 
 def test_archive_equal_candidate_and_cooling_deadlines(batch):
+    """会让它失败的错误实现：归档解除冷却时把与冷却同刻到期的候选当成可执行
+    （候选 valid_until <= 当前时刻仍放行），推荐或创建草案错误放行。
+    """
     at = recent_session(batch)
+    until = at + dt.timedelta(minutes=5)
     engine = batch.world.engine
     with engine.begin() as conn:
-        until = conn.scalar(text("SELECT clock_timestamp() + interval '1 second'"))
-        _id(
-            conn,
-            user_restrictions,
-            user_id=batch.user,
-            kind="cooling_off",
-            target_type="security",
-            target_id=CODE,
-            created_at=at,
-            until=until,
-        )
-        row = batch.add(at=at, valid_until=until, connection=conn)
+        row = _add_before_cooling_deadline(batch, conn, at, until, until)
         sid = row.candidate_signal_id
         assert service.owned_signal(conn, batch.user, sid).state == "blocked"
-        _wait_for(
-            lambda: conn.scalar(text("SELECT clock_timestamp() >= :t"), {"t": until})
-        )
         first = assembly.archive_conclusions(
             conn, batch.user, CODE, [row], batch.policy, settings=batch.world.settings
         )
@@ -3633,7 +3645,8 @@ def _dismiss_wait(
     at = recent_session(batch)
     with db.connect() as conn:
         start = service.database_now(conn)
-    until = start + dt.timedelta(seconds=2 if variant == "cross" else 120)
+    until = start + dt.timedelta(seconds=120)
+    cross_clock = start if variant == "cross" else None
     sid = batch.add(at=at, valid_until=until).candidate_signal_id
     initial = at if variant != "future-row" else until - dt.timedelta(seconds=10)
     where = candidate_signals.c.id == sid
@@ -3650,7 +3663,7 @@ def _dismiss_wait(
         clause: Executable,
         multi: object,
         params: object,
-        options: object,
+        options: Mapping[str, object],
         result: CursorResult[Any],
     ) -> None:
         sql = result.context.statement
@@ -3676,6 +3689,8 @@ def _dismiss_wait(
 
             def sampled() -> dt.datetime:
                 value: dt.datetime = scalar_one()
+                if cross_clock is not None and options.get("signal_clock_sample"):
+                    value = cross_clock
                 consumed.append(("sampled", value))
                 return value
 
@@ -3704,9 +3719,12 @@ def _dismiss_wait(
                     {"holder": holder_pid, "waiter": waiter},
                 )
             )
-            assert service.database_now(observer) < until
-            if variant == "cross":
-                _wait_for(lambda: service.database_now(observer) >= until)
+            if cross_clock is not None:
+                # waiter 仍被行锁挡住时，推进它将读取的时钟。
+                assert cross_clock < until
+                cross_clock = until
+            else:
+                assert service.database_now(observer) < until
             if variant == "reread":
                 holder.execute(
                     update(candidate_signals).where(where).values(state_changed_at=until)
@@ -3732,6 +3750,7 @@ def _dismiss_wait(
     assert _trace_values(log, "predicate") == [checked]
     if variant == "cross":
         assert initial <= start < until <= t
+        assert t == until
     elif variant == "future-row":
         assert t < initial < until
     else:
@@ -3765,6 +3784,9 @@ def _dismiss_wait(
 def test_dismiss_samples_database_clock_after_row_lock(
     batch: Batch, variant: str, record_property: Callable[[str, object], None]
 ) -> None:
+    """会让它失败的错误实现：wall-clock 抓 dismiss 在拿到行锁之前采样时钟（锁前采样）；
+    future-row 抓 checked_at 未取 max(锁后采样, 行 state_changed_at)，只用锁后采样。
+    """
     _dismiss_wait(batch, variant, record_property)
 
 
@@ -3772,6 +3794,10 @@ def test_dismiss_samples_database_clock_after_row_lock(
 def test_dismiss_wait_crosses_valid_until(
     batch: Batch, variant: str, record_property: Callable[[str, object], None]
 ) -> None:
+    """会让它失败的错误实现：cross 抓 dismiss 在拿到行锁之前采样时钟、过期判定把
+    valid_until <= checked_at 写成 <（等锁期间时钟恰好走到 valid_until 时放行）、过期仍写入 dismissed；
+    reread 抓 checked_at 用锁前读到的旧行或忽略锁后重读行的 state_changed_at，使本应过期的候选被放行。
+    """
     _dismiss_wait(batch, variant, record_property)
 
 
