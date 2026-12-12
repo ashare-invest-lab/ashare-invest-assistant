@@ -101,6 +101,7 @@ tests:
   - {"file": "tests/backend/unit/test_daily_bars_r1_pg.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL and Redis", "fictional transports and close report recovery"], "unverified": false}
   - {"file": "tests/backend/unit/test_post_close_strategy_eval_a2a_pg.py", "group": "serial_pg", "keywords": ["isolated tb70_ Unix PostgreSQL and Redis", "fictional post-close evaluation", "atomic replay and active version set"], "unverified": false}
   - {"file": "tests/backend/unit/test_r3a_risk_and_amount_pg.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL", "synthetic daily lists and report amount"], "unverified": false}
+  - {"file": "tests/backend/unit/test_market_regime_g1_pg.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL", "F24 F25 market regime breadth and two-day confirmation"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_bars_multiday.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL and Redis", "synthetic history"], "unverified": false}
   - {"file": "tests/backend/unit/test_daily_market_close_pg.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL and Redis", "natural listed close"], "unverified": false}
   - {"file": "tests/backend/unit/test_bj_market_close_pg.py", "group": "serial_pg", "keywords": ["isolated PostgreSQL and Redis", "natural BJ prices and manual replay protection"], "unverified": false}

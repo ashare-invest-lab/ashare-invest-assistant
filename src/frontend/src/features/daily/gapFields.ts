@@ -70,12 +70,6 @@ const PLANNED_UNVERIFIED_PRODUCER = new Set([
   'news:f.ann_risk_count_10d',
 ]);
 
-// Keys without a live producer yet. Any PR wiring a live producer for one
-// of these keys must remove it here (or emit a runtime issue code) in the same PR.
-const PLANNED_NO_PRODUCER = new Set([
-  'sector_market:f.market_regime',
-]);
-
 export function isPlannedFeatureGap(
   dimension: string,
   fieldKey: string,
@@ -88,16 +82,11 @@ export function isPlannedFeatureGap(
   if (issue === 'unit_identity_or_frozen_producer_unverified') {
     return PLANNED_UNVERIFIED_PRODUCER.has(pair);
   }
-  if (issue === 'source_unavailable') {
-    return PLANNED_NO_PRODUCER.has(pair);
-  }
   return false;
 }
 
-// Remove this predicate in the same PR that ships approved G-02 regime parameters.
-export function isPlannedMarketGap(gap: Gap): boolean {
-  return gap.reason === 'no_source'
-    && gap.key === 'market.regime'
-    && gap.message.includes('F25/G-02')
-    && gap.message.includes('参数未批准');
+// Keep this helper for MarketPage.tsx:45 (market.breadth.bj_gate secondary fold);
+// market.regime (F25/G-02) has been removed per 8080-3C3D-G1.
+export function isPlannedMarketGap(_gap: Gap): boolean {
+  return false;
 }
