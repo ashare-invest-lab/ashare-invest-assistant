@@ -491,7 +491,11 @@ def prepare_archive(
     prepared = events.PreparedRisk()
     config = None
     name = conn.scalar(select(securities.c.name).where(securities.c.code == code))
+    from app.strategy.runtime import shadow_access
+
     for row in fresh:
+        if shadow_access(conn, owner, row.instance_id, row.strategy_version_id)[0]:
+            continue
         sid = row.signal.snapshot_id
         cached = (snapshots or {}).get(sid)
         if cached is None:

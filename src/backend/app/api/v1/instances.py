@@ -76,7 +76,14 @@ def instance_out(conn: Connection, row: Row[Any]) -> dict[str, Any]:
         "archived_at",
         "paused_until",
     )
+    from app.strategy.runtime import is_shadow_marked
+
     return {key: row._mapping[key] for key in fields} | {
+        **(
+            {"shadow_research": True, "as_of_date": row.updated_at.date().isoformat()}
+            if is_shadow_marked(version, row)
+            else {}
+        ),
         "strategy_id": strategy.id,
         "strategy_key": strategy.key,
         "strategy_name": strategy.name,

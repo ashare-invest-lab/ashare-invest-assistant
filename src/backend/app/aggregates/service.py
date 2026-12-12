@@ -256,7 +256,7 @@ def terminal(
         item = quotes.get(code)
         quote = row_quotes.get(code)
         suggestion = (
-            m.SuggestionSummary.model_validate_json(products.encoded(summary(current[code])))
+            m.SuggestionSummary.model_validate_json(products.encoded(summary(current[code], conn)))
             if code in current
             else None
         )

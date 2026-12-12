@@ -1,3 +1,4 @@
+import { ResearchNotice } from './signals/LifecycleBadge';
 import { labelOf, tagOf } from '../lib/explanations';
 import { ExplanationView } from '../components/ExplanationView';
 import { TrackingResults } from '../components/TrackingResults';
@@ -143,6 +144,7 @@ function StrategyCard({ s, sg }: { s: StrategyConclusion; sg: Suggestion }) {
     .sort((a, b) => (a.status === 'active' ? 0 : 1) - (b.status === 'active' ? 0 : 1));
   return (
     <section className="panel strat-card" data-testid="strategy-card">
+        <ResearchNotice item={{ ...s, data_as_of: sg.data_as_of }} />
       <div className="sc-head">
         <ActionBadge action={s.action} tLeg={s.t_leg} lifecycle={s.lifecycle} size="lg" />
         <div>
