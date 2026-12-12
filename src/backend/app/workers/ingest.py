@@ -388,6 +388,12 @@ def write_heartbeat(settings: Settings, *, maintenance: bool = True) -> None:
                         )
                     except Exception as exc:  # noqa: BLE001 - isolate announcement receipts
                         logging.warning("announcement tick failed: %s", type(exc).__name__)
+                    from app.ingest.sw_l1 import tick as tick_industry
+
+                    try:
+                        tick_industry(shared_engine, core, clock=lambda: dt.datetime.now(dt.UTC))
+                    except Exception as exc:  # noqa: BLE001 - independent weekly membership
+                        logging.warning("SW membership tick failed: %s", type(exc).__name__)
                     from app.ingest.sector_close import tick as tick_sectors
 
                     try:

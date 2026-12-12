@@ -376,6 +376,7 @@ def build(
         conn, codes, licence, date, cutoff, roster_root=roster_root,
         **({"same_day_cutoff": bar_cutoff} if post_close_bar_recovery else {}),
     )
+    sw_l1_summary: dict[str, Any] = {}
     fund_flow_summary: dict[str, Any] = {}
     announcements: dict[str, Any] = {}
     stocks: list[dict[str, Any]] = []
@@ -390,6 +391,7 @@ def build(
             index_signal=index_signal, regime_signal=regime_signal,
             limit_facts=limits.get(code), announcements=announcements,
             fund_flow_summary=fund_flow_summary,
+            sw_l1_summary=sw_l1_summary,
             **({"post_close_bar_recovery": True} if post_close_bar_recovery else {}),
         )
         if suspended:
@@ -583,6 +585,7 @@ def build(
     # Include owned holdings even when the public report cannot estimate their value.
     regime_summary = json.loads(canonical(regime_signal.summary_meta))
     fingerprint = {
+        "sw_l1": sw_l1_summary,
         "account_valuation": extension,
         "analysis": own_analysis,
         "fund_flow": fund_flow_summary,
@@ -625,6 +628,7 @@ def build(
             status="building",
             summary={
                 "input_hash": digest,
+                "sw_l1": sw_l1_summary,
                 "fund_flow": fund_flow_summary,
                 "market_regime": regime_summary,
                 "announcements": announcements,

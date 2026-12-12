@@ -121,6 +121,13 @@ features:
     available_at: "d 盘后（指数日线与宽度到齐后）"
     epistemic_type: null
     spec_ref: F25
+  - feature_key: f.sw_l1
+    description: "申万一级行业（周快照）"
+    dimension: "sector_market"
+    warmup_bars: null
+    available_at: "首见后首个开盘"
+    epistemic_type: "estimate"
+    spec_ref: F26
   - feature_key: f.market_regime_idx
     description: "大盘状态，指数口径（000300.SH，不含宽度）：uptrend、range 或 downtrend"
     dimension: "sector_market"

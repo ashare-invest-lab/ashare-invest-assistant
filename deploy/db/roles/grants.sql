@@ -176,6 +176,12 @@ BEGIN
       RAISE EXCEPTION 'db-roles: aia_api 仍可 SELECT %', s;
     END IF;
   END LOOP;
+  -- SW observations are append-only. $maint$ grants scoped purge by source_licence_id.
+  IF to_regclass('market.sw_l1_membership_snapshots') IS NOT NULL THEN
+    REVOKE ALL ON TABLE market.sw_l1_membership_snapshots FROM aia_api, aia_ingest;
+    GRANT SELECT ON TABLE market.sw_l1_membership_snapshots TO aia_api;
+    GRANT SELECT, INSERT ON TABLE market.sw_l1_membership_snapshots TO aia_ingest;
+  END IF;
 END
 $grants$;
 

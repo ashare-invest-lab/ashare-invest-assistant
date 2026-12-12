@@ -91,7 +91,7 @@ def test_final_evidence_migration_round_trip(isolated_pg):
         command.upgrade(cfg, "head")
         with engine.connect() as conn:
             assert (
-                conn.scalar(text("SELECT version_num FROM alembic_version")) == "0061"
+                conn.scalar(text("SELECT version_num FROM alembic_version")) == "0062"
             )
             assert conn.execute(select(daily_bars)).one() == base
             assert not conn.execute(select(evidence)).all()
