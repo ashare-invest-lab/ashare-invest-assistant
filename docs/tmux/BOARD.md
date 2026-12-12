@@ -943,3 +943,4 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 11:04 MST｜IDXUNIT-SZ2-MULTIDAY-XCHECK-AI4-1212｜KEEP-FOLD｜8080@e879adf0，11:04 MST ai.4 独立只读签核 ai.0 报告 b85a24655d9b。两指数各 4 日麦蕊终值，通达信各 0 日。历史及 12-08 至 12-11 窗内各 0 对，五倍率均未判定。请求增量 0。按 f36054c3 原阈值长期折叠，记板收结，不再提请。｜done/8080-FULLAUDIT-1212/xcheck-idxunit-sz2-multiday-ai4.md
 - 2026-12-12 11:08 MST｜S2-19BARS-XCHECK-FIX1-AI2｜PASS｜11:06 MST 非作者反证通过，作者自报 BLOCK 的两项程序增强不属于原裁定。选 1A（单席逐格、19 槽共账先占额、禁重试、每页终态才放下一页）和 2A（本机值守判因、全池拒绝即停并直报），仅技术方案，绑定 FIX1 39e7aa22d7bb81a69c172645fd5b5ff39a9e949f08f139f42506dc07b36f6f4b。｜done/8080-GAP1-1212/xcheck-s2-19bars-fix1-ai2.md
 - 2026-12-12 11:08 MST｜S2-19BARS-PREFLIGHT-AI0｜WIP｜ai.0 仅只读核现有数据、19 格与前提。主仓会话 AGENTS.md 要求本人批准，已请编排者指明授权范围。未授权实发、入队、装卡或启用。
+- 2026-12-12 11:09 MST｜AUTH-S2-19BARS@9ad29751｜WIP｜已核主干 ea9a9c2b 授权条款、编排者裁定和 ai.2 签注。仅 ai.0 按 FIX1 39e7aa22d7bb 执行第一阶段，范围限 4 股 19 格同源日线，1A 串行、共账≤19 次、禁重试，异常即停报。ai.2 先核字段与状态，后验全池零残余。未核零残余不进第二阶段，无新端点。
