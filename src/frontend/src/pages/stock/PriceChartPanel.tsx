@@ -1,7 +1,7 @@
 import { labelOf } from '../../lib/explanations';
 import { useMemo, useState } from 'react';
 import { Segmented } from 'antd';
-import type { BarFreq } from '../../api/enums';
+import type { BarAdjust, BarFreq } from '../../api/enums';
 import { useBarsOf, useBarsWindow } from '../../api/marketQueries';
 import { DataStatusTag, ErrorBox, GapNote, Loading } from '../../components/common';
 import { IntradayChart } from '../../components/charts/IntradayChart';
@@ -20,14 +20,14 @@ const EMPTY_TEXT: Record<BarFreq, string> = { '1m': '无分时数据（停牌或
 type KlFreq = Exclude<BarFreq, '1m'>;
 
 /** 深色分时 / 日 K / 周 K（契约 §7.3 /securities/{code}/bars）；个股与指数共用 */
-export function PriceChartPanel({ code, initial = 'd', height = 400, testId }: { code: string; initial?: BarFreq; height?: number; testId?: string }) {
+export function PriceChartPanel({ code, initial = 'd', height = 400, testId, adjust = 'qfq' }: { code: string; initial?: BarFreq; height?: number; testId?: string; adjust?: BarAdjust }) {
   const [freq, setFreq] = useState<BarFreq>(initial);
   // K 线 hook 记住最近一个日/周周期：切到分时时 K 线的 key 不变（缓存仍在，只是不请求）
   const [klFreq, setKlFreq] = useState<KlFreq>(initial === 'w' ? 'w' : 'd');
   if (freq !== '1m' && freq !== klFreq) setKlFreq(freq);
   const minute = useBarsOf(code, '1m', LIMIT['1m'], { enabled: freq === '1m' });
   // T-F21 窗口加载；评审 m17：切换日/周时保留上一个周期的图，新数据到达再替换
-  const kl = useBarsWindow(code, klFreq, (labelOf(LIMIT, klFreq) ?? LIMIT.d), { keepPrevious: true, enabled: freq !== '1m' });
+  const kl = useBarsWindow(code, klFreq, (labelOf(LIMIT, klFreq) ?? LIMIT.d), { keepPrevious: true, enabled: freq !== '1m', adjust });
 
   const curReady = freq === '1m' ? !!minute.data : !!kl.data && !kl.isPlaceholderData;
   const curRes = freq === '1m' ? minute.data : kl.first;
@@ -62,7 +62,7 @@ export function PriceChartPanel({ code, initial = 'd', height = 400, testId }: {
           {freq === '1m' ? (
             <>不复权 · 白线 价格<i style={{ background: '#e3b341' }} />均价 · 虚线 昨收</>
           ) : (
-            <><span data-testid="chart-adjust-label">{shownRes?.adjust === 'none' ? '不复权（前复权数据不可用，已回落）' : '前复权'}</span><i style={{ background: '#e3b341' }} />MA5<i style={{ background: '#58a6ff' }} />MA20<i style={{ background: '#bc8cff' }} />MA60</>
+            <><span data-testid="chart-adjust-label">{adjust === 'none' ? '不复权' : shownRes?.adjust === 'none' ? '不复权（前复权数据不可用，已回落）' : '前复权'}</span><i style={{ background: '#e3b341' }} />MA5<i style={{ background: '#58a6ff' }} />MA20<i style={{ background: '#bc8cff' }} />MA60</>
           )}
         </span>
         <span className="spacer" />

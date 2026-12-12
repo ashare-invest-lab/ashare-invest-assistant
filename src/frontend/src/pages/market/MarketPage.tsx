@@ -140,7 +140,7 @@ function LiveMarket({ openLocal }: { openLocal: (view: 'file' | 'registered') =>
         {selected && (
           <div>
             <div className="chart-caption"><b>{selected.name}</b> <span className="mono muted">{selected.security_code}</span></div>
-            <PriceChartPanel key={selected.security_code} code={selected.security_code} initial="1m" height={330} testId="index-chart" />
+            <PriceChartPanel key={selected.security_code} code={selected.security_code} initial="d" adjust="none" height={330} testId="index-chart" />
           </div>
         )}
         <div className="mk-side">

@@ -45,12 +45,15 @@ function mount(path: string, body: unknown) {
 }
 function trackIndexBars() {
   const requested: string[] = [];
-  server.use(http.get('/api/v1/securities/:code/bars', ({ params }) => {
+  server.use(http.get('/api/v1/securities/:code/bars', ({ params, request }) => {
     const code = String(params.code);
+    const url = new URL(request.url);
+    const freq = url.searchParams.get('freq') ?? 'd';
+    const adjust = url.searchParams.get('adjust') ?? 'none';
     requested.push(code);
     const index = [indexAlpha, indexBeta, indexGamma].find((item) => item.security_code === code);
     return HttpResponse.json({
-      security_code: code, name: index?.name ?? code, freq: '1m', adjust: 'none', items: [],
+      security_code: code, name: index?.name ?? code, freq, adjust, items: [],
       pre_close: null, next_before: null, adjust_as_of: null, data_status: 'unavailable', data_as_of: null, gaps: [],
     });
   }));
@@ -330,10 +333,9 @@ describe.each(paths)('%s 共用市场展示', (path) => {
   ])('所选指数被移除后$label', async ({ nextIndices }) => {
     const requested = trackIndexBars();
     const { client, container } = mount(path, { ...base, indices: [indexAlpha, indexBeta] });
-    await screen.findByTestId('minute-bars');
+    await screen.findByTestId('daily-bars');
     await userEvent.click(within(screen.getByRole('list', { name: '主要指数' })).getByText(indexBeta.name));
-    await screen.findByTestId('minute-bars');
-    expect(requested).toEqual([indexAlpha.security_code, indexBeta.security_code]);
+    await waitFor(() => expect(requested).toEqual([indexAlpha.security_code, indexBeta.security_code]));
     expect(container.querySelector('.chart-caption')).toHaveTextContent(indexBeta.name);
     const requestCountBeforeRefresh = requested.length;
 
@@ -358,8 +360,7 @@ describe.each(paths)('%s 共用市场展示', (path) => {
       const remainingName = await within(strip).findByText(indexGamma.name);
       expect(remainingName.closest('button')).toHaveAttribute('aria-pressed', 'true');
       expect(container.querySelector('.chart-caption')).toHaveTextContent(indexGamma.name);
-      await screen.findByTestId('minute-bars');
-      expect(requested.slice(requestCountBeforeRefresh)).toEqual([indexGamma.security_code]);
+      await waitFor(() => expect(requested.slice(requestCountBeforeRefresh)).toEqual([indexGamma.security_code]));
     } else {
       expect(await screen.findByTestId('index-strip-empty')).toHaveTextContent('当前没有指数名单');
       expect(screen.queryByTestId('index-chart')).not.toBeInTheDocument();
@@ -446,31 +447,41 @@ describe.each(paths)('%s 共用市场展示', (path) => {
 
   it('稀疏 1m 原样传图，不插值或补零', async () => {
     const bars: Bar[] = ['09:31', '09:33'].map((t) => ({ t: `2026-11-02T${t}:00+08:00`, open: '10', high: '11', low: '9', close: '10', pre_close: null, volume: '1', amount: '10', avg_price: null, is_final: true }));
-    server.use(http.get('/api/v1/securities/:code/bars', () => HttpResponse.json({ security_code: chartIndex.security_code, name: chartIndex.name, freq: '1m', adjust: 'none', items: bars, pre_close: null, next_before: null, adjust_as_of: null, data_status: 'partial', data_as_of: bars[0].t, gaps: [{ key: 'bars', reason: '__proto__', message: '合成：缺 09:32' }] })));
+    server.use(http.get('/api/v1/securities/:code/bars', ({ request }) => {
+      const freq = new URL(request.url).searchParams.get('freq')!;
+      return HttpResponse.json({ security_code: chartIndex.security_code, name: chartIndex.name, freq, adjust: 'none', items: freq === '1m' ? bars : [], pre_close: null, next_before: null, adjust_as_of: null, data_status: freq === '1m' ? 'partial' : 'unavailable', data_as_of: freq === '1m' ? bars[0].t : null, gaps: [{ key: 'bars', reason: '__proto__', message: '合成：缺 09:32' }] });
+    }));
     mount(path, { ...base, indices: MARKET_OVERVIEW.indices.slice(0, 1) });
+    await screen.findByTestId('daily-bars');
+    await userEvent.click(screen.getByText('分时'));
     expect(await screen.findByTestId('minute-bars')).toHaveTextContent(JSON.stringify(bars));
     expect(screen.getByTestId('chart-gap-note')).toHaveTextContent('未知（合成：缺 09:32）');
   });
 
-  it('缺少 1m 不从日 K 造数，切回分时仍为空', async () => {
+  it('首屏直发 d+none 命中指数日K（0 次 qfq），缺少 1m 不从日 K 造数', async () => {
     const requested: string[] = [];
-    const daily: Bar = { t: '2026-10-30', open: '10', high: '11', low: '9', close: '10', pre_close: null, volume: '1', amount: '10', avg_price: null, is_final: true };
+    const daily: Bar = { t: '2026-10-30', open: '10', high: '11', low: '9', close: '10', pre_close: null, volume: null, amount: null, avg_price: null, is_final: true };
     server.use(http.get('/api/v1/securities/:code/bars', ({ request }) => {
-      const freq = new URL(request.url).searchParams.get('freq')!;
-      requested.push(freq);
-      return HttpResponse.json({ security_code: chartIndex.security_code, name: chartIndex.name, freq, adjust: freq === '1m' ? 'none' : 'qfq', items: freq === '1m' ? [] : [daily], next_before: null, pre_close: null, adjust_as_of: null,
-        data_status: freq === '1m' ? 'unavailable' : 'fresh', data_as_of: freq === '1m' ? null : '2026-10-30T15:00:00+08:00', gaps: freq === '1m' ? [{ key: 'bars', reason: 'no_source', message: '合成：缺少 1m' }] : [] });
+      const url = new URL(request.url);
+      const freq = url.searchParams.get('freq')!;
+      const adjust = url.searchParams.get('adjust')!;
+      requested.push(`${freq}:${adjust}`);
+      if (adjust === 'qfq') {
+        return HttpResponse.json({ security_code: chartIndex.security_code, name: chartIndex.name, freq, adjust: 'qfq', items: [], next_before: null, pre_close: null, adjust_as_of: null, data_status: 'unavailable', data_as_of: null, gaps: [{ key: 'bars', reason: 'no_source', message: '前复权不可用：adjust_held' }] });
+      }
+      return HttpResponse.json({ security_code: chartIndex.security_code, name: chartIndex.name, freq, adjust: 'none', items: freq === '1m' ? [] : [daily], next_before: null, pre_close: null, adjust_as_of: null,
+        data_status: freq === '1m' ? 'unavailable' : 'partial', data_as_of: freq === '1m' ? null : '2026-10-30T15:30:00+08:00', gaps: freq === '1m' ? [{ key: 'bars', reason: 'no_source', message: '合成：缺少 1m' }] : [] });
     }));
     mount(path, { ...base, indices: MARKET_OVERVIEW.indices.slice(0, 1) });
-    expect(await screen.findByTestId('minute-bars')).toHaveTextContent('无分时数据');
-    expect(requested).toEqual(['1m']);
-    await userEvent.click(screen.getByText('日K'));
     expect(await screen.findByTestId('daily-bars')).toHaveTextContent(JSON.stringify([daily]));
+    expect(screen.getByTestId('chart-adjust-label')).toHaveTextContent('不复权');
+    expect(screen.getByTestId('chart-adjust-label')).not.toHaveTextContent('已回落');
+    expect(requested).toEqual(['d:none']);
     await userEvent.click(screen.getByText('分时'));
     await waitFor(() => expect(screen.getByTestId('minute-bars')).toHaveTextContent('无分时数据'));
     expect(screen.queryByTestId('daily-bars')).toBeNull();
     expect(screen.getByTestId('chart-gap-note')).toHaveTextContent('合成：缺少 1m');
-    expect(requested).toEqual(['1m', 'd']);
+    expect(requested).toEqual(['d:none', '1m:none']);
   });
 });
 
