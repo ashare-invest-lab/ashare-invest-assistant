@@ -189,12 +189,16 @@ def _uuid(value: str) -> uuid.UUID:
     return uuid.UUID(value)
 
 
+def authorization_path(dataset_kind: DatasetKind = "income") -> Path:
+    """Default mounted receipt path for each financial dataset."""
+    if dataset_kind == "income":
+        return AUTHORIZATION
+    return AUTHORIZATION.parent / f"mairui-financial-{dataset_kind}.json"
+
+
 def scope(dataset_kind: DatasetKind = "income") -> Scope:
     """The installed authorisation. Nothing is read outside it; the balance is proven or named."""
-    path = (
-        AUTHORIZATION if dataset_kind == "income"
-        else Path("var") / f"{dataset_kind}_raw.auth.json"
-    )
+    path = authorization_path(dataset_kind)
     if not daily_bars._receipt_permission_ok(path):
         raise IncomeStatementError("income_statement_scope_missing", missing=MISSING_ITEMS)
     try:

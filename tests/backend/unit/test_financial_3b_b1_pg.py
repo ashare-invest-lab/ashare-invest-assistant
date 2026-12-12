@@ -503,6 +503,11 @@ def financial_wire(
     monkeypatch.chdir(tmp_path)
     paths = tmp_path / "var"
     paths.mkdir()
+    receipts = tmp_path / "receipts"
+    receipts.mkdir()
+    monkeypatch.setattr(
+        income_statement_raw, "AUTHORIZATION", receipts / "mairui-financial-income.json"
+    )
     world.now = at(world.now.astimezone(BEIJING).date().isoformat(), "17:00")
     user, licence = world.owner()
     world.licence = licence
@@ -540,7 +545,7 @@ def financial_wire(
             | shape
             | changes
         )
-        (paths / f"{kind}_raw.auth.json").write_text(json.dumps(grant))
+        (receipts / f"mairui-financial-{kind}.json").write_text(json.dumps(grant))
         world.reply = lambda _: (
             "ok",
             json.dumps(
@@ -671,3 +676,31 @@ def test_batch_budget_is_durable_and_uncertain_result_latches_only_its_dataset(
     ]
     rc, _ = w.run_all("capture", "--dataset", "cashflow", "--codes", f"{CODE},{OTHER}")
     assert rc == 1 and len(w.calls) == 2
+
+
+def test_four_datasets_default_authorization_paths_and_rejection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 会让它失败的错误实现：balance/cashflow/capital 仍默认读相对路径 var/<dataset>_raw.auth.json，
+    # 或未将四类默认路径统一对齐到 /run/aia/receipts/mairui-financial-<dataset>.json。
+    from app.ingest import income_statement_raw
+
+    for kind in ("income", "balance", "cashflow", "capital"):
+        assert income_statement_raw.authorization_path(kind) == Path(
+            f"/run/aia/receipts/mairui-financial-{kind}.json"
+        )
+    # Legacy relative path var/<dataset>_raw.auth.json is NOT accepted when mounted receipt is absent.
+    monkeypatch.chdir(tmp_path)
+    legacy_dir = tmp_path / "var"
+    legacy_dir.mkdir()
+    receipts_dir = tmp_path / "receipts"
+    receipts_dir.mkdir()
+    monkeypatch.setattr(
+        income_statement_raw, "AUTHORIZATION", receipts_dir / "mairui-financial-income.json"
+    )
+    monkeypatch.setattr(income_statement_raw.daily_bars, "_receipt_permission_ok", Path.is_file)
+    for kind in ("balance", "cashflow", "capital"):
+        (legacy_dir / f"{kind}_raw.auth.json").write_text("{}", encoding="utf-8")
+        with pytest.raises(income_statement_raw.IncomeStatementError) as exc:
+            income_statement_raw.scope(kind)
+        assert "income_statement_scope_missing" in str(exc.value)
