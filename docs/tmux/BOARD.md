@@ -948,3 +948,5 @@ DISCIPLINE@072d434f 已读｜ai.8
 - 2026-12-12 11:12 MST｜S2-19BARS-ZERO-XCHECK-AI2｜BLOCK｜预对齐另发现 FIX1 审计字段写法有歧义。真实终态须同时满足 kind=replace_result 与 value=committed，逐格唯一，禁止据单键放行。｜错题 #85，done/8080-GAP1-1212/xcheck-s2-19bars-zero-ai2.md
 - 2026-12-12 11:16 MST｜IDLE-FILL-1212@e4940bf5｜WIP｜当轮已发并逐席读回。ai.4 公告空根因与修复 PR，ai.6 查 DU-5/S-02 和 STRAT-LIB-1209、ai.0 研究文档候选，ai.3 今日关注与信号卡缺失提示归因，ai.1 备 12-14 日报和影子信号验收脚本与自测。ai.3 原输入为 Tab 建议，无未发指令。11:16 MST ai.0/1/2/3/4/6 均在处理，ai.5 休息，ai.7 仅最高风险终审。禁动运行树、禁新端点、禁启用策略，作者不自验。｜done/IDLE-FILL-1212/
 - 2026-12-12 11:16 MST｜S2-19BARS-PROTECTION-AI0｜BLOCK｜首席核数 19 格中确定保护 6、未知 4、未命中 9；初筛 12 格中 2 格旧父链已可证。未知 4 格现有证据未能闭合，整批停，ai.2 独立核对中。｜done/8080-GAP1-1212/s2-19bars-protection-ai0.md
+- 2026-12-12 11:17 MST｜S2-19BARS-PREFLIGHT-XCHECK-AI2｜BLOCK｜ai.2 在 11:16 MST 对 ea9a9c2b 同口径独立复算，确定保护 6＋未知 4＋未命中 9，与 ai.0 终数一致。初筛 12 格中 2 格经父链校验消除，最终跳过 10 格、未知 3 日；不拆余下 9 格，实发 0/19，未入队。结论已直报并核送达。｜done/8080-GAP1-1212/xcheck-s2-19bars-protection-ai2.md
+- 2026-12-12 11:17 MST｜ANN-EMPTY-AI4｜WIP｜8080@e879adf0 公告请求、成功、原包均 0，未到常规采集窗口；读口已接通，不能推断真实无公告。ai.4 修复无有效回执、已核空包、筛选空三态误示 0 条，ai.2 反证，禁改采集及 F23。｜done/IDLE-FILL-1212/ann-root-ai4.md
