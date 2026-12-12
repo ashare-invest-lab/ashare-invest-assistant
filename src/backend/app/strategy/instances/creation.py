@@ -27,6 +27,7 @@ from app.db.tables.strategy import strategy_versions as versions
 from app.db.tables.users import user_profiles, users
 from app.strategy.eligibility import ensure_strategy_eligible
 from app.strategy.instances.service import event, owned
+from app.strategy.runtime import is_shadow_marked
 from app.suggestions.risk import CONTROL_FIELDS, effective_config
 
 
@@ -179,6 +180,11 @@ def create(
     if account is None:
         raise AppError(ErrorCode.NOT_FOUND)
     version = version_owned(conn, user_id, version_id)
+    if is_shadow_marked(version):
+        raise AppError(
+            ErrorCode.STRATEGY_VERSION_NOT_RUNNABLE,
+            details={"lifecycle": version.lifecycle, "reason": "shadow_research_isolated"},
+        )
     if version.config.get("mount_policy") == "system_only":
         raise AppError(ErrorCode.STRATEGY_SYSTEM_ONLY)
     if version.lifecycle not in {"published", "observing"} and not (
@@ -307,6 +313,11 @@ def patch(
     conn: Connection, user_id: uuid.UUID, instance_id: uuid.UUID, changes: dict[str, Any]
 ) -> Row[Any]:
     row = owned(conn, user_id, instance_id, lock=True)
+    if is_shadow_marked(
+        version_owned(conn, user_id, row.derived_strategy_version_id or row.strategy_version_id),
+        row,
+    ):
+        raise AppError(ErrorCode.STRATEGY_VERSION_NOT_RUNNABLE)
     if row.status == "archived":
         raise AppError(ErrorCode.IMMUTABLE_RESOURCE)
     if not changes:

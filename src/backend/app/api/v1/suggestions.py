@@ -68,7 +68,7 @@ def listing(
             settings=settings,
             conn=conn,
         )
-        return {"items": [summary(row) for row in rows], "next_cursor": cursor}
+        return {"items": [summary(row, conn) for row in rows], "next_cursor": cursor}
 
 
 def refresh_interval(conn: Connection, user_id: uuid.UUID, now: dt.datetime) -> int:
@@ -173,7 +173,7 @@ def refresh(
 @router.get("/suggestions/{identifier}")
 def detail(identifier: uuid.UUID, auth: AuthDep, engine: EngineDep) -> dict[str, Any]:
     with engine.connect() as conn:
-        return view(owned(conn, auth.user_id, identifier))
+        return view(owned(conn, auth.user_id, identifier), conn)
 
 
 @router.get("/suggestions/{identifier}/chain")
@@ -187,7 +187,7 @@ def chain(identifier: uuid.UUID, auth: AuthDep, engine: EngineDep) -> list[dict[
             )
             .order_by(suggestions.c.seq_no)
         ).all()
-        return [view(row) for row in rows]
+        return [view(row, conn) for row in rows]
 
 
 @router.post("/suggestions/{identifier}/actions", status_code=204)

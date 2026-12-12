@@ -12,7 +12,19 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy import Connection, and_, bindparam, case, func, insert, or_, select, text, update
+from sqlalchemy import (
+    Connection,
+    and_,
+    bindparam,
+    case,
+    func,
+    insert,
+    or_,
+    select,
+    text,
+    tuple_,
+    update,
+)
 
 from app.api.v1.trades import normalize_code
 from app.auth.deps import AuthDep, EngineDep, SettingsDep
@@ -34,7 +46,7 @@ from app.db.tables.signals import (
     plan_drafts,
     reason_status_events,
 )
-from app.db.tables.strategy import strategies, strategy_versions
+from app.db.tables.strategy import strategies, strategy_instances, strategy_versions
 from app.schemas.enums import CandidateSignalState, Horizon, ReasonCode
 from app.signals.models import SignalInput
 from app.signals.service import (
@@ -164,6 +176,7 @@ def signal_out(conn: Connection, row: Any) -> dict[str, Any]:
         raise AppError(ErrorCode.MAINTENANCE, details={"issue": "legacy_signal_instance_missing"})
     return {
         **body,
+        **({"shadow_research": True} if getattr(row, "shadow_research", False) else {}),
         "strategy_key": strategy.key,
         "strategy_name": strategy.name,
         "lifecycle": version.lifecycle,
@@ -229,12 +242,54 @@ def _read_cooling(conn: Connection, owner: uuid.UUID) -> Any:
     return legacy_cooling(owner, database_now(conn))
 
 
-def _signal_query(user_id: uuid.UUID, cooling: Any) -> Any:
+def _shadow_bindings(user_id: uuid.UUID) -> Any:
+    # Only candidate bindings with a possible marker need the full authorization check.
+    s, v, i = signals.c, strategy_versions.c, strategy_instances.c
+    return (
+        select(s.instance_id, s.strategy_version_id)
+        .outerjoin(strategy_versions, v.id == s.strategy_version_id)
+        .outerjoin(strategy_instances, i.id == s.instance_id)
+        .where(
+            s.user_id == user_id,
+            or_(
+                v.config["shadow_research"].is_not(None),
+                i.risk_settings_snapshot["shadow_batch"].is_not(None),
+            ),
+        )
+        .distinct()
+    )
+
+
+def _owned_signal_query(conn: Connection, user_id: uuid.UUID) -> Any:
+    from app.strategy.runtime import shadow_access
+
+    cooling = _read_cooling(conn, user_id)
+    # Authorize once per binding before state selection and keyset pagination.
+    marked, denied = [], []
+    for instance, version in conn.execute(_shadow_bindings(user_id)):
+        shadow, authorized = shadow_access(conn, user_id, instance, version)
+        if shadow:
+            marked.append((instance, version))
+            if not authorized:
+                denied.append((instance, version))
+    query = _signal_query(user_id, cooling, denied)
+    if marked:
+        binding = tuple_(signals.c.instance_id, signals.c.strategy_version_id)
+        query = query.add_columns(binding.in_(marked).label("shadow_research"))
+    return query
+
+
+def _signal_query(
+    user_id: uuid.UUID, cooling: Any, denied: list[tuple[uuid.UUID, uuid.UUID]] | None = None,
+) -> Any:
     effective_state = case(
         (expired_at(signals.c, func.statement_timestamp()), "expired"),
         (cooling.c.id.is_not(None), "blocked"),
         else_=signals.c.state,
     )
+    if denied:
+        binding = tuple_(signals.c.instance_id, signals.c.strategy_version_id)
+        effective_state = case((binding.in_(denied), "blocked"), else_=effective_state)
     return (
         select(signals, effective_state.label("effective_state"))
         .outerjoin(cooling, cooling.c.id == signals.c.id)
@@ -283,8 +338,7 @@ def list_signals(
         + hashlib.sha256(json.dumps(filters, sort_keys=True).encode()).hexdigest()
     )
     with engine.begin() as conn:
-        cooling = _read_cooling(conn, auth.user_id)
-        query = _signal_query(auth.user_id, cooling)
+        query = _owned_signal_query(conn, auth.user_id)
         current = query.selected_columns.effective_state
         for key, value in filters.items():
             if value is not None:
@@ -304,8 +358,7 @@ def list_signals(
 @router.get("/candidate-signals/{signal_id}")
 def get_signal(signal_id: uuid.UUID, auth: AuthDep, engine: EngineDep) -> dict[str, Any]:
     with engine.begin() as conn:
-        cooling = _read_cooling(conn, auth.user_id)
-        query = _signal_query(auth.user_id, cooling)
+        query = _owned_signal_query(conn, auth.user_id)
         row = conn.execute(query.where(signals.c.id == signal_id)).one_or_none()
         if row is None:
             raise AppError(ErrorCode.NOT_FOUND)

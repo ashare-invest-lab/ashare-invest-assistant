@@ -600,6 +600,11 @@ def candidate_rows(
             if columns == ("date",):
                 return _Result(BUY_DAY + dt.timedelta(days=1))
             return _Result(SimpleNamespace(date=BUY_DAY, is_open=True))
+        # 本户只挂正式实例，影子绑定查询必须精确限定本人。
+        from app.api.v1.candidate_signals import _shadow_bindings
+
+        if statement.compare(_shadow_bindings(OWNER)):
+            return _Result()
         # 本夹具无冷静期。只匹配本人列表查询的完整投影、连接和筛选。
         cooling = getattr(table, "right", None)
         if cooling is not None and tuple(cooling.c.keys()) == (

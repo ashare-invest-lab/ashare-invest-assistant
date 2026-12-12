@@ -132,9 +132,12 @@ def apply_user_op(
     *,
     now: datetime,
     lifecycle: Lifecycle | None = None,
+    shadow: bool = False,
     note: str | None = None,
 ) -> Transition:
     """用户发起的 confirm/pause/resume/archive。``lifecycle`` 为实例实际运行版本的生命周期。"""
+    if shadow and op in (InstanceOp.CONFIRM, InstanceOp.RESUME):
+        raise AppError(ErrorCode.STRATEGY_VERSION_NOT_RUNNABLE)
     target = TARGET[op]
     if state.status is target:
         return Transition(changed=False, state=state)  # 幂等：不写事件、不改 updated_at

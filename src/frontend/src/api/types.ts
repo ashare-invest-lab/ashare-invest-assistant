@@ -171,7 +171,7 @@ export interface Notification {
   updated_at: DateTime;
   refs: NotificationRef[];
 }
-export interface SuggestionSummaryAction { strategy_key: string; strategy_name: string; action: Action; t_leg: TLeg | null; lifecycle: Lifecycle }
+export interface SuggestionSummaryAction { shadow_research?: boolean; data_as_of?: DateTime | null; strategy_key: string; strategy_name: string; action: Action; t_leg: TLeg | null; lifecycle: Lifecycle }
 export interface SuggestionSummary {
   id: Uuid;
   created_at: DateTime;
@@ -235,6 +235,7 @@ export interface StrategyConclusion {
   strategy_version_id: Uuid;
   strategy_key: string;
   strategy_name: string;
+  shadow_research?: boolean;
   version_no: number;
   instance_id: Uuid | null;
   horizon: Horizon;
@@ -391,6 +392,7 @@ export interface CandidateSignal extends DataStatusBlock {
   strategy_version_id: Uuid;
   strategy_key: string;
   strategy_name: string;
+  shadow_research?: boolean;
   lifecycle: Lifecycle;
   security_code: string;
   name: string;

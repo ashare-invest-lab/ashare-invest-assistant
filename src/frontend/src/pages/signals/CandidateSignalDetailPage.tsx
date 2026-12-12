@@ -21,7 +21,7 @@ import { DIMENSION, HORIZON, REASON_CODE, RULE_ROLE, SIGNAL_STATE } from '../../
 import { causeText } from '../../i18n/signalLabels';
 import { fmtTime } from '../../lib/format';
 import { canDraft, isTerminal } from '../../lib/signals';
-import { LifecycleBadge } from './LifecycleBadge';
+import { LifecycleBadge, ResearchNotice } from './LifecycleBadge';
 import { ReasonCard } from './ReasonCard';
 import { AddToResearch } from '../../features/research/AddToResearch';
 
@@ -49,7 +49,7 @@ export function CandidateSignalDetailPage() {
         <ActionBadge action={cs.proposed_action} tLeg={cs.t_leg} strategyName={cs.strategy_name} size="lg" />
         <Tag color={tagOf(SIGNAL_STATE, cs.state).color} data-testid="signal-state">{tagOf(SIGNAL_STATE, cs.state).text}</Tag>
         <span>{cs.strategy_name}</span>
-        <LifecycleBadge lifecycle={cs.lifecycle} />
+        {cs.shadow_research ? <ResearchNotice item={cs} /> : <LifecycleBadge lifecycle={cs.lifecycle} />}
         <span className="muted small">{(labelOf(HORIZON, cs.horizon) ?? '未知')}</span>
         <span className="spacer" />
         <DataStatusTag status={cs.data_status} asOf={cs.data_as_of} gaps={cs.gaps} />
