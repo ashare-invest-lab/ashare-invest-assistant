@@ -49,6 +49,7 @@ from app.marketdata.daily_bars import (
     DailyBar,
     DailyBarsResult,
     HistoryConfirmation,
+    PageReceipts,
     _empty_stats,
     _record_run,
     daily_universe,
@@ -562,6 +563,8 @@ def fetch_mairui_daily_bars(
     prior_calls: int = 0,
     history_checkpoint: HistoryCheckpoint | None = None,
     reference_audit: DailyReferenceAudit | None = None,
+    pipeline_run_id: uuid.UUID | None = None,
+    outbox_id: uuid.UUID | None = None,
 ) -> int:
     """按预算与停止规则拉取一日（或窗口）日 K。不读证书，默认不出网。"""
     validate_backfill_universe(
@@ -718,6 +721,7 @@ def fetch_mairui_daily_bars(
 
     issues = []
     bars: list[DailyBar] = []
+    page_times: dict[tuple[str, dt.date, str], dt.datetime] = {}
     last_received: dt.datetime | None = None
     calls = prior_calls
     yielded = False
@@ -867,6 +871,10 @@ def fetch_mairui_daily_bars(
                 for bar in received
             ):
                 raise ValueError("daily_bars_history_payload_outside_plan")
+            for key in keys:
+                if key in page_times:
+                    raise ValueError("daily_bars_history_payload_outside_plan")
+                page_times[key] = last_received
             bars.extend(received)
             code_missing += len(expected_days - {bar.trade_date for bar in received})
         seen = {bar.trade_date for bar in bars[code_start:]}
@@ -960,11 +968,15 @@ def fetch_mairui_daily_bars(
     written = 0
     if bars:
         received_bars = DailyBarsResult(bars=tuple(bars))
+        receipts = PageReceipts(page_times, grant.receipt_id, pipeline_run_id, outbox_id)
         if reference_audit is None:
             upsert = upsert_daily_bars(conn, received_bars, source=MairuiDailyBarsSource.name,
-                                       licence_id=grant.licence_id, fetched_at=fetched_at)
+                                       licence_id=grant.licence_id, fetched_at=fetched_at,
+                                       pages=receipts)
         else:
-            upsert = reference_audit.store(conn, received_bars, grant.licence_id, fetched_at)
+            upsert = reference_audit.store(
+                conn, received_bars, grant.licence_id, fetched_at, pages=receipts,
+            )
         written = upsert.inserted + upsert.replaced
         if upsert.unchanged:
             issues.append("daily_bars_existing_key")
@@ -991,6 +1003,8 @@ def fetch_mairui_daily_bars(
         issues=issues,
     )
     record_target_results(stats, details, upsert.issues if bars else ())
+    if bars and (upsert.final_confirmed or upsert.final_revised):
+        stats.update(final_confirmed=upsert.final_confirmed, final_revised=upsert.final_revised)
     if bars and upsert.replaced:
         stats["replaced"] = upsert.replaced
     if universe == "multiday_history":
