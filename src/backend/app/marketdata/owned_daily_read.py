@@ -4,24 +4,26 @@ from __future__ import annotations
 
 import datetime as dt
 import uuid
-from decimal import Decimal
+from decimal import Decimal, localcontext
 from fractions import Fraction
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import Connection, Engine, func, select, text
+from sqlalchemy import Connection, Engine, Row, func, select, text
 
 from app.config import get_settings
 from app.config_files import MarketRulesConfig
+from app.db.base import MONEY_MAX
 from app.db.tables.horizon import horizon_input_versions
 from app.db.tables.licences import user_data_licences
 from app.db.tables.market import daily_bars, securities, trading_calendar
-from app.marketdata import index_bars
+from app.marketdata import index_bars, weekly
 from app.marketdata.bars_read import BarsQuery, IndexBarsPayload, PlaceholderBarsReader
+from app.marketdata.daily_finality import final_at, final_daily_bar_clause, is_final_daily_bar
 from app.marketdata.daily_snapshot import FINAL_AFTER, active_licence_id, report_bar_cutoff
 from app.marketdata.owned_minute_read import read_owned_minutes
 from app.reports import adjustment_gaps
-from app.reports.adjustments import select_window_qfq_factors
+from app.reports.adjustments import select_window_qfq_factors, window_qfq_coverage_start
 from app.schemas.enums import GapReason
 
 BEIJING = ZoneInfo("Asia/Shanghai")
@@ -158,6 +160,18 @@ def _classify_qfq_gap(
     )
 
 
+def _factor_gap(
+    conn: Connection, owner: uuid.UUID, lid: uuid.UUID, code: str, anchor: dt.date,
+    now: dt.datetime, cutoff: dt.datetime,
+) -> str:
+    reason = _classify_qfq_gap(conn, owner, code, anchor, now)
+    if reason == "adjust_not_run" and _has_other_owned_licence_factor(
+        conn, owner, lid, code, anchor, cutoff
+    ):
+        return "adjust_licence_unbound"
+    return reason
+
+
 def _scale_price(value: Decimal, factor: Decimal, base: Decimal) -> str:
     if factor == base:
         return format(value, "f")
@@ -269,12 +283,7 @@ def _read_owned_daily_qfq(
         cutoff=cutoff,
     )
     if factors is None:
-        reason = _classify_qfq_gap(conn, owner, code, anchor, now)
-        if reason == "adjust_not_run" and _has_other_owned_licence_factor(
-            conn, owner, lid, code, anchor, cutoff
-        ):
-            return _qfq_fallback(content, "adjust_licence_unbound")
-        return _qfq_fallback(content, reason)
+        return _qfq_fallback(content, _factor_gap(conn, owner, lid, code, anchor, now, cutoff))
     base = factors[anchor]
     expected = _expected_day(conn, now)
     items: list[dict[str, Any]] = []
@@ -325,6 +334,185 @@ def _read_owned_daily_qfq(
     return content
 
 
+def _week_days(start: dt.date) -> tuple[dt.date, ...]:
+    return tuple(start + dt.timedelta(days=i) for i in range(7))
+
+
+def _valid_weekly_day(row: Row[Any]) -> bool:
+    if not is_final_daily_bar(row.trade_date, row.fetched_at):
+        return False
+    if row.is_suspended is True:
+        return True
+    prices = row.open, row.high, row.low, row.close
+    quantities = row.volume, row.amount
+    return (
+        row.is_suspended is False
+        and all(v is not None and v.is_finite() and v > 0 for v in prices)
+        and all(v is not None and v.is_finite() and v >= 0 for v in quantities)
+        and (row.pre_close is None or row.pre_close.is_finite())
+    )
+
+
+def _weekly_response(
+    content: dict[str, Any], page: list[dt.date], weeks: dict[dt.date, dt.date],
+    rows: dict[dt.date, Row[Any]], calendar: dict[dt.date, bool], factors: dict[dt.date, Decimal],
+    *, now: dt.datetime, upper: dt.date, anchor: dt.date, has_more: bool, clipped: bool,
+) -> dict[str, Any]:
+    base = factors[anchor]
+    daily: list[weekly.DailyBar] = []
+    for day, row in rows.items():
+        if day not in factors:
+            continue  # Validated suspension placeholders have no price or factor.
+        o, h, lo, c, pc = (
+            None if price is None else Decimal(_scale_price(price, factors[day], base))
+            for price in (row.open, row.high, row.low, row.close, row.pre_close)
+        )
+        daily.append(weekly.DailyBar(day, o, h, lo, c, pc, row.volume, row.amount))
+
+    open_days = {day for day, opened in calendar.items() if opened}
+    # The DB's fixed-scale quantity columns need at most one extra digit for a week.
+    # Keep enough precision for their sums without changing _scale_price's daily rule.
+    with localcontext() as context:
+        context.prec = max(context.prec, len(MONEY_MAX.as_tuple().digits) + 1)
+        aggregates = weekly.aggregate_weekly(daily, trading_days=open_days, now=now)
+    selected = [bar for bar in aggregates if bar.week_start in page]
+    gaps: list[dict[str, str]] = []
+    if clipped:
+        gaps.append({
+            "key": "bars.coverage",
+            "reason": GapReason.NO_SOURCE.value,
+            "message": "已发布前复权因子仅覆盖所示完整周线范围",
+        })
+    display_end = upper if page[-1] == max(weeks) else _week_days(page[-1])[-1]
+    gaps.extend(
+        {"key": f"bars.{day}", "reason": GapReason.SUSPENDED.value, "message": "当日停牌"}
+        for day, row in rows.items()
+        if row.is_suspended is True and page[0] <= day <= display_end
+    )
+    items: list[dict[str, Any]] = []
+    for bar in selected:
+        days = _week_days(bar.week_start)
+        last_open = max((day for day in days if day in open_days), default=None)
+        # The pure aggregator only knows stored trade rows and 15:00. This read also
+        # requires a complete calendar and S2 evidence for the final session, even on suspension.
+        final = (
+            all(day in calendar for day in days)
+            and last_open is not None and last_open <= upper and last_open in rows
+            and final_at(last_open) <= now
+        )
+        items.append({
+            "t": bar.t.isoformat(),
+            **{
+                field: None if (value := getattr(bar, field)) is None else format(value, "f")
+                for field in ("open", "high", "low", "close", "pre_close", "volume", "amount")
+            },
+            "avg_price": None,
+            "is_final": final,
+        })
+    stamps = [
+        row.fetched_at for day, row in rows.items()
+        if day in factors and weekly.week_start(day) in page
+    ]
+    content.update(
+        adjust_as_of=anchor.isoformat(), next_before=items[0]["t"] if has_more else None,
+        items=items, gaps=gaps, data_as_of=min(stamps).astimezone(BEIJING).isoformat(),
+        data_status=(
+            "partial" if gaps or any(not item["is_final"] for item in items)
+            else "fresh" if selected[-1].t == anchor else "stale"
+        ),
+    )
+    return content
+
+
+def _read_owned_weekly_qfq(
+    conn: Connection, owner: uuid.UUID, lid: uuid.UUID, code: str, query: BarsQuery,
+    now: dt.datetime, content: dict[str, Any],
+) -> dict[str, Any]:
+    if not _s2_tables_present(conn):
+        return _qfq_fallback(content, "adjust_not_run")
+    today = now.astimezone(BEIJING).date()
+    upper = min(query.end, today) if query.end is not None else today
+    b, cal = daily_bars.c, trading_calendar.c
+    owned = (
+        b.code == code, b.adj_type == "none", b.source == "mairui", b.source_licence_id == lid,
+        b.trade_date <= upper, b.fetched_at <= now,
+    )
+    traded = select(b.trade_date).where(
+        *owned, b.is_suspended.is_(False), final_daily_bar_clause(b.trade_date, b.fetched_at),
+    )
+    anchor = conn.scalar(traded.order_by(b.trade_date.desc()).limit(1))
+    if anchor is None:
+        if _has_other_owned_licence_bar(conn, owner, lid, code, upper, now):
+            return _qfq_fallback(content, "adjust_licence_unbound")
+        return _qfq_fallback(content, _classify_qfq_gap(conn, owner, code, upper, now))
+    cutoff = report_bar_cutoff(anchor, now)
+    floor = window_qfq_coverage_start(conn, owner, lid, code, anchor, cutoff)
+    if floor is None:
+        return _qfq_fallback(content, _factor_gap(conn, owner, lid, code, anchor, now, cutoff))
+    listed = conn.scalar(select(securities.c.list_date).where(securities.c.code == code))
+    start = max(floor, listed) if listed is not None else floor
+    left_week = weekly.week_start(start)
+    right_week_end = _week_days(weekly.week_start(upper))[-1]
+    calendar = {
+        row.date: row.is_open for row in conn.execute(
+            select(cal.date, cal.is_open).where(cal.date.between(left_week, right_week_end))
+        )
+    }
+    # A midweek coverage floor may cut valid trading days out of that first candle.
+    left_known = all(
+        calendar.get(day) is False or (listed is not None and day < listed)
+        for day in _week_days(left_week) if day < start
+    )
+    first_day = start if left_known else left_week + dt.timedelta(days=7)
+    weeks: dict[dt.date, dt.date] = {}
+    for day in conn.scalars(traded.where(b.trade_date >= first_day).order_by(b.trade_date)):
+        if calendar.get(day) is True:
+            weeks[weekly.week_start(day)] = day
+    before = dt.date.fromisoformat(query.before) if query.before is not None else None
+    eligible = [
+        week for week, t in weeks.items() if (query.start is None or t >= query.start)
+        and (before is None or t < before)
+    ]
+    page = eligible[-query.limit:]
+    if not page:
+        if not calendar.get(anchor):
+            return _qfq_fallback(content, "adjust_calendar_incomplete")
+        return _qfq_fallback(content, "adjust_no_bars")
+    # Prove one predecessor, even on a range request: its close is the page's pre_close.
+    earlier = [week for week in weeks if week < page[0]]
+    proof_start = max(first_day, earlier[-1]) if earlier else first_day
+    days = [proof_start + dt.timedelta(days=i) for i in range((upper - proof_start).days + 1)]
+    if any(day not in calendar for day in days) or not calendar.get(anchor):
+        return _qfq_fallback(content, "adjust_calendar_incomplete")
+    due = {day for day in days if calendar[day] and final_at(day) <= now}
+    rows = {
+        row.trade_date: row for row in conn.execute(
+            select(daily_bars).where(*owned, b.trade_date.in_(due)).order_by(b.trade_date)
+        )
+    }
+    if rows.keys() != due or any(not _valid_weekly_day(row) for row in rows.values()):
+        return _qfq_fallback(content, "adjust_no_bars")
+    raw = [
+        {"trade_date": day.isoformat(), "close": format(row.close, "f"), "is_final": True}
+        for day, row in rows.items() if row.is_suspended is False
+    ]
+    factors = select_window_qfq_factors(
+        conn, owner, lid, code, raw, first_day=proof_start, anchor=anchor, cutoff=cutoff,
+    )
+    if factors is None:
+        return _qfq_fallback(content, _factor_gap(conn, owner, lid, code, anchor, now, cutoff))
+    has_range = query.start is not None or query.end is not None
+    clipped = (
+        len(page) < query.limit
+        and (not left_known or listed is None or listed < floor)
+        and (query.start is None or query.start < first_day)
+    )
+    return _weekly_response(
+        content, page, weeks, rows, calendar, factors, now=now, upper=upper, anchor=anchor,
+        has_more=not has_range and bool(earlier), clipped=clipped,
+    )
+
+
 def _is_index(conn: Connection, code: str) -> bool:
     if getattr(getattr(conn, "dialect", None), "name", None) != "postgresql":
         return False
@@ -347,6 +535,20 @@ class OwnedDailyBarsReader(PlaceholderBarsReader):
 
     def read(self, owner: uuid.UUID, code: str, query: BarsQuery) -> dict[str, Any]:
         content = super().read(owner, code, query)
+        if query.freq == "w" and query.adjust == "qfq":
+            now = _now()
+            with self.engine.connect() as conn:
+                if getattr(getattr(conn, "dialect", None), "name", None) != "postgresql":
+                    return content
+                conn.execution_options(isolation_level="REPEATABLE READ", postgresql_readonly=True)
+                if _is_index(conn, code):
+                    return content
+                if code.endswith(".BJ"):
+                    return _qfq_fallback(content, "adjust_held")
+                lid = active_licence_id(conn, owner, now)
+                if lid is None:
+                    return _qfq_fallback(content, "adjust_licence_unbound")
+                return _read_owned_weekly_qfq(conn, owner, lid, code, query, now, content)
         minute = query.freq == "1m"
         qfq = query.freq == "d" and query.adjust == "qfq"
         if not (minute and query.adjust == "none") and not (
