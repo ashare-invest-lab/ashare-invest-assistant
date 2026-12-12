@@ -231,7 +231,15 @@ while true; do
   fi
 
   hb "列 PR" "main=${main:0:7}"
-  open_raw=$(run_timed "列 PR" gh pr list -R "$R" --state open --base main --limit 50 --json number -q '.[].number')
+  # 50 仅是页大小。gh 按游标逐页输出，先确认整个请求成功再处理任何候选。
+  open_raw=$(run_timed "列 PR" gh api graphql --paginate -f owner="${R%/*}" -f name="${R##*/}" -f query='
+    query($owner: String!, $name: String!, $endCursor: String) {
+      repository(owner: $owner, name: $name) {
+        pullRequests(states: OPEN, baseRefName: "main", first: 50, after: $endCursor) {
+          totalCount pageInfo { hasNextPage endCursor } nodes { number isDraft }
+        }
+      }
+    }')
   rc=$?
   if is_timeout_rc "$rc"; then
     end_round "sleep" "GH-TIMEOUT 列 PR"
@@ -241,7 +249,21 @@ while true; do
     end_round "sleep" "GH-FAIL 列 PR rc=$rc"
     continue
   fi
-  open=$(printf '%s\n' "$open_raw" | sort -n)
+  # 缺页、跨页重复或总数漂移均等下一轮。先验全量再排草稿，逐单仍复查草稿状态。
+  if ! open=$(jq -ser '
+    select(length > 0 and all(.[]; .errors == null or .errors == []))
+    | map(.data.repository.pullRequests)
+    | select(all(.[]; (.nodes | type == "array")) and .[-1].pageInfo.hasNextPage == false
+        and all(.[:-1][]; .pageInfo.hasNextPage == true and (.pageInfo.endCursor | type == "string" and length > 0)))
+    | [.[].nodes[]] as $prs
+    | select(all(.[]; .totalCount == ($prs | length)))
+    | $prs | select(all(.[]; (.number | type == "number" and . > 0 and floor == .) and (.isDraft | type == "boolean")))
+    | select((unique_by(.number) | length) == length)
+    | [.[] | select(.isDraft == false) | .number] | sort | join("\n")' <<<"$open_raw" 2>/dev/null); then
+    printf '%s GH-FAIL 列 PR rc=0 分页不完整或无效\n' "$(date '+%F %T')" >>"$L"
+    end_round "sleep" "GH-FAIL 列 PR rc=0"
+    continue
+  fi
 
   # 优先表（编排者 11-15）：runtime/mergeq.priority 每行一个 PR 号，排在最前；其余按号升序
   pri=$( [ -f "$RT/mergeq.priority" ] && grep -Eo '^[0-9]+' "$RT/mergeq.priority" | while read -r p; do echo "$open" | grep -qx "$p" && echo "$p"; done )
